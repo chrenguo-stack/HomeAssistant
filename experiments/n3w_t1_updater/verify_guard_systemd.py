@@ -22,7 +22,8 @@ from n3w_t1_core_updater_v2_state import V2StateStore
 ORIGINAL_BOOTSTRAP = "5be405c104cd1c72aaf21ab788666ceec77b10eca15fbe29d8776bb2e8b09e26"
 ORIGINAL_SLOT = "3f3d275d7e2839fe29d06ce4b69603d2a60339ad0768fce4357cb32d3db8fa05"
 
-LAUNCH = """+import runpy
+LAUNCH = """
+import runpy
 import sys
 from pathlib import Path
 
@@ -31,7 +32,8 @@ bootstrap = runpy.run_path(entry)
 raise SystemExit(bootstrap["main"]([action], state_root=Path(state), releases=Path(releases)))
 """
 
-FIXTURE_SLOT_MAIN = """+from functools import partial
+FIXTURE_SLOT_MAIN = """
+from functools import partial
 import os
 from pathlib import Path
 
