@@ -24,6 +24,8 @@ ACTIVATION_RECORD = "updater-activation.json"
 ACTIVATION_SCHEMA = "gh.n3w-t1-core-updater-activation/1"
 INSTALLED_RECORD = "updater-installed.json"
 INSTALLED_SCHEMA = "gh.n3w-t1-core-updater-installed/1"
+MIGRATION_RECORD = "updater-migration.json"
+MIGRATION_SCHEMA = "gh.n3w-t1-updater-migration/1"
 RECOVERY_COMMAND = "--recover-updater"
 RESUME_COMMAND = "--resume-updater-recovery"
 CHECK_TRIAL_COMMAND = "--check-updater-trial"
@@ -34,6 +36,7 @@ IPC_SERVICE = "n3w-t1-ha-ota-ipc.service"
 IPC_SOCKET = Path("/run/n3w/t1-ota/ha-ota.sock")
 MANAGER_UID = 999
 _SLOT_GUARDS = ("--check-broker-start", "--check-broker-cert-lifecycle", "--check-application-start")
+_GUARD_PROBES = (*_SLOT_GUARDS, "--manager-recovery-capability", "--manager-target-acceptance-capability")
 _IDLE_IPC_PHASES = ("DISCOVERED", "COMMITTED", "ROLLED_BACK")
 _PUBLIC_ERROR_CODE = re.compile(r"[a-z0-9_]{3,96}")
 _STATUS_LABEL = re.compile(r"[A-Z][A-Z0-9_]{0,95}")
@@ -50,6 +53,10 @@ class BootstrapError(RuntimeError):
 
 class ControllerBusy(BootstrapError):
     """Another controller owns the active switch."""
+
+
+class StateLockBusy(BlockingIOError):
+    """The shared Updater and business state directory is already locked."""
 
 
 @dataclass(frozen=True)
@@ -104,7 +111,10 @@ def _private_directory(root: Path) -> int:
 def _locked_state(root: Path):
     directory = _private_directory(root)
     try:
-        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise StateLockBusy(*error.args) from error
         yield directory
     finally:
         os.close(directory)
@@ -423,6 +433,31 @@ def select_updater(
         return predecessor, phase
 
 
+def _select_guard_slot_while_locked(state_root: Path, releases: Path) -> Path:
+    # A business transaction can synchronously invoke systemd while holding the state lock.
+    # Resolve only an already accepted slot, without taking over a trial or recovery.
+    directory = _private_directory(state_root)
+    try:
+        migration = _read_record(directory, MIGRATION_RECORD)
+        if migration is not None and (migration.get("schema"), migration.get("phase")) != (MIGRATION_SCHEMA, "COMMITTED"):
+            raise BootstrapError("updater_guard_selection_unavailable")
+        record = _required_activation(directory)
+        if record["phase"] not in TERMINAL_PHASES:
+            raise BootstrapError("updater_guard_selection_unavailable")
+        installed = _validated_installation(directory, record)
+        path = _verified_pyz(releases, Slot.read(record["accepted"]))
+        if (
+            _required_activation(directory) != record
+            or _read_record(directory, INSTALLED_RECORD) != installed
+            or _read_record(directory, MIGRATION_RECORD) != migration
+            or not os.path.samestat(os.fstat(directory), state_root.lstat())
+        ):
+            raise BootstrapError("updater_guard_selection_changed")
+        return path
+    finally:
+        os.close(directory)
+
+
 def _required_activation(directory: int) -> dict:
     record = _read_activation(directory)
     if record is None:
@@ -708,7 +743,12 @@ def main(
             )
             print(json.dumps(result, sort_keys=True))
             return int(activating and result["phase"] != "COMMITTED")
-        path, _ = select_updater(state_root, releases, ipc=args == ["--serve-ipc"])
+        try:
+            path, _ = select_updater(state_root, releases, ipc=args == ["--serve-ipc"])
+        except StateLockBusy:
+            if len(args) != 1 or args[0] not in _GUARD_PROBES:
+                raise
+            path = _select_guard_slot_while_locked(state_root, releases)
         os.execv(sys.executable, (sys.executable, "-I", str(path), *args))
     except BootstrapError as error:
         print(str(error), file=sys.stderr)

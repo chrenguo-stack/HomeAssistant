@@ -63,6 +63,79 @@ def host(tmp_path):
     return state, releases, previous, activation, record
 
 
+def run_locked_guard(state, releases, *args):
+    invocation = (
+        "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
+        "from n3w_t1_core_updater_bootstrap import main; "
+        "raise SystemExit(main(sys.argv[4:], state_root=Path(sys.argv[2]), releases=Path(sys.argv[3])))"
+    )
+    with V2StateStore(state).lock():
+        return subprocess.run(
+            (sys.executable, "-I", "-c", invocation, str(ROOT / "tools"), str(state), str(releases), *args),
+            capture_output=True, text=True, check=False, timeout=10,
+        )
+
+
+@pytest.mark.parametrize("guard", ["--check-application-start", "--check-broker-start", "--check-broker-cert-lifecycle",
+                                  "--manager-recovery-capability", "--manager-target-acceptance-capability"])
+@pytest.mark.parametrize("phase", ["COMMITTED", "ROLLED_BACK"])
+def test_guard_selects_accepted_terminal_slot_while_business_lock_is_held(host, guard, phase):
+    state, releases, _, activation, record = host
+    terminal = {**record, "phase": phase}
+    if phase == "COMMITTED":
+        terminal["transaction"] = None
+    write_record(activation, terminal)
+    result = run_locked_guard(state, releases, guard)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "accepted predecessor process"
+    assert json.loads(activation.read_bytes()) == terminal
+
+
+@pytest.mark.parametrize("args", [(), ("--serve-ipc",), ("--resume-pending",), ("--check-application-start", "--extra")])
+def test_busy_selector_never_delegates_other_commands(host, args):
+    state, releases, _, activation, record = host
+    write_record(activation, {**record, "phase": "COMMITTED", "transaction": None})
+    result = run_locked_guard(state, releases, *args)
+    assert result.returncode == 1
+    assert result.stderr.strip() == "updater_bootstrap_io_unavailable" and not result.stdout
+
+
+def test_busy_guard_rejects_trial_without_changing_activation(host):
+    state, releases, _, activation, record = host
+    write_record(activation, record)
+    result = run_locked_guard(state, releases, "--check-application-start")
+    assert result.returncode == 1
+    assert result.stderr.strip() == "updater_guard_selection_unavailable" and not result.stdout
+    assert json.loads(activation.read_bytes()) == record
+
+
+def test_busy_guard_rejects_unfinished_migration_or_modified_slot(host):
+    state, releases, slot, activation, record = host
+    write_record(activation, {**record, "phase": "COMMITTED", "transaction": None})
+    migration = state / bootstrap.MIGRATION_RECORD
+    write_record(migration, {"schema": bootstrap.MIGRATION_SCHEMA, "phase": "PENDING"})
+    result = run_locked_guard(state, releases, "--check-application-start")
+    assert result.returncode == 1 and result.stderr.strip() == "updater_guard_selection_unavailable"
+    write_record(migration, {"schema": bootstrap.MIGRATION_SCHEMA, "phase": "COMMITTED"})
+    slot.write_bytes(b"modified slot")
+    result = run_locked_guard(state, releases, "--check-application-start")
+    assert result.returncode == 1 and result.stderr.strip() == "updater_slot_digest_mismatch"
+
+
+def test_busy_guard_rejects_installed_record_changed_during_slot_verification(host, monkeypatch):
+    state, releases, previous, activation, record = host
+    write_record(activation, {**record, "phase": "COMMITTED", "transaction": None})
+    installed = state / bootstrap.INSTALLED_RECORD
+
+    def verify(*_):
+        write_record(installed, {**json.loads(installed.read_bytes()), "highest_accepted_version": "0.3.0"})
+        return previous
+
+    monkeypatch.setattr(bootstrap, "_verified_pyz", verify)
+    with V2StateStore(state).lock(), pytest.raises(bootstrap.BootstrapError, match="updater_guard_selection_changed"):
+        bootstrap._select_guard_slot_while_locked(state, releases)
+
+
 def test_new_process_runs_verified_predecessor_when_trial_never_started(host):
     state, releases, _, activation, record = host
     # The staged candidate is absent, and the persisted boot identity belongs to the previous boot.
