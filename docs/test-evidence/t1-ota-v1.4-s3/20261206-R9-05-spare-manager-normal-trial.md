@@ -10,7 +10,7 @@
 
 冻结的正常 Manager 安装在持有业务锁时调用同一恢复保护检查。后续正常激活和回退还会在锁内通过 systemd 启动应用服务，该服务的 `ExecCondition` 也经过固定入口。因此不能用移动登记脚本里的检查来完成本轮验收。修复和验证对象是 Updater 固定入口与业务事务的锁配合。
 
-待确认单独进入 Updater 恢复锁修复。修复验收须用固定入口和真实 systemd 条件覆盖 Manager 正常启动、失败后恢复启动、Updater 激活中的拒绝、槽位身份校验以及并发业务请求。备用机安装修复须按 Updater 独立维护范围授权。恢复保护验证通过后，再按有效签名恢复 R9-05。若序号 `6` 已过期，按通道的序号与签名规则办理新的发布。
+Updater 恢复锁已单独修复，真实 systemd 的目标启动和回滚启动条件在隔离 Runner 通过。待独立授权更新备用机固定入口和绑定清单，再续做 R9-05。若序号 `6` 已过期，按通道的序号与签名规则办理新的发布。 [修复证据与部署边界](20261206-R9-05-updater-guard-lock-repair.md)
 
 操作员报告准备命令返回 `R9_05_READY_FOR_ONE_HA_CLICK`，进入 HA 后未看到目标 `fresh-dc1b3bde17ff`。当前 Manager 源码从宿主读到 `UPGRADE` 候选后，通过 MQTT 发现发布名为「升级 Manager fresh-dc1b3bde17ff」的按钮，归在 N3-W T1 设备页的控件中。现场先走只读诊断，等核实按钮再继续。 [当前 Manager 按钮源码](https://github.com/chrenguo-stack/HomeAssistant_Anti/blob/051ee767a901b52131386470ed8d5fa96a82d2f7/host/greenhouse-manager/src/greenhouse_manager/runtime/ha_update.py#L192) · [S1 同类现象的现场证据](../t1-ota-v1.4-s1/20261203-S1-06-one-click-entry.md#实机确认-manager-按钮发现的-acl-缺项)
 
