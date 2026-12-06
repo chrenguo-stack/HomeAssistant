@@ -14,14 +14,14 @@
 
 ## 在原 Mac 的 HomeAssistant_Anti 仓库目录执行
 
-命令使用刚生成的本地加密私钥。OpenSSL 可能多次提示同一口令。签包工具先用旧公钥核验现行序号 5 的索引签名和摘要，再用新私钥签发序号 6。云端工作区读取测试渠道仍遇到 403，因此以原 Mac 实际取回、经旧公钥验证的字节作为签包前证据。
+命令使用刚生成的本地加密私钥。命令在公钥、历史索引和工件校验通过后，才在本机提示输入一次新私钥口令。在同一次运行里，OpenSSL 使用它核对本机公钥并分别签署索引和清单。签包工具先用旧公钥核验现行序号 5 的索引签名和摘要，再用新私钥签发序号 6。云端工作区读取测试渠道仍遇到 403，因此以原 Mac 实际取回、经旧公钥验证的字节作为签包前证据。
 
 ```bash
 (
   set -euo pipefail
   umask 077
   sign_repo='chrenguo-stack/HomeAssistant_Anti'
-  sign_commit='d279baeb1fd9935b102a0ef0e6df1401f11c96ee'
+  sign_commit='fa4416936c272d3e54b9138b89ad6319fd389183'
   sign_site='https://ota.hahub.top/host/s1-06-test'
   sign_private="$HOME/Desktop/HA_ESP32/OTA/ota_keys/n3w-s1-business-r903-20261206/signer.pem"
   sign_output="$HOME/Downloads/n3w-r9-03-manager-seq6-replacement"
@@ -68,10 +68,6 @@ PY
   gh api "repos/$sign_repo/actions/artifacts/15944516210/zip" \
     > "$sign_temp/manager.zip"
 
-  "$sign_openssl" pkey -in "$sign_private" -pubout -outform DER \
-    -out "$sign_temp/local-public.der"
-  cmp "$sign_temp/local-public.der" "$sign_temp/replacement-public.der"
-
   PYTHONPATH="$sign_temp/source/tools" python3.12 \
     "$sign_temp/source/experiments/n3w_t1_updater/build_r9_03_manager_channel.py" \
     --artifact "$sign_temp/manager.zip" \
@@ -87,6 +83,8 @@ PY
 
 成功时终端输出 `MANAGER_CHANNEL_SIGNED_AND_VERIFIED`。请回传 `~/Downloads/n3w-r9-03-manager-seq6-replacement/return-for-verification.zip`。索引和清单有效期从签名时起算 24 小时。网站上传材料保存在同一个目录的 `site/`，待独立回验和后续发布授权。
 
-隔离命令检查覆盖固定 Git 源码、精确工件 ID、公钥 DER 传递、批准范围传递和本地私钥指纹不匹配时提前停止。真实新私钥的正式签名和站点旧索引回验在原 Mac 完成。
+原 Mac 首轮已通过本机公钥与历史索引校验，后续首次签名进程重新读取口令时返回 `bad decrypt`，停止在生成签名之前。改版的本地回归共 107 项通过，包含真实加密 Ed25519 钥的单次口令、两份验签、错误口令、错误公钥和无安全终端的拒绝。若收到 `STOP: signing_private_key_unlock_failed`，请先核对刚生成这把新业务私钥的口令，然后重跑同一命令。
 
-`TEST_EVIDENCE_IDS=EV-20261206-013`
+隔离伪终端用隐藏输入验证，只出现一次口令提示，索引和清单签名均验过，捕获输出未包含口令。独立 GitHub Runner 使用原始 ARM64 ZIP、冻结 Updater 和临时加密 Ed25519 钥复跑同一流程。 [精确工件演练](https://github.com/chrenguo-stack/HomeAssistant_Anti/actions/runs/47624497475/job/146002777240) · [绑定结果](artifacts/r9-03-signing/single-prompt-signing-rehearsal.json)
+
+`TEST_EVIDENCE_IDS=EV-20261206-013,EV-20261206-014,EV-20261206-015`

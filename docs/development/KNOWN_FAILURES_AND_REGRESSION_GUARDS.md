@@ -1,3 +1,8 @@
+### 2026-12-06 — KF-172 Mac 离线签包重复提示加密私钥口令（隔离回归通过）
+
+- 原入口用独立 OpenSSL 进程校验公钥、签索引和签清单，每次单独提示口令。操作员在公钥校验通过后，第一次签名的独立解锁报 `bad decrypt`，没有生成可回传签包。
+- 新入口在签名前只读一次终端口令，以标准输入交给 OpenSSL 核对本机公钥并分别签两份文件。回归覆盖真实加密钥的单次提示、错误口令、错误公钥和安全终端不可用。正式 Mac 重跑待回件。 [EV-20261206-014、015](../test-evidence/t1-ota-v1.4-s3/20261206-R9-03-replacement-manager-signing-handoff.md)
+
 ### 2026-12-05 — KF-171 HA 的上游 zstd OCI 布局超出冻结装载格式（实验传输已验证）
 
 - GHCR HA 2026.10.4 ARM64 的 22 个层使用 zstd。冻结装载校验拒绝该 OCI 传输。按原 config 和每层 diff ID 重封装为 Docker save tar.gz 后，单标签校验及实验签名准入通过。新传输使用自己的 SHA-256。 [EV-20261205-048、049](../test-evidence/t1-ota-v1.4-s3/20261205-R9-02-exact-input-recovery.md)
