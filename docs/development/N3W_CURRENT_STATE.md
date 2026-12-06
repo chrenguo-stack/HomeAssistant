@@ -1,6 +1,6 @@
 ## Current T1 Core Stack OTA authority — V1.4.1 / S3 (2026-12-05)
 
-R9-03 的 Manager 序号 6 已通过冻结 Updater 独立验签。用户批准发布到现有 S1 测试通道，并仅为同一台备用 T1 登记新业务公钥。Cloud 无法访问站点发布后台和备用机 SSH，现场执行与回读仍待完成。发布前和写入前校验已通过隔离回归。签名有效至 2026-12-07 15:55:14（新加坡时间）。 [发布与备用机登记交接](../test-evidence/t1-ota-v1.4-s3/20261206-R9-03-s1-publication-and-spare-trust-cutover.md) · [独立验签](../test-evidence/t1-ota-v1.4-s3/20261206-R9-03-replacement-manager-signing-handoff.md)
+R9-03 的 Manager 序号 6 已通过冻结 Updater 独立验签。获准的备用 T1 首次现场回读通过主机与五个发布元数据文件核对，镜像传输触发旧总时限，在业务公钥写入前停止。新版现场命令将下载总时限调为 30 分钟并报告传输进度。115 项隔离回归通过，待原 Mac 执行新版步骤 2。签名有效至 2026-12-07 15:55:14（新加坡时间）。 [发布与备用机登记交接](../test-evidence/t1-ota-v1.4-s3/20261206-R9-03-s1-publication-and-spare-trust-cutover.md) · [独立验签](../test-evidence/t1-ota-v1.4-s3/20261206-R9-03-replacement-manager-signing-handoff.md)
 
 R9-03 本轮交付范围经用户批准调整。用户在升级前通过 HA 现有入口了解维护影响和操作要求，宿主独立执行并自动恢复，HA 恢复可用后由「系统更新状态」展示真实终态和运行版本。独立「OTA 进程状态页」保留隔离原型记录。本轮冻结门禁以更新后的清单为准。 [R9-03 冻结清单](N3W_T1_OTA_V1_4_1_R9_03_FREEZE_CHECKLIST_20261205.md)
 

@@ -1,0 +1,11 @@
+{
+  "activation_phase": "COMMITTED",
+  "approval_id": "R9-03-SPARE-S1-SEQ6-PUBLISH-AND-TRUST",
+  "installed_version": "0.2.0",
+  "observed_at_utc": "2026-12-06T11:32:21.459015+00:00",
+  "reason": "published_archive_download_timeout",
+  "slot_sha256": "3f3d275d7e2839fe29d06ce4b69603d2a60339ad0768fce4357cb32d3db8fa05",
+  "spare_identity": "MATCH",
+  "stage": "R9-03",
+  "status": "STOP"
+}

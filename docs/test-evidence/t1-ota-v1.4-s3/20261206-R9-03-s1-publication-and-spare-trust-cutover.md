@@ -1,6 +1,8 @@
 # R9-03 · S1 测试通道发布与备用机业务公钥登记
 
-用户于 2026-12-06（新加坡时间）批准在 S1 测试通道发布已验签的 Manager 序号 6，并仅为同一台备用 T1 登记新业务公钥。批准编号为 `R9-03-SPARE-S1-SEQ6-PUBLISH-AND-TRUST`。签名有效至 **2026-12-07 15:55:14（新加坡时间）**。Cloud 经代理访问站点被 HTTP 403 拦截，当前也无备用 T1 的 SSH 会话。现场发布和备用机写入均待执行与回读。 [正式验签报告](artifacts/r9-03-signing/replacement-manager-formal-signature-verification.json) · [已批准目标范围](artifacts/r9-03-signing/business-key-replacement-scope.json)
+用户于 2026-12-06（新加坡时间）批准在 S1 测试通道发布已验签的 Manager 序号 6，并仅为同一台备用 T1 登记新业务公钥。批准编号为 `R9-03-SPARE-S1-SEQ6-PUBLISH-AND-TRUST`。签名有效至 **2026-12-07 15:55:14（新加坡时间）**。Cloud 经代理访问站点被 HTTP 403 拦截，当前也无备用 T1 的 SSH 会话。 [正式验签报告](artifacts/r9-03-signing/replacement-manager-formal-signature-verification.json) · [已批准目标范围](artifacts/r9-03-signing/business-key-replacement-scope.json)
+
+备用 T1 首次现场回读确认主机身份和冻结 Updater，五个线上元数据文件也已通过校验。209,013,760 字节的镜像下载超过原 7 分钟总时限，流程在写入业务信任前停止。已经上传文件的操作员可以直接用新版步骤 2 重试。 [现场超时回执](artifacts/r9-03-signing/publication-readback-timeout.json)
 
 ## 1. 原 Mac 发布前核对
 
@@ -81,13 +83,13 @@ PY
 
 ## 2. 从备用 T1 回读六个在线文件并登记公钥
 
-站点发布完成后，在同一 Mac 仓库目录执行。输入原先已登记的备用 T1 SSH 目标或别名。备用 T1 会以冻结 Updater 验证两份签名，并流式读回约 209 MB 的 Manager TAR。在线字节、目标设备、实际前代、Updater 和事务空闲状态全部核对后才写入业务信任，并以原权限备份旧策略。整个操作只登记业务新公钥与序号下限 6。 [固定命令源码](https://github.com/chrenguo-stack/HomeAssistant_Anti/blob/7c4d197d2231b58bf6a0d4ebeb8ee7b3bdbae25b/experiments/n3w_t1_updater/apply_r9_03_spare_business_trust.py)
+站点发布完成后，在同一 Mac 仓库目录执行。输入原先已登记的备用 T1 SSH 目标或别名。备用 T1 会以冻结 Updater 验证两份签名，并流式读回约 209 MB 的 Manager TAR。镜像下载总时限为 30 分钟，下载期间约每 30 秒报告收到的字节数。单次底层读取仍使用既有 10 秒等待上限。在线字节、目标设备、实际前代、Updater 和事务空闲状态全部核对后才写入业务信任，并以原权限备份旧策略。整个操作只登记业务新公钥与序号下限 6。 [固定命令源码](https://github.com/chrenguo-stack/HomeAssistant_Anti/blob/abfe8016e520bd42818613be281fbdadf0dfaccb/experiments/n3w_t1_updater/apply_r9_03_spare_business_trust.py)
 
 ```bash
 (
   set -euo pipefail
   umask 077
-  pin='7c4d197d2231b58bf6a0d4ebeb8ee7b3bdbae25b'
+  pin='abfe8016e520bd42818613be281fbdadf0dfaccb'
   scripts='experiments/n3w_t1_updater'
   facts='docs/test-evidence/t1-ota-v1.4-s3/artifacts/r9-03-signing'
   printf '备用 T1 的已登记 SSH 目标或别名: '
@@ -123,12 +125,12 @@ PY
 )
 ```
 
-回传最后一行 JSON。`BUSINESS_TRUST_CUTOVER_VERIFIED` 表示六个 HTTPS 文件已回验、仅备用 T1 已登记公钥，且实际运行组合仍为 `0.0.6`。`STOP` 时保留原始回执供排查。候选准备、安装、服务重启、故障注入和 R9-04 等待后续各自的验收或授权。
+回传最后一行 JSON。`BUSINESS_TRUST_CUTOVER_VERIFIED` 表示六个 HTTPS 文件已回验、仅备用 T1 已登记公钥，且实际运行组合仍为 `0.0.6`。若再返回 `STOP`，回传 JSON 中的下载字节数、用时和原因字段便于定位。候选准备、安装、服务重启、故障注入和 R9-04 等待后续各自的验收或授权。
 
 ## 下一步任务计划
 
 收到现场回执后，复核 HTTPS 序号、清单和镜像摘要、备用机身份、新业务公钥和现行组合，归档现场证据，再检查 R9-03 候选冻结门禁。
 
-隔离回归共 112 项通过。包含真实 Ed25519 发布签名、完整 TAR 的流式摘要校验、索引回读期间变化、过期、忙碌、备份、写入失败时恢复原策略以及重复执行时保留策略原文件。现场操作结论以真实回执为准。
+新版隔离回归共 115 项通过，覆盖真实 Ed25519 发布签名、完整 TAR 的流式摘要、下载超过原 7 分钟仍可通过、新总时限和底层读取超时、索引回读期间变化、过期、事务忙碌、策略备份和恢复。现场完成状态待新版真实回执。
 
-`TEST_EVIDENCE_IDS=EV-20261206-018,EV-20261206-019`
+`TEST_EVIDENCE_IDS=EV-20261206-018,EV-20261206-019,EV-20261206-020,EV-20261206-021`

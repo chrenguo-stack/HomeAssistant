@@ -1,6 +1,6 @@
 ## Current T1 Core Stack OTA authority index — V1.4.1 / S3 (2026-12-05)
 
-R9-03 的 Manager 序号 6 已通过独立验签。用户已批准 S1 测试通道发布及同一台备用 T1 的业务公钥登记。现场发布和回执待由既有站点后台和原 Mac SSH 完成。 [发布与备用机登记交接](../test-evidence/t1-ota-v1.4-s3/20261206-R9-03-s1-publication-and-spare-trust-cutover.md)
+R9-03 的 Manager 序号 6 已通过独立验签。备用 T1 现场回读在镜像传输总时限处停止，业务公钥未写入。新版命令已通过隔离回归，待从原 Mac 重试步骤 2。 [发布与备用机登记交接](../test-evidence/t1-ota-v1.4-s3/20261206-R9-03-s1-publication-and-spare-trust-cutover.md)
 
 R9-03 本轮交付范围经用户批准调整。用户在升级前通过 HA 现有入口了解维护影响和操作要求，宿主独立执行并自动恢复，HA 恢复可用后由「系统更新状态」展示真实终态和运行版本。独立「OTA 进程状态页」保留隔离原型记录。本轮冻结门禁以更新后的清单为准。 [R9-03 冻结清单](N3W_T1_OTA_V1_4_1_R9_03_FREEZE_CHECKLIST_20261205.md)
 
