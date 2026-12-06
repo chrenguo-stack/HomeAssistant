@@ -3,8 +3,8 @@ set -euo pipefail
 umask 077
 
 revision=${1:?pass the exact source commit}
-mode=${2:?pass prepare or status}
-[[ "$revision" =~ ^[0-9a-f]{40}$ && ( "$mode" == prepare || "$mode" == status ) ]]
+mode=${2:?pass prepare, status or diagnose}
+[[ "$revision" =~ ^[0-9a-f]{40}$ && ( "$mode" == prepare || "$mode" == status || "$mode" == diagnose ) ]]
 test "$(git rev-parse "$revision^{commit}")" = "$revision"
 scripts='experiments/n3w_t1_updater'
 inputs='docs/test-evidence/t1-ota-v1.4-s3/artifacts/r9-03-signing'
@@ -16,6 +16,7 @@ stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
 git archive "$revision" -- "$scripts/inspect_spare_baseline.py" "$scripts/inspect_spare_signing_inputs.py" \
   "$scripts/inspect_r9_04_spare_preflight.py" "$scripts/apply_r9_03_spare_business_trust.py" \
+  "$scripts/diagnose_r9_05_manager_ha_offer.py" \
   "$scripts/run_spare_r9_05_manager_trial.py" "$inputs/manager-candidate-freeze.json" \
   "$inputs/replacement-manager-formal-signature-verification.json" "$inputs/r9-04-spare-preflight-live.json" |
   tar -x -C "$stage"
@@ -28,7 +29,7 @@ from pathlib import Path
 scripts, inputs = map(Path, sys.argv[1:3])
 print("import base64, json, sys\nfrom types import ModuleType")
 for name in ("inspect_spare_baseline", "inspect_spare_signing_inputs", "inspect_r9_04_spare_preflight",
-             "apply_r9_03_spare_business_trust", "run_spare_r9_05_manager_trial"):
+             "apply_r9_03_spare_business_trust", "diagnose_r9_05_manager_ha_offer", "run_spare_r9_05_manager_trial"):
     path = scripts / f"{name}.py"
     encoded = base64.b64encode(path.read_bytes()).decode()
     print(f"module = ModuleType({name!r})\nsys.modules[{name!r}] = module")

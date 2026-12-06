@@ -12,6 +12,7 @@ import time
 from datetime import UTC, datetime
 
 import apply_r9_03_spare_business_trust as state_access
+import diagnose_r9_05_manager_ha_offer as diagnose
 import inspect_r9_04_spare_preflight as preflight
 import inspect_spare_baseline as baseline
 import inspect_spare_signing_inputs as probe
@@ -202,7 +203,7 @@ def main(freeze, proof, prior, mode, approval):
     report = {"stage": "R9-05", "mode": mode, "approval_id": APPROVAL_ID,
               "observed_at_utc": datetime.now(UTC).isoformat()}
     try:
-        baseline.require(mode in {"prepare", "status"} and approval == APPROVAL_ID, "trial_scope_invalid")
+        baseline.require(mode in {"prepare", "status", "diagnose"} and approval == APPROVAL_ID, "trial_scope_invalid")
         slot = probe.device_identity(report)
         baseline.require(freeze["scope"] == proof["scope"] == "SPARE_T1_MANAGER_S1_CHANNEL_ONLY"
                          and freeze["component"] == "manager" and freeze["index_sequence"] == 6
@@ -221,7 +222,11 @@ def main(freeze, proof, prior, mode, approval):
         store, host = V2StateStore(baseline.STATE), LocalHost()
         product = ProductIntents(store)
         target = target_document(freeze, prior)
-        if mode == "prepare":
+        if mode == "diagnose":
+            offer_id = registered_offer(store, freeze, target)
+            report.update(diagnose.observe(product, host, freeze, prior, offer_id))
+            report.update(offer_id=offer_id, status="R9_05_HA_DISCOVERY_DIAGNOSED")
+        elif mode == "prepare":
             for unit in ("n3w-t1-ha-ota-ipc.socket", "n3w-t1-ha-recovery-retry.timer"):
                 baseline.require(baseline.run("/usr/bin/systemctl", "is-active", "--quiet", unit).returncode == 0,
                                  "required_product_unit_inactive")
@@ -231,12 +236,13 @@ def main(freeze, proof, prior, mode, approval):
             with state_access.product_worker_lock(store.root), store.lock():
                 offer_id = register_locked(store, product, host, freeze, prior, target)
             print(f"R9-05 Manager approval verified ({offer_id[:12]}). Waiting for the OTA timer.", file=sys.stderr, flush=True)
-        deadline = time.monotonic() + WAIT_SECONDS
-        while True:
-            report["status"] = inspect_trial(store, product, host, freeze, prior, target, report)
-            if mode == "status" or report["status"] != "R9_05_PREPARING" or time.monotonic() >= deadline:
-                break
-            time.sleep(10)
+        if mode != "diagnose":
+            deadline = time.monotonic() + WAIT_SECONDS
+            while True:
+                report["status"] = inspect_trial(store, product, host, freeze, prior, target, report)
+                if mode == "status" or report["status"] != "R9_05_PREPARING" or time.monotonic() >= deadline:
+                    break
+                time.sleep(10)
     except (KeyError, OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError) as error:
         report.update(status="STOP", reason=probe.reason(error))
     report["completed_at_utc"] = datetime.now(UTC).isoformat()
