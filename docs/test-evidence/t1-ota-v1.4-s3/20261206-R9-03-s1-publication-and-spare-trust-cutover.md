@@ -2,7 +2,13 @@
 
 用户于 2026-12-06（新加坡时间）批准在 S1 测试通道发布已验签的 Manager 序号 6，并仅为同一台备用 T1 登记新业务公钥。批准编号为 `R9-03-SPARE-S1-SEQ6-PUBLISH-AND-TRUST`。签名有效至 **2026-12-07 15:55:14（新加坡时间）**。Cloud 经代理访问站点被 HTTP 403 拦截，当前也无备用 T1 的 SSH 会话。 [正式验签报告](artifacts/r9-03-signing/replacement-manager-formal-signature-verification.json) · [已批准目标范围](artifacts/r9-03-signing/business-key-replacement-scope.json)
 
-备用 T1 首次现场回读确认主机身份和冻结 Updater，五个线上元数据文件也已通过校验。209,013,760 字节的镜像下载超过原 7 分钟总时限，流程在写入业务信任前停止。已经上传文件的操作员可以直接用新版步骤 2 重试。 [现场超时回执](artifacts/r9-03-signing/publication-readback-timeout.json)
+备用 T1 首次现场回读确认主机身份和冻结 Updater，五个线上元数据文件也已通过校验。209,013,760 字节的镜像下载超过原 7 分钟总时限，流程在写入业务信任前停止。新版步骤 2 已在同一台备用机完成回读和登记。 [现场超时回执](artifacts/r9-03-signing/publication-readback-timeout.json)
+
+## 现场完成回执
+
+2026-12-06 20:25（新加坡时间）启动的现场操作返回 `BUSINESS_TRUST_CUTOVER_VERIFIED`。备用 T1 从现有 S1 测试通道读回全部六个文件。Manager ARM64 TAR 的 209,013,760 字节用时 437 秒，大小和 SHA-256 均与正式签名及独立工件绑定吻合。回执确认业务公钥已登记，索引下限为 `6`。已接纳运行组合仍为 `0.0.6`，独立 Updater 保持 `0.2.0` 和原公钥。 [现场回执](artifacts/r9-03-signing/publication-and-spare-trust-readback.json) · [Manager 工件绑定](artifacts/r9-03-maintenance/manager-arm64-binding.json)
+
+归档时从 Mac 原始回传 ZIP 重新验过索引和发布清单，复核现场回执的主机身份、启动标识、Updater 槽位、已接纳前代、业务公钥、序号和镜像摘要。签名清单继续绑定 Manager 单组件迁移 `0.0.6 → 0.0.7`，并保持现行 HA、Broker 和运行绑定。该次现场发布与登记授权已执行完毕。候选准备和安装未执行。 [独立验签报告](artifacts/r9-03-signing/replacement-manager-formal-signature-verification.json) · [备用机前代](artifacts/r9-03-signing/spare-readback.json)
 
 ## 1. 原 Mac 发布前核对
 
@@ -129,8 +135,8 @@ PY
 
 ## 下一步任务计划
 
-收到现场回执后，复核 HTTPS 序号、清单和镜像摘要、备用机身份、新业务公钥和现行组合，归档现场证据，再检查 R9-03 候选冻结门禁。
+签名、精确工件、备用机前代、真实 HTTPS 回读和业务公钥登记均已复核。R9-03 停在正式冻结前。按清单确认冻结范围后，再用同一候选进行 R9-04 的备用机只读预检。 [R9-03 候选冻结清单](../../development/N3W_T1_OTA_V1_4_1_R9_03_FREEZE_CHECKLIST_20261205.md)
 
-新版隔离回归共 115 项通过，覆盖真实 Ed25519 发布签名、完整 TAR 的流式摘要、下载超过原 7 分钟仍可通过、新总时限和底层读取超时、索引回读期间变化、过期、事务忙碌、策略备份和恢复。现场完成状态待新版真实回执。
+新版隔离回归共 115 项通过，覆盖真实 Ed25519 发布签名、完整 TAR 的流式摘要、下载超过原 7 分钟仍可通过、新总时限和底层读取超时、索引回读期间变化、过期、事务忙碌、策略备份和恢复。
 
-`TEST_EVIDENCE_IDS=EV-20261206-018,EV-20261206-019,EV-20261206-020,EV-20261206-021`
+`TEST_EVIDENCE_IDS=EV-20261206-018,EV-20261206-019,EV-20261206-020,EV-20261206-021,EV-20261206-022`

@@ -1,0 +1,32 @@
+{
+  "accepted_release_id": "9368976c0ff9692e63859f365d2bde3782c29700e03f1b295bbda6b6aff2e29d",
+  "activation_phase": "COMMITTED",
+  "approval_id": "R9-03-SPARE-S1-SEQ6-PUBLISH-AND-TRUST",
+  "archive_downloaded_bytes": 209013760,
+  "archive_elapsed_seconds": 437,
+  "archive_expected_bytes": 209013760,
+  "boot_id_sha256": "d800205efd9f05c30534b8f2e9e4168748d8fcbbfba803df370f8eba4c1bdc20",
+  "business_key_sha256": "4cfe5eebd13a8c16e51d5bba8611e1b794ecbd8383408cd047631b444b9d417d",
+  "fixed_entry_sha256": "5be405c104cd1c72aaf21ab788666ceec77b10eca15fbe29d8776bb2e8b09e26",
+  "highest_accepted_version": "0.2.0",
+  "https": "VERIFIED",
+  "index_sequence": 6,
+  "installed_version": "0.2.0",
+  "maintenance_files": {
+    "updater-activation.json": true,
+    "updater-bootstrap.json": true,
+    "updater-installed.json": true,
+    "updater-trust.json": true
+  },
+  "manifest_sha256": "c769a3644d790b9d5c257243d88f2631757cf04e11b3aa63a512e9d45ab0c11a",
+  "minimum_index_sequence": 6,
+  "observed_at_utc": "2026-12-06T12:25:23.851165+00:00",
+  "published_metadata": "VERIFIED",
+  "slot_sha256": "3f3d275d7e2839fe29d06ce4b69603d2a60339ad0768fce4357cb32d3db8fa05",
+  "spare_identity": "MATCH",
+  "stage": "R9-03",
+  "status": "BUSINESS_TRUST_CUTOVER_VERIFIED",
+  "tar_sha256": "2a13b87995924a8d2f105dfe67042ce6bf47eee3f0fad26b0a939361bb586976",
+  "trust": "REGISTERED",
+  "updater_key_sha256": "90e381d5c5478adb02c18844576be430ddc143000cc1f8af7a72a156c3a72d24"
+}
