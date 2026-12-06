@@ -1,6 +1,6 @@
 ## Current T1 Core Stack OTA authority index — V1.4.1 / S3 (2026-12-05)
 
-R9-04 备用 T1 现场只读预检已通过。R9-05 遇到的 Updater 恢复锁冲突已修复，真实 systemd 隔离验收和 266 项回归通过。备用机固定入口更新待独立授权。 [修复验收与部署边界](../test-evidence/t1-ota-v1.4-s3/20261206-R9-05-updater-guard-lock-repair.md)
+R9-04 备用 T1 现场只读预检已通过。R9-05 遇到的 Updater 恢复锁冲突已修复，真实 systemd 隔离验收和 266 项回归通过。用户已单独批准备用机受控更换固定入口与绑定清单（`R9-05-SPARE-BOOTSTRAP-LOCK-REPAIR-REPLACE`），备份、核验与回退工具已通过 145 项回归，待原 Mac 现场执行；R9-05 安装待现场复核通过后恢复。 [审批范围](N3W_T1_OTA_V1_4_1_R9_05_BOOTSTRAP_REPLACE_SCOPE_20261206.md) · [修复验收与更换命令](../test-evidence/t1-ota-v1.4-s3/20261206-R9-05-updater-guard-lock-repair.md)
 
 R9-03 本轮交付范围经用户批准调整。用户在升级前通过 HA 现有入口了解维护影响和操作要求，宿主独立执行并自动恢复，HA 恢复可用后由「系统更新状态」展示真实终态和运行版本。独立「OTA 进程状态页」保留隔离原型记录。本轮冻结门禁以更新后的清单为准。 [R9-03 冻结清单](N3W_T1_OTA_V1_4_1_R9_03_FREEZE_CHECKLIST_20261205.md)
 
