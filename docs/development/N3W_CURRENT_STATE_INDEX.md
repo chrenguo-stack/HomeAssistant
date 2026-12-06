@@ -1,6 +1,6 @@
 ## Current T1 Core Stack OTA authority index — V1.4.1 / S3 (2026-12-05)
 
-R9-04 备用 T1 现场只读预检已通过。R9-05 首轮已获授权，现场诊断确认 Manager 批准和缓存仍为已过期的序号 `5`。待登记并回验序号 `6` 后继续 HA 安装。 [R9-05 现场诊断和登记命令](../test-evidence/t1-ota-v1.4-s3/20261206-R9-05-spare-manager-normal-trial.md)
+R9-04 备用 T1 现场只读预检已通过。R9-05 首轮登记在 Manager 恢复保护处停止，固定启动器与业务事务的目录锁冲突已用精确工件复现。安装暂停，待确认 Updater 修复范围。 [R9-05 现场回执与复现](../test-evidence/t1-ota-v1.4-s3/20261206-R9-05-spare-manager-normal-trial.md)
 
 R9-03 本轮交付范围经用户批准调整。用户在升级前通过 HA 现有入口了解维护影响和操作要求，宿主独立执行并自动恢复，HA 恢复可用后由「系统更新状态」展示真实终态和运行版本。独立「OTA 进程状态页」保留隔离原型记录。本轮冻结门禁以更新后的清单为准。 [R9-03 冻结清单](N3W_T1_OTA_V1_4_1_R9_03_FREEZE_CHECKLIST_20261205.md)
 

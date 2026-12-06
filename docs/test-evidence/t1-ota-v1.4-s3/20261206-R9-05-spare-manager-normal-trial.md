@@ -2,6 +2,16 @@
 
 2026-12-06（新加坡时间），用户批准首轮正常升级，授权编号为 `R9-05-SPARE-MANAGER-SEQ6-NORMAL-ONE-CLICK`。仅使用 R9-04 已确认的同一台备用 T1、S1 测试通道序号 `6` 和 Manager 单组件候选 `0.0.6 → 0.0.7`。签名有效至 **2026-12-07 15:55:14（新加坡时间）**。现场登记与安装待原 Mac 和真实 HA 入口执行。 [首轮授权范围](../../development/N3W_T1_OTA_V1_4_1_R9_05_MANAGER_TRIAL_SCOPE_20261206.md) · [冻结候选](artifacts/r9-03-signing/manager-candidate-freeze.json) · [备用机只读证据](20261206-R9-04-spare-read-only-preflight.md)
 
+## 当前阻塞：Updater 恢复检查与业务事务争用同一把锁
+
+2026-12-06 22:26（新加坡时间），现场重新登记时在恢复保护检查返回 `manager_recovery_guard_not_available`。回执确认同一备用机和冻结 Updater `0.2.0`。按固定入口的执行顺序，恢复保护检查在新批准写入之前。暂停继续登记和安装。 [现场回执与复现实测](artifacts/r9-03-signing/r9-05-manager-recovery-guard-lock.json)
+
+隔离环境从工件 `15860198124` 提取与现场摘要一致的固定启动器和 Updater 槽位，使用临时的已提交启动记录和两个独立进程。固定入口未遇锁时返回 `MANAGER_TARGET_ACCEPTANCE_V1`。当父进程持有业务事务的状态目录锁时，同一入口执行能力检查和 systemd 的 `--check-application-start` 均返回 `updater_bootstrap_io_unavailable`。同一槽位自身的能力检查在隔离对照中通过，固定入口也在父进程释放锁后恢复成功。
+
+冻结的正常 Manager 安装在持有业务锁时调用同一恢复保护检查。后续正常激活和回退还会在锁内通过 systemd 启动应用服务，该服务的 `ExecCondition` 也经过固定入口。因此不能用移动登记脚本里的检查来完成本轮验收。修复和验证对象是 Updater 固定入口与业务事务的锁配合。
+
+待确认单独进入 Updater 恢复锁修复。修复验收须用固定入口和真实 systemd 条件覆盖 Manager 正常启动、失败后恢复启动、Updater 激活中的拒绝、槽位身份校验以及并发业务请求。备用机安装修复须按 Updater 独立维护范围授权。恢复保护验证通过后，再按有效签名恢复 R9-05。若序号 `6` 已过期，按通道的序号与签名规则办理新的发布。
+
 操作员报告准备命令返回 `R9_05_READY_FOR_ONE_HA_CLICK`，进入 HA 后未看到目标 `fresh-dc1b3bde17ff`。当前 Manager 源码从宿主读到 `UPGRADE` 候选后，通过 MQTT 发现发布名为「升级 Manager fresh-dc1b3bde17ff」的按钮，归在 N3-W T1 设备页的控件中。现场先走只读诊断，等核实按钮再继续。 [当前 Manager 按钮源码](https://github.com/chrenguo-stack/HomeAssistant_Anti/blob/051ee767a901b52131386470ed8d5fa96a82d2f7/host/greenhouse-manager/src/greenhouse_manager/runtime/ha_update.py#L192) · [S1 同类现象的现场证据](../t1-ota-v1.4-s1/20261203-S1-06-one-click-entry.md#实机确认-manager-按钮发现的-acl-缺项)
 
 ## HA 没看到目标按钮时的只读诊断
@@ -63,6 +73,6 @@
 
 冻结 Updater 的相关回归共 126 项通过。登记保护、写后回读失败恢复、只登记一次、准确镜像准备和宿主终态对照均在隔离目录中验证。Mac 命令用 SSH 替身验证固定入口。云端没有备用 T1 的 SSH 入口，线上真实候选登记及安装结果待现场回执。
 
-新版登记入口通过 132 项隔离回归。下一步从原 Mac 登记序号 `6`，回验实际新候选后再核对 HA 按钮。实际安装后，核对同一请求、宿主事务、实际 Manager 版本、同伴组件及 HA 展示并归档。人为故障注入及断电断网属于后续独立验收。
+新版登记入口通过 132 项隔离回归。实机恢复保护锁问题另由本页顶部的复现与修复边界跟踪。实际安装后，核对同一请求、宿主事务、实际 Manager 版本、同伴组件及 HA 展示并归档。人为故障注入及断电断网属于后续独立验收。
 
-`TEST_EVIDENCE_IDS=EV-20261206-029,EV-20261206-030,EV-20261206-031,EV-20261206-032,EV-20261206-033,EV-20261206-034,EV-20261206-035,EV-20261206-036`
+`TEST_EVIDENCE_IDS=EV-20261206-029,EV-20261206-030,EV-20261206-031,EV-20261206-032,EV-20261206-033,EV-20261206-034,EV-20261206-035,EV-20261206-036,EV-20261206-037,EV-20261206-038`
