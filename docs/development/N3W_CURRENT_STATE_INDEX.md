@@ -1,6 +1,6 @@
 ## Current T1 Core Stack OTA authority index — V1.4.1 / S3 (2026-12-05)
 
-R9-03 的 Manager 序号 6 已完成 S1 测试通道发布和备用 T1 完整回读。备用机已登记新业务公钥。已接纳运行组合仍为 `0.0.6`，停在正式候选冻结前。 [现场证据](../test-evidence/t1-ota-v1.4-s3/20261206-R9-03-s1-publication-and-spare-trust-cutover.md)
+R9-03 已正式冻结 Manager 单组件候选 `0.0.6 → 0.0.7`，S1 测试通道序号 `6`。R9-04 进入备用机只读预检，现场回执待原 Mac 执行。 [冻结清单](N3W_T1_OTA_V1_4_1_R9_03_FREEZE_CHECKLIST_20261205.md) · [R9-04 只读预检](../test-evidence/t1-ota-v1.4-s3/20261206-R9-04-spare-read-only-preflight.md)
 
 R9-03 本轮交付范围经用户批准调整。用户在升级前通过 HA 现有入口了解维护影响和操作要求，宿主独立执行并自动恢复，HA 恢复可用后由「系统更新状态」展示真实终态和运行版本。独立「OTA 进程状态页」保留隔离原型记录。本轮冻结门禁以更新后的清单为准。 [R9-03 冻结清单](N3W_T1_OTA_V1_4_1_R9_03_FREEZE_CHECKLIST_20261205.md)
 
