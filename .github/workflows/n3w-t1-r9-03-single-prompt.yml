@@ -1,0 +1,47 @@
+name: N3W T1 R9-03 single-prompt signing rehearsal
+
+on:
+  push:
+    branches: [verify/n3w-t1-r9-03-single-prompt-20261206]
+    paths: [.github/workflows/n3w-t1-r9-03-single-prompt.yml]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  offline-rehearsal:
+    if: github.repository == 'chrenguo-stack/HomeAssistant_Anti'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Use exact original archives and a disposable trust root
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 022
+          cd "$RUNNER_TEMP"
+          download() {
+            if ! gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$1/zip" > "$2" 2>download-error; then
+              sed -E 's@https://([^/]+)/[^" ]+@https://\1/[redacted]@g' download-error >&2
+              return 1
+            fi
+            printf '%s  %s\n' "$3" "$2" | sha256sum --check
+          }
+          download 15944516210 manager.zip 9115802ff9a2d69789796aa640c07fd9fde5af5cb9f65eb3e56591f2e44f8193
+          download 15860198124 updater.zip 1871eaf5b1ea3a52d2ecf2e85a4210b812ed6759f5a42dfc58e9d17a94c431ce
+          unzip -p updater.zip recovery.zip > recovery.zip
+          unzip -p recovery.zip ha-recovery.pyz > ha-recovery.pyz
+          printf '%s  ha-recovery.pyz\n' '3f3d275d7e2839fe29d06ce4b69603d2a60339ad0768fce4357cb32d3db8fa05' | sha256sum --check
+          export PYTHONPATH="$RUNNER_TEMP/ha-recovery.pyz:$GITHUB_WORKSPACE/tools:$GITHUB_WORKSPACE/experiments/n3w_t1_updater"
+          python -c 'from n3w_t1_core_updater_release_contract import __file__; assert "ha-recovery.pyz" in __file__'
+          python "$GITHUB_WORKSPACE/tests/tools/r9_03_manager_signing_rehearsal.py" "$RUNNER_TEMP/manager.zip" | tee rehearsal.json
+          jq -e '.rehearsal == "PASS" and .sequence == 6 and .actions.manager == "UPGRADE" and .runtime_contract_action == "KEEP" and .replacement_rehearsal.result == "PASS" and .replacement_rehearsal.encrypted_replacement_key_single_prompt' rehearsal.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r9-03-manager-signing-rehearsal
+          path: ${{ runner.temp }}/rehearsal.json
+          if-no-files-found: error
