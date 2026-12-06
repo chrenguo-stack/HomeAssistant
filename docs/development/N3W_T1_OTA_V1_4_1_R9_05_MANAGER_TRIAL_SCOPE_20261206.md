@@ -1,6 +1,6 @@
 # R9-05 · 首轮 Manager 实机验收审批范围
 
-状态为待授权。R9-04 已在同一台备用 T1 通过现场只读预检。本次拟执行一笔正常升级验收。批准范围为在该备用机登记一个有时限的 Manager 候选批准，由现有宿主流程准备候选，再由操作员在 Home Assistant 的 T1 设备页对该候选点击一次「升级」。 [R9-04 现场回执](../test-evidence/t1-ota-v1.4-s3/20261206-R9-04-spare-read-only-preflight.md#现场验收通过) · [R9-03 冻结输入](../test-evidence/t1-ota-v1.4-s3/artifacts/r9-03-signing/manager-candidate-freeze.json)
+状态为已授权，待现场执行。授权编号为 `R9-05-SPARE-MANAGER-SEQ6-NORMAL-ONE-CLICK`。R9-04 已在同一台备用 T1 通过现场只读预检。批准范围为在该备用机登记一个有时限的 Manager 候选批准，由现有宿主流程准备候选，再由操作员在 Home Assistant 的 T1 设备页对该候选点击一次「升级」。 [R9-04 现场回执](../test-evidence/t1-ota-v1.4-s3/20261206-R9-04-spare-read-only-preflight.md#现场验收通过) · [R9-03 冻结输入](../test-evidence/t1-ota-v1.4-s3/artifacts/r9-03-signing/manager-candidate-freeze.json)
 
 ## 绑定条件
 
@@ -20,4 +20,4 @@
 2. 观察现有宿主定时器准备准确候选。准备完成后，由操作员在真实 HA 的 T1 设备页点击一次 Manager「升级」，记录点击时间、同一更新意图和宿主事务结果。
 3. 成功时核对宿主健康提交、已接纳组合 `0.0.7`、运行中的目标 Manager、其余组件及业务链路，以及 HA 展示的终态和实际运行版本。记录从点击到恢复可用的实际耗时。若宿主自动恢复到原版本，保留持久账本、实际组合和 HA 状态，按回滚结果归档。
 
-下一步在确认本页范围后，生成并复核专用现场命令。R9-04 预检回执提供前代证据，现场执行仍以当时的实测结果为准。 [S1 同一真实入口历史验收](../test-evidence/t1-ota-v1.4-s1/20261204-S1-06-manager-https-channel-verification.md) · [维护提示及用户结果隔离验收](../test-evidence/t1-ota-v1.4-s3/20261206-R9-03-maintenance-journey.md)
+专用现场命令已复核，待在原 Mac 和真实 HA 入口执行。R9-04 预检回执提供前代证据，现场执行以当时的实测结果为准。 [R9-05 现场命令](../test-evidence/t1-ota-v1.4-s3/20261206-R9-05-spare-manager-normal-trial.md) · [S1 同一真实入口历史验收](../test-evidence/t1-ota-v1.4-s1/20261204-S1-06-manager-https-channel-verification.md) · [维护提示及用户结果隔离验收](../test-evidence/t1-ota-v1.4-s3/20261206-R9-03-maintenance-journey.md)
