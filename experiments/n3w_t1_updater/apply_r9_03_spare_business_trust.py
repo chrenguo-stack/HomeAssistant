@@ -28,12 +28,6 @@ def canonical(document):
     return json.dumps(document, sort_keys=True, separators=(",", ":")).encode()
 
 
-def check_bytes(raw, facts):
-    baseline.require(len(raw) == facts["bytes"] and probe.digest(raw) == facts["sha256"],
-                     "published_file_bytes_differ")
-    return raw
-
-
 def verify_archive(host, path, release, report):
     from n3w_t1_core_updater_release_contract import require_unexpired
     from n3w_t1_core_updater_signed_release import open_release_archive
@@ -70,47 +64,21 @@ def verify_archive(host, path, release, report):
 
 
 def verify_published(scope, proof, key, report):
-    from n3w_t1_core_updater_release_contract import (
-        CHECKER_CAPABILITIES,
-        INDEX_LIMIT,
-        RELEASE_LIMIT,
-        SignedMetadata,
-        verify_component_index,
-        verify_component_release,
-    )
-    from n3w_t1_core_updater_signed_release import _fetch_https
+    from n3w_t1_core_updater_release_contract import INDEX_LIMIT
 
     host, prefix = probe.CHANNEL_HOST, probe.CHANNEL_PREFIX
     facts = proof["return_members"]
-
-    def exact(path, name, limit):
-        return check_bytes(_fetch_https(host, f"{prefix}/{path}", limit), facts[name])
-
-    index = exact("index.json", "index.json", INDEX_LIMIT)
-    index_sig = exact("index.json.sig", "index.json.sig", 64)
-    parsed = verify_component_index(index, index_sig, key, NEXT_SEQUENCE)
-    baseline.require(len(parsed["entries"]) == 1, "published_component_scope_differs")
-    release_path = parsed["entries"][0]["release_path"]
-    manifest = exact(release_path, "release.json", RELEASE_LIMIT)
-    manifest_sig = exact(release_path + ".sig", "release.json.sig", 64)
-    exact(release_path + ".compatibility.json", "compatibility.json", RELEASE_LIMIT)
-    release = verify_component_release(
-        SignedMetadata(index, index_sig, manifest, manifest_sig), key=key, minimum_sequence=NEXT_SEQUENCE,
-        updater_version="0.2.0", updater_capabilities=CHECKER_CAPABILITIES,
-    )
-    baseline.require(release.component == "manager" and release.pin.index_sequence == NEXT_SEQUENCE
+    release = probe.verify_candidate_metadata(proof, key)
+    baseline.require(release.pin.index_sequence == NEXT_SEQUENCE
                      and release.pin.release_id == scope["target_release_id"]
-                     and release.predecessor_id == proof["predecessor_release_id"]
-                     and release.predecessor_runtime_sha256 == scope["predecessor_runtime_sha256"]
-                     and release.expires_at_unix == proof["expires_at_unix"]
-                     and release.archive_size == proof["tar_bytes"]
-                     and release.archive_sha256 == proof["tar_sha256"], "published_release_binding_differs")
+                     and release.predecessor_runtime_sha256 == scope["predecessor_runtime_sha256"],
+                     "published_release_binding_differs")
     report.update(published_metadata="VERIFIED", index_sequence=release.pin.index_sequence,
                   manifest_sha256=release.pin.manifest_sha256)
     verify_archive(host, f"{prefix}/{release.archive_path}", release, report)
     # Detect an index switch or inconsistent edge cache during the full TAR read.
-    exact("index.json", "index.json", INDEX_LIMIT)
-    exact("index.json.sig", "index.json.sig", 64)
+    probe.read_published_file("index.json", facts["index.json"], INDEX_LIMIT)
+    probe.read_published_file("index.json.sig", facts["index.json.sig"], 64)
     return release
 
 

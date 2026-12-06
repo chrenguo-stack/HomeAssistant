@@ -21,6 +21,7 @@ from test_n3w_t1_core_updater_release_contract import EXPIRY, make_manifest, mak
 
 sys.path.append(str(Path(__file__).resolve().parents[2] / "experiments/n3w_t1_updater"))
 import apply_r9_03_spare_business_trust as cutover
+import inspect_r9_04_spare_preflight as preflight
 
 
 @pytest.fixture
@@ -216,3 +217,77 @@ def test_apply_writes_only_business_policy_and_backup(inputs, monkeypatch):
     assert report["https"] == "VERIFIED" and report["trust"] == "REGISTERED"
     assert set(inputs.root.iterdir()) == {inputs.root / "trust.json", inputs.root / "trust.r9-03-seq6.before.json"}
     assert updater.read_bytes() == updater_bytes
+
+
+@pytest.fixture
+def frozen_preflight(inputs):
+    release = inputs.release
+    freeze = {"schema": "gh.n3w-t1-r9-03-manager-candidate-freeze/1",
+              "status": "FROZEN_FOR_SPARE_READ_ONLY_PREFLIGHT", "scope": inputs.scope["scope"],
+              "component": "manager", "channel_origin": inputs.scope["origin"],
+              "business_key_sha256": inputs.scope["replacement_business_key_sha256"],
+              "updater_key_sha256": "d" * 64, "updater_version": "0.2.0", "updater_pyz_sha256": "e" * 64,
+              "index_sequence": 6, "index_sha256": release.pin.index_sha256,
+              "manifest_sha256": release.pin.manifest_sha256, "target_release_id": release.pin.release_id,
+              "predecessor_release_id": release.predecessor_id, "predecessor_stack_version": "0.0.6",
+              "predecessor_runtime_sha256": release.predecessor_runtime_sha256,
+              "manager_image": release.target_image, "compatibility_sha256": release.compatibility_sha256,
+              "archive_bytes": release.archive_size, "archive_sha256": release.archive_sha256,
+              "expires_at_unix": EXPIRY, "target_stack_version": "0.0.7", "cutover_evidence_id": "EV-20261206-022"}
+    channel = {"origin": freeze["channel_origin"], "business_key_sha256": freeze["business_key_sha256"],
+               "updater_key_sha256": freeze["updater_key_sha256"], "policy_minimum_sequence": 6,
+               "local_maximum_observed_sequence": 6}
+    return freeze, channel
+
+
+def test_preflight_checks_frozen_metadata_and_only_opens_archive(inputs, frozen_preflight, monkeypatch):
+    freeze, channel = frozen_preflight
+
+    class PrefixOnly(io.BytesIO):
+        def read1(self, size=-1):
+            assert size == 1
+            return super().read1(size)
+
+    serve(monkeypatch, inputs, stream=PrefixOnly)
+    observed = preflight.published_candidate(freeze, inputs.proof, channel, inputs.key)
+    assert observed["signature"] == "VERIFIED" and observed["archive"] == "REACHABLE"
+    assert observed["target_release_id"] == freeze["target_release_id"]
+    assert (inputs.root / "trust.json").read_bytes() == inputs.old_raw
+
+
+def test_preflight_stops_on_channel_drift_or_nonfrozen_candidate(inputs, frozen_preflight, monkeypatch):
+    freeze, channel = frozen_preflight
+    serve(monkeypatch, inputs)
+    with pytest.raises(RuntimeError, match="frozen_channel_policy_differs"):
+        preflight.published_candidate(freeze, inputs.proof, {**channel, "local_maximum_observed_sequence": 7}, inputs.key)
+    with pytest.raises(RuntimeError, match="frozen_candidate_differs"):
+        preflight.published_candidate({**freeze, "manifest_sha256": "f" * 64}, inputs.proof, channel, inputs.key)
+
+
+def test_preflight_rejects_changed_predecessor_before_reporting_success(inputs, frozen_preflight, monkeypatch):
+    freeze, channel = frozen_preflight
+    serve(monkeypatch, inputs)
+
+    def sample(report, slot, *, business_key_sha256, read_published):
+        assert business_key_sha256 == freeze["business_key_sha256"]
+        channel["published_index"] = read_published(channel, inputs.key)
+        report.update(channel=channel, accepted_release={"release_id": "f" * 64, "stack_version": "0.0.6"},
+                      runtime_binding_sha256=freeze["predecessor_runtime_sha256"])
+        return "BASELINE_OBSERVED"
+
+    monkeypatch.setattr(preflight.probe, "sample", sample)
+    report = {"installed_version": "0.2.0", "slot_sha256": freeze["updater_pyz_sha256"]}
+    with pytest.raises(RuntimeError, match="frozen_predecessor_differs"):
+        preflight.read_preflight(freeze, inputs.proof, report, inputs.root)
+    assert "status" not in report
+
+
+def test_preflight_reports_rejected_device_as_stop_receipt(monkeypatch, capsys):
+    def reject(_):
+        raise RuntimeError("spare_t1_identity_mismatch")
+
+    monkeypatch.setattr(preflight.probe, "device_identity", reject)
+    assert preflight.main({}, {}) == 2
+    report = json.loads(capsys.readouterr().out)
+    assert report["stage"] == "R9-04" and report["scope"] == "read_only"
+    assert report["status"] == "STOP" and report["reason"] == "spare_t1_identity_mismatch"

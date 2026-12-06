@@ -50,7 +50,7 @@ def device_identity(report: dict) -> Path:
     return slot
 
 
-def local_channel(root, records):
+def local_channel(root, records, *, business_key_sha256=None):
     from n3w_t1_core_updater_ha_ipc import read_local_release_input
     from n3w_t1_core_updater_release_contract import (
         INDEX_LIMIT,
@@ -66,7 +66,8 @@ def local_channel(root, records):
     baseline.require((host, prefix) == (CHANNEL_HOST, CHANNEL_PREFIX), "business_channel_changed")
     business_fingerprint = digest(key)
     updater_fingerprint = digest(_updater_trust_key(root.parent))
-    baseline.require(business_fingerprint == BUSINESS_KEY_SHA256, "business_trust_key_changed")
+    expected = BUSINESS_KEY_SHA256 if business_key_sha256 is None else business_key_sha256
+    baseline.require(business_fingerprint == expected, "business_trust_key_changed")
     baseline.require(updater_fingerprint == UPDATER_KEY_SHA256, "updater_trust_key_changed")
     committed = {}
     for record in records.values():
@@ -128,6 +129,49 @@ def published_index(channel, key):
             "below_local_maximum": sequence < channel["local_maximum_observed_sequence"]}
 
 
+def read_published_file(path, facts, limit):
+    from n3w_t1_core_updater_signed_release import _fetch_https
+
+    raw = _fetch_https(CHANNEL_HOST, f"{CHANNEL_PREFIX}/{path}", limit)
+    baseline.require(len(raw) == facts["bytes"] and digest(raw) == facts["sha256"],
+                     "published_file_bytes_differ")
+    return raw
+
+
+def verify_candidate_metadata(proof, key):
+    from n3w_t1_core_updater_release_contract import (
+        CHECKER_CAPABILITIES,
+        INDEX_LIMIT,
+        RELEASE_LIMIT,
+        SignedMetadata,
+        verify_component_index,
+        verify_component_release,
+    )
+
+    facts = proof["return_members"]
+    sequence = proof["index_sequence"]
+    index = read_published_file("index.json", facts["index.json"], INDEX_LIMIT)
+    index_sig = read_published_file("index.json.sig", facts["index.json.sig"], 64)
+    parsed = verify_component_index(index, index_sig, key, sequence)
+    baseline.require(len(parsed["entries"]) == 1, "published_component_scope_differs")
+    path = parsed["entries"][0]["release_path"]
+    manifest = read_published_file(path, facts["release.json"], RELEASE_LIMIT)
+    manifest_sig = read_published_file(path + ".sig", facts["release.json.sig"], 64)
+    read_published_file(path + ".compatibility.json", facts["compatibility.json"], RELEASE_LIMIT)
+    release = verify_component_release(
+        SignedMetadata(index, index_sig, manifest, manifest_sig), key=key, minimum_sequence=sequence,
+        updater_version="0.2.0", updater_capabilities=CHECKER_CAPABILITIES,
+    )
+    baseline.require(release.component == "manager" and release.pin.index_sequence == sequence
+                     and release.pin.release_id == proof["target_release_id"]
+                     and release.predecessor_id == proof["predecessor_release_id"]
+                     and release.predecessor_runtime_sha256 == proof["predecessor_runtime_sha256"]
+                     and release.expires_at_unix == proof["expires_at_unix"]
+                     and release.archive_size == proof["tar_bytes"]
+                     and release.archive_sha256 == proof["tar_sha256"], "published_release_binding_differs")
+    return release
+
+
 def collect(report: dict) -> str:
     slot = device_identity(report)
     for name in ("DOCKER_CONTEXT", "DOCKER_TLS", "DOCKER_TLS_VERIFY"):
@@ -141,7 +185,8 @@ def collect(report: dict) -> str:
         sys.path.remove(str(slot))
 
 
-def sample(report: dict, slot: Path) -> str:
+def sample(report: dict, slot: Path, *, business_key_sha256=None,
+           read_published=published_index) -> str:
     from n3w_t1_core_updater_bootstrap import require_updater_idle
     from n3w_t1_core_updater_common import COMPOSE
     from n3w_t1_core_updater_host import LocalHost
@@ -167,7 +212,7 @@ def sample(report: dict, slot: Path) -> str:
         baseline.require(active is None and not pending, "ota_transaction_active")
         accepted = read_accepted_release(root)
         observed = host._observe_runtime_bindings_v2()
-        channel, key = local_channel(root, records)
+        channel, key = local_channel(root, records, business_key_sha256=business_key_sha256)
         running = {component: {name: runtime[name] for name in ("image_ref", "image_id", "platform")}
                    for component, runtime in observed["runtime"].items()}
         baseline.require(running["manager"]["image_ref"] != TARGET_MANAGER, "manager_already_at_target")
@@ -182,7 +227,7 @@ def sample(report: dict, slot: Path) -> str:
 
     observed, records, key = snapshot()
     try:
-        remote = published_index(observed["channel"], key)
+        remote = read_published(observed["channel"], key)
     except (OSError, RuntimeError, ValueError) as error:
         remote = {"signature": "UNVERIFIED", "reason": reason(error)}
     baseline.require((observed, records, key) == snapshot(), "signing_input_snapshot_changed")
