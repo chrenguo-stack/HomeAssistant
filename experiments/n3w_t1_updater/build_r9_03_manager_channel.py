@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import argparse
 import base64
+import getpass
 import hashlib
 import json
 import shutil
 import subprocess
 import tempfile
 import time
+import warnings
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
@@ -232,15 +234,39 @@ def build(receipt, binding, archive_zip, public, current, sign, verify, output,
     return result
 
 
-def openssl_callbacks(openssl, private, scratch):
+def openssl_callbacks(openssl, private, scratch, *, expected_public=None):
     version = subprocess.check_output((openssl, "version"), text=True)
     require(version.startswith("OpenSSL 3."), "openssl_3_required")
     payload, signature, public = (scratch / name for name in ("payload", "signature", "public.der"))
+    passphrase = None
 
     def sign(raw):
+        nonlocal passphrase
+        password_option = ()
+        if expected_public is not None:
+            password_option = ("-passin", "stdin")
+            if passphrase is None:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error", getpass.GetPassWarning)
+                    try:
+                        phrase = getpass.getpass("Enter pass phrase for the S1 business private key: ")
+                    except (getpass.GetPassWarning, EOFError) as error:
+                        raise ValueError("interactive_terminal_required_for_signing") from error
+                entered = phrase.encode("utf-8") + b"\n"
+                result = subprocess.run(
+                    (openssl, "pkey", "-in", str(private), *password_option, "-pubout", "-outform", "DER"),
+                    input=entered, capture_output=True, check=False,
+                )
+                require(result.returncode == 0, "signing_private_key_unlock_failed")
+                require(result.stdout == expected_public, "signing_private_key_public_mismatch")
+                passphrase = entered
         payload.write_bytes(raw)
-        return subprocess.check_output((openssl, "pkeyutl", "-sign", "-rawin", "-inkey", str(private),
-                                        "-in", str(payload)))
+        result = subprocess.run(
+            (openssl, "pkeyutl", "-sign", "-rawin", "-inkey", str(private), *password_option, "-in", str(payload)),
+            input=passphrase, capture_output=True, check=False,
+        )
+        require(result.returncode == 0, "signing_private_key_operation_failed")
+        return result.stdout
 
     def verify(key, raw, signed):
         require(len(signed) == 64, "ed25519_signature_length_invalid")
@@ -266,11 +292,16 @@ def main():
     current = tuple((args.current_index_dir / name).read_bytes() for name in ("index.json", "index.json.sig"))
     previous_public = args.previous_public_key.read_bytes() if args.previous_public_key else None
     approved_replacement = json.loads(args.rotation_approval.read_bytes()) if args.rotation_approval else None
+    public_key = args.public_key.read_bytes()
     with tempfile.TemporaryDirectory(prefix="r903-ed25519-") as folder:
-        sign, verify = openssl_callbacks(args.openssl, args.private_key.resolve(strict=True), Path(folder))
-        result = build(receipt, binding, args.artifact, args.public_key.read_bytes(), current, sign, verify,
-                       args.output.absolute(), previous_public=previous_public,
-                       approved_replacement=approved_replacement)
+        try:
+            sign, verify = openssl_callbacks(args.openssl, args.private_key.resolve(strict=True), Path(folder),
+                                              expected_public=public_key)
+            result = build(receipt, binding, args.artifact, public_key, current, sign, verify,
+                           args.output.absolute(), previous_public=previous_public,
+                           approved_replacement=approved_replacement)
+        except ValueError as error:
+            raise SystemExit(f"STOP: {error}") from None
     print(json.dumps(result, sort_keys=True))
 
 

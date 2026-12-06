@@ -3,10 +3,11 @@ import argparse
 import base64
 import copy
 import json
+import secrets
 import subprocess
 import tempfile
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from build_r9_03_manager_channel import (
     BINDING,
@@ -30,11 +31,14 @@ from n3w_t1_core_updater_v2_common import sha256_bytes
 
 def rehearse_replacement(receipt, binding, artifact, root, previous_public, current, verify):
     secret = root / "replacement.pem"
-    subprocess.run(("/usr/bin/openssl", "genpkey", "-algorithm", "ED25519", "-out", str(secret)), check=True)
+    passphrase = secrets.token_urlsafe(24)
+    subprocess.run(("/usr/bin/openssl", "genpkey", "-algorithm", "ED25519", "-aes-256-cbc",
+                    "-pass", "stdin", "-out", str(secret)), input=(passphrase + "\n").encode(), check=True)
     public = subprocess.check_output(
-        ("/usr/bin/openssl", "pkey", "-in", str(secret), "-pubout", "-outform", "DER")
+        ("/usr/bin/openssl", "pkey", "-in", str(secret), "-passin", "stdin", "-pubout", "-outform", "DER"),
+        input=(passphrase + "\n").encode(),
     )
-    sign, _ = openssl_callbacks("/usr/bin/openssl", secret, root)
+    sign, _ = openssl_callbacks("/usr/bin/openssl", secret, root, expected_public=public)
     _, target, _, _, _ = material(receipt, binding)
     approval = rotation_approval(receipt, binding, target["release_id"], sha256_bytes(public))
     forbidden_sign = Mock(side_effect=AssertionError("candidate signed before approval checks"))
@@ -52,8 +56,10 @@ def rehearse_replacement(receipt, binding, artifact, root, previous_public, curr
             raise AssertionError("invalid replacement input passed")
     forbidden_sign.assert_not_called()
     require(not output.exists(), "rejected_replacement_created_output")
-    result = build(receipt, binding, artifact, public, current, sign, verify, output,
-                   previous_public=previous_public, approved_replacement=approval)
+    with patch("getpass.getpass", return_value=passphrase) as prompt:
+        result = build(receipt, binding, artifact, public, current, sign, verify, output,
+                       previous_public=previous_public, approved_replacement=approval)
+    prompt.assert_called_once()
     require(result["previous_business_key_sha256"] == sha256_bytes(previous_public), "old_key_binding_drift")
     index_bytes = (output / "site/index.json").read_bytes()
     index_signature = (output / "site/index.json.sig").read_bytes()
@@ -80,7 +86,8 @@ def rehearse_replacement(receipt, binding, artifact, root, previous_public, curr
             raise AssertionError("invalid rotated index passed")
     return {"previous_index_verified_with_old_key": True, "new_release_verified_with_replacement_key": True,
             "wrong_previous_key_and_changed_approval_rejected": True, "older_sequence_rejected": True,
-            "old_key_cannot_verify_new_index": True, "result": "PASS"}
+            "old_key_cannot_verify_new_index": True, "encrypted_replacement_key_single_prompt": True,
+            "result": "PASS"}
 
 
 def main():
