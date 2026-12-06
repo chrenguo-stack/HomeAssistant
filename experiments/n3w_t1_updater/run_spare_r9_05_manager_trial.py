@@ -115,15 +115,39 @@ def register_locked(store, product, host, freeze, prior, target):
     return offer_id
 
 
+def approval_differences(approval, freeze, target):
+    from n3w_t1_core_updater_product_intent import APPROVAL_SCHEMA
+
+    expected = {"schema": APPROVAL_SCHEMA, "manifest_sha256": freeze["manifest_sha256"],
+                "expires_at_unix": freeze["expires_at_unix"], "target": target}
+    return [name for name, value in expected.items() if approval.get(name) != value]
+
+
 def registered_offer(store, freeze, target):
-    from n3w_t1_core_updater_product_intent import APPROVAL_SCHEMA, _read
+    from n3w_t1_core_updater_product_intent import _read
 
     approval, offer_id = _read(store.root / "signed-releases" / APPROVAL_FILE, 16384)
-    baseline.require(approval.get("schema") == APPROVAL_SCHEMA
-                     and approval.get("manifest_sha256") == freeze["manifest_sha256"]
-                     and approval.get("target") == target
-                     and approval.get("expires_at_unix") == freeze["expires_at_unix"], "registered_manager_approval_differs")
+    baseline.require(not approval_differences(approval, freeze, target), "registered_manager_approval_differs")
     return offer_id
+
+
+def diagnose_trial(store, product, host, freeze, prior, target, report):
+    from n3w_t1_core_updater_product_intent import _read
+
+    root = store.root / "signed-releases"
+    path = root / APPROVAL_FILE
+    try:
+        approval, offer_id = _read(path, 16384)
+    except (OSError, RuntimeError, ValueError) as error:
+        offer_id = None
+        differences = ["unreadable"]
+        report["registered_approval"] = {"present": os.path.lexists(path), "read_error": probe.reason(error)}
+    else:
+        differences = approval_differences(approval, freeze, target)
+        report["registered_approval"] = diagnose.approval_summary(approval, offer_id, differences, freeze, target)
+    report["cached_manager_metadata"] = diagnose.cached_manager_metadata(root / "manager")
+    report.update(diagnose.observe(product, host, freeze, prior, offer_id if not differences else None))
+    report["status"] = "R9_05_HA_DISCOVERY_DIAGNOSED"
 
 
 def inspect_trial(store, product, host, freeze, prior, target, report):
@@ -223,9 +247,7 @@ def main(freeze, proof, prior, mode, approval):
         product = ProductIntents(store)
         target = target_document(freeze, prior)
         if mode == "diagnose":
-            offer_id = registered_offer(store, freeze, target)
-            report.update(diagnose.observe(product, host, freeze, prior, offer_id))
-            report.update(offer_id=offer_id, status="R9_05_HA_DISCOVERY_DIAGNOSED")
+            diagnose_trial(store, product, host, freeze, prior, target, report)
         elif mode == "prepare":
             for unit in ("n3w-t1-ha-ota-ipc.socket", "n3w-t1-ha-recovery-retry.timer"):
                 baseline.require(baseline.run("/usr/bin/systemctl", "is-active", "--quiet", unit).returncode == 0,

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 
 import inspect_spare_baseline as baseline
+import inspect_spare_signing_inputs as probe
 
 MANAGER_PROBE = r"""
 import json
@@ -71,6 +73,52 @@ def manager_registry(document, unique_id):
         if identity == unique_id or (unique_id is None and identity.endswith("_t1_manager_upgrade")):
             matches.append({key: entity.get(key) for key in fields})
     return matches
+
+
+def safe_digest(value):
+    return value if isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value) else None
+
+
+def approval_summary(approval, offer_id, differences, freeze, target):
+    observed = approval.get("target")
+    observed = observed if isinstance(observed, dict) else {}
+    image = observed.get("target_image_ref")
+    expiry = approval.get("expires_at_unix")
+    return {
+        "offer_id": offer_id, "matches_frozen_approval": not differences, "differences": differences,
+        "observed_manifest_sha256": safe_digest(approval.get("manifest_sha256")),
+        "expected_manifest_sha256": freeze["manifest_sha256"],
+        "observed_expires_at_unix": expiry if type(expiry) is int else None,
+        "expected_expires_at_unix": freeze["expires_at_unix"],
+        "observed_manager_image": image if isinstance(image, str)
+        and re.fullmatch(r"local/greenhouse-manager:[A-Za-z0-9_.-]{1,128}", image) else None,
+        "expected_manager_image": freeze["manager_image"],
+        "observed_archive_sha256": safe_digest(observed.get("target_archive_sha256")),
+        "target_field_differences": [name for name, value in target.items() if observed.get(name) != value],
+    }
+
+
+def cached_manager_metadata(path):
+    from n3w_t1_core_updater_product_intent import _read
+    from n3w_t1_core_updater_release_contract import RELEASE_LIMIT
+
+    report = {}
+    for name, limit, fields in (
+        ("frontend.json", 16384, ("offer_id", "release_id")),
+        ("release.json", RELEASE_LIMIT, ()),
+        ("prepared.json", 4096, ()),
+    ):
+        try:
+            document, digest = _read(path / name, limit)
+            report[name] = {"sha256": digest, **{field: safe_digest(document.get(field)) for field in fields}}
+            pin = document.get("release")
+            if name == "prepared.json" and isinstance(pin, dict):
+                sequence = pin.get("index_sequence")
+                report[name]["index_sequence"] = sequence if type(sequence) is int else None
+                report[name]["manifest_sha256"] = safe_digest(pin.get("manifest_sha256"))
+        except (OSError, RuntimeError, ValueError) as error:
+            report[name] = {"read_error": probe.reason(error)}
+    return report
 
 
 def observe(product, host, freeze, prior, offer_id):

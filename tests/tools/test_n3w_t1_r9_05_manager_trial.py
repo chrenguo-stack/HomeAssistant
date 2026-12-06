@@ -72,6 +72,39 @@ def test_other_live_approval_blocks_without_writing(inputs):
     assert not (inputs.root / trial.BACKUP_FILE).exists()
 
 
+def test_diagnostic_keeps_reading_ha_when_registered_approval_differs(inputs, monkeypatch):
+    path, previous = old_approval(inputs)
+    manager = inputs.root / "manager"
+    manager.mkdir(mode=0o700)
+    prepared = manager / "prepared.json"
+    trial.state_access.atomic_policy(prepared, trial.state_access.canonical({
+        "release": {"index_sequence": 5, "manifest_sha256": "b" * 64},
+    }))
+    observe = Mock(return_value={"ha_manager_upgrade_entities": []})
+    monkeypatch.setattr(trial.diagnose, "observe", observe)
+    report = {}
+    trial.diagnose_trial(*inputs.args, report)
+    assert report["status"] == "R9_05_HA_DISCOVERY_DIAGNOSED"
+    assert report["registered_approval"]["differences"] == ["manifest_sha256", "expires_at_unix"]
+    assert report["registered_approval"]["observed_manifest_sha256"] == "b" * 64
+    assert report["cached_manager_metadata"]["prepared.json"]["index_sequence"] == 5
+    observe.assert_called_once_with(inputs.product, inputs.host, inputs.freeze, inputs.prior, None)
+    assert path.read_bytes() == previous
+    with pytest.raises(RuntimeError, match="registered_manager_approval_differs"):
+        trial.registered_offer(inputs.store, inputs.freeze, inputs.target)
+
+
+def test_missing_approval_is_reported_without_preventing_ha_diagnosis(inputs, monkeypatch):
+    observe = Mock(return_value={"ha_manager_upgrade_entities": []})
+    monkeypatch.setattr(trial.diagnose, "observe", observe)
+    report = {}
+    trial.diagnose_trial(*inputs.args, report)
+    assert report["status"] == "R9_05_HA_DISCOVERY_DIAGNOSED"
+    assert report["registered_approval"] == {"present": False, "read_error": "ha_ota_ipc_release_input_unavailable"}
+    assert not list(inputs.root.iterdir())
+    observe.assert_called_once_with(inputs.product, inputs.host, inputs.freeze, inputs.prior, None)
+
+
 def test_readback_failure_restores_original_approval(inputs, monkeypatch):
     path, old = old_approval(inputs)
     monkeypatch.setattr(inputs.product, "_approval", lambda _: ({}, "a" * 64))
