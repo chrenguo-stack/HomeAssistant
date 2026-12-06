@@ -20,6 +20,8 @@ import inspect_spare_signing_inputs as probe
 
 APPROVAL_ID = "R9-03-SPARE-S1-SEQ6-PUBLISH-AND-TRUST"
 NEXT_SEQUENCE = 6
+ARCHIVE_TIMEOUT_SECONDS = 30 * 60
+ARCHIVE_PROGRESS_SECONDS = 30
 
 
 def canonical(document):
@@ -32,7 +34,42 @@ def check_bytes(raw, facts):
     return raw
 
 
-def verify_published(scope, proof, key):
+def verify_archive(host, path, release, report):
+    from n3w_t1_core_updater_release_contract import require_unexpired
+    from n3w_t1_core_updater_signed_release import open_release_archive
+
+    digest = hashlib.sha256()
+    remaining = release.archive_size
+    started = time.monotonic()
+    deadline = started + ARCHIVE_TIMEOUT_SECONDS
+    next_progress = started + ARCHIVE_PROGRESS_SECONDS
+    report.update(archive_expected_bytes=remaining, archive_downloaded_bytes=0, archive_elapsed_seconds=0)
+    try:
+        with open_release_archive(host, path, remaining) as response:
+            while remaining:
+                now = time.monotonic()
+                baseline.require(now < deadline, "published_archive_download_timeout")
+                require_unexpired(release.expires_at_unix)
+                chunk = response.read1(min(1024 * 1024, remaining))
+                baseline.require(bool(chunk), "published_archive_length_differs")
+                digest.update(chunk)
+                remaining -= len(chunk)
+                downloaded = release.archive_size - remaining
+                report["archive_downloaded_bytes"] = downloaded
+                if now >= next_progress:
+                    print(f"R9-03 HTTPS TAR {downloaded}/{release.archive_size} bytes "
+                          f"({int(now - started)} s)", file=sys.stderr, flush=True)
+                    next_progress = now + ARCHIVE_PROGRESS_SECONDS
+            baseline.require(not response.read1(1), "published_archive_length_differs")
+            baseline.require(time.monotonic() < deadline, "published_archive_download_timeout")
+    except TimeoutError as error:
+        raise RuntimeError("published_archive_read_idle_timeout") from error
+    finally:
+        report["archive_elapsed_seconds"] = int(time.monotonic() - started)
+    baseline.require(digest.hexdigest() == release.archive_sha256, "published_archive_digest_differs")
+
+
+def verify_published(scope, proof, key, report):
     from n3w_t1_core_updater_release_contract import (
         CHECKER_CAPABILITIES,
         INDEX_LIMIT,
@@ -41,11 +78,10 @@ def verify_published(scope, proof, key):
         verify_component_index,
         verify_component_release,
     )
-    from n3w_t1_core_updater_signed_release import _fetch_https, open_release_archive
+    from n3w_t1_core_updater_signed_release import _fetch_https
 
     host, prefix = probe.CHANNEL_HOST, probe.CHANNEL_PREFIX
     facts = proof["return_members"]
-    deadline = time.monotonic() + 420
 
     def exact(path, name, limit):
         return check_bytes(_fetch_https(host, f"{prefix}/{path}", limit), facts[name])
@@ -69,17 +105,9 @@ def verify_published(scope, proof, key):
                      and release.expires_at_unix == proof["expires_at_unix"]
                      and release.archive_size == proof["tar_bytes"]
                      and release.archive_sha256 == proof["tar_sha256"], "published_release_binding_differs")
-    digest = hashlib.sha256()
-    remaining = release.archive_size
-    with open_release_archive(host, f"{prefix}/{release.archive_path}", remaining) as response:
-        while remaining:
-            baseline.require(time.monotonic() < deadline, "published_archive_download_timeout")
-            chunk = response.read(min(1024 * 1024, remaining))
-            baseline.require(bool(chunk), "published_archive_length_differs")
-            digest.update(chunk)
-            remaining -= len(chunk)
-        baseline.require(not response.read(1), "published_archive_length_differs")
-    baseline.require(digest.hexdigest() == release.archive_sha256, "published_archive_digest_differs")
+    report.update(published_metadata="VERIFIED", index_sequence=release.pin.index_sequence,
+                  manifest_sha256=release.pin.manifest_sha256)
+    verify_archive(host, f"{prefix}/{release.archive_path}", release, report)
     # Detect an index switch or inconsistent edge cache during the full TAR read.
     exact("index.json", "index.json", INDEX_LIMIT)
     exact("index.json.sig", "index.json.sig", 64)
@@ -238,9 +266,8 @@ def apply(scope, proof, public, report):
                          and probe.digest(_updater_trust_key(state)) == scope["updater_key_sha256"], "updater_trust_differs")
 
     inspect_spare()
-    release = verify_published(scope, proof, key)
-    report.update(https="VERIFIED", index_sequence=release.pin.index_sequence,
-                  manifest_sha256=release.pin.manifest_sha256, tar_sha256=release.archive_sha256)
+    release = verify_published(scope, proof, key, report)
+    report.update(https="VERIFIED", tar_sha256=release.archive_sha256)
     with product_worker_lock(state), store.lock():
         status = switch_locked(root, scope, public, release, inspect_spare)
     report.update(trust=status, business_key_sha256=probe.digest(key), minimum_index_sequence=NEXT_SEQUENCE,

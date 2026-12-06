@@ -68,7 +68,7 @@ def inputs(tmp_path):
                            key=key, files=files, tar=tar, old_raw=old_raw)
 
 
-def serve(monkeypatch, data, *, corrupted=None, corrupt_archive=False, flip_index=False):
+def serve(monkeypatch, data, *, corrupted=None, corrupt_archive=False, flip_index=False, stream=io.BytesIO):
     route = {name: value for name, value in data.files.items()}
     route["release.json.compatibility.json"] = route["compatibility.json"]
     counts = {}
@@ -87,7 +87,7 @@ def serve(monkeypatch, data, *, corrupted=None, corrupt_archive=False, flip_inde
     def archive(host, path, length):
         assert host == "ota.hahub.top" and path == "/host/s1-06-test/fixture/image.tar"
         assert length == len(data.tar)
-        yield io.BytesIO(bytes((data.tar[0] ^ 1,)) + data.tar[1:] if corrupt_archive else data.tar)
+        yield stream(bytes((data.tar[0] ^ 1,)) + data.tar[1:] if corrupt_archive else data.tar)
 
     monkeypatch.setattr("n3w_t1_core_updater_signed_release._fetch_https", fetch)
     monkeypatch.setattr("n3w_t1_core_updater_signed_release.open_release_archive", archive)
@@ -95,7 +95,10 @@ def serve(monkeypatch, data, *, corrupted=None, corrupt_archive=False, flip_inde
 
 def test_real_signed_publication_readback(inputs, monkeypatch):
     serve(monkeypatch, inputs)
-    assert cutover.verify_published(inputs.scope, inputs.proof, inputs.key) == inputs.release
+    report = {}
+    assert cutover.verify_published(inputs.scope, inputs.proof, inputs.key, report) == inputs.release
+    assert report["published_metadata"] == "VERIFIED"
+    assert report["archive_downloaded_bytes"] == report["archive_expected_bytes"] == len(inputs.tar)
 
 
 @pytest.mark.parametrize(("options", "error"), [
@@ -107,7 +110,50 @@ def test_real_signed_publication_readback(inputs, monkeypatch):
 def test_publication_mismatch_stops(inputs, monkeypatch, options, error):
     serve(monkeypatch, inputs, **options)
     with pytest.raises(RuntimeError, match=error):
-        cutover.verify_published(inputs.scope, inputs.proof, inputs.key)
+        cutover.verify_published(inputs.scope, inputs.proof, inputs.key, {})
+    assert (inputs.root / "trust.json").read_bytes() == inputs.old_raw
+
+
+def test_slow_archive_can_finish_after_previous_deadline(inputs, monkeypatch, capsys):
+    class SlowStream(io.BytesIO):
+        def read1(self, size=-1):
+            return super().read1(min(size, (len(inputs.tar) + 1) // 2))
+
+    clock = iter([0, 0, 421, 790, 791])
+    monkeypatch.setattr(cutover, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    serve(monkeypatch, inputs, stream=SlowStream)
+    report = {}
+    assert cutover.verify_published(inputs.scope, inputs.proof, inputs.key, report) == inputs.release
+    assert report["archive_elapsed_seconds"] == 791
+    assert f"HTTPS TAR {len(inputs.tar)}/{len(inputs.tar)} bytes (421 s)" in capsys.readouterr().err
+
+
+def test_total_archive_timeout_preserves_partial_progress(inputs, monkeypatch):
+    class PartialStream(io.BytesIO):
+        def read1(self, size=-1):
+            return super().read1(min(size, 32))
+
+    clock = iter([0, 0, 1801, 1802])
+    monkeypatch.setattr(cutover, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    serve(monkeypatch, inputs, stream=PartialStream)
+    report = {}
+    with pytest.raises(RuntimeError, match="published_archive_download_timeout"):
+        cutover.verify_published(inputs.scope, inputs.proof, inputs.key, report)
+    assert report["archive_downloaded_bytes"] == 32
+    assert report["archive_elapsed_seconds"] == 1802
+    assert (inputs.root / "trust.json").read_bytes() == inputs.old_raw
+
+
+def test_archive_read_idle_timeout_has_distinct_reason(inputs, monkeypatch):
+    class IdleStream(io.BytesIO):
+        def read1(self, size=-1):
+            raise TimeoutError
+
+    serve(monkeypatch, inputs, stream=IdleStream)
+    report = {}
+    with pytest.raises(RuntimeError, match="published_archive_read_idle_timeout"):
+        cutover.verify_published(inputs.scope, inputs.proof, inputs.key, report)
+    assert report["archive_downloaded_bytes"] == 0
     assert (inputs.root / "trust.json").read_bytes() == inputs.old_raw
 
 
