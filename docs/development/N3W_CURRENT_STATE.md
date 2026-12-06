@@ -1,6 +1,6 @@
 ## Current T1 Core Stack OTA authority — V1.4.1 / S3 (2026-12-05)
 
-R9-05 首轮 Manager 正常升级已获授权。入口绑定 R9-04 现场只读基线和 S1 序号 `6`，待原 Mac 登记候选，再从备用 T1 的真实 HA 设备页触发一次。签名有效至 2026-12-07 15:55:14（新加坡时间）。 [R9-04 现场预检](../test-evidence/t1-ota-v1.4-s3/20261206-R9-04-spare-read-only-preflight.md) · [R9-05 现场命令](../test-evidence/t1-ota-v1.4-s3/20261206-R9-05-spare-manager-normal-trial.md)
+R9-05 首轮 Manager 正常升级已获授权。操作员报告宿主准备命令已就绪，但 HA 未看到 S1 序号 `6` 的目标按钮。已准备只读发现链诊断，待备用 T1 现场回读，安装暂停。签名有效至 2026-12-07 15:55:14（新加坡时间）。 [R9-04 现场预检](../test-evidence/t1-ota-v1.4-s3/20261206-R9-04-spare-read-only-preflight.md) · [R9-05 HA 按钮诊断](../test-evidence/t1-ota-v1.4-s3/20261206-R9-05-spare-manager-normal-trial.md#ha-没看到目标按钮时的只读诊断)
 
 R9-03 本轮交付范围经用户批准调整。用户在升级前通过 HA 现有入口了解维护影响和操作要求，宿主独立执行并自动恢复，HA 恢复可用后由「系统更新状态」展示真实终态和运行版本。独立「OTA 进程状态页」保留隔离原型记录。本轮冻结门禁以更新后的清单为准。 [R9-03 冻结清单](N3W_T1_OTA_V1_4_1_R9_03_FREEZE_CHECKLIST_20261205.md)
 
