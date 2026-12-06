@@ -6,12 +6,14 @@
 
 ## HA 没看到目标按钮时的只读诊断
 
-在原 Mac 仓库执行以下命令，使用同一台备用 T1 的 SSH 目标。它核对宿主候选与实际 Manager 容器的 IPC 投影，再读取该发现主题的持久 MQTT 发布规则、近期拒绝计数和 HA 实体注册信息。HA 实体记录包含自定义名称、原始名称、禁用和隐藏状态。回传最后一行 JSON。 [诊断源码](https://github.com/chrenguo-stack/HomeAssistant_Anti/blob/ceca590a15fbdfae0a22022288717e6c6783771a/experiments/n3w_t1_updater/diagnose_r9_05_manager_ha_offer.py)
+首次现场诊断于 2026-12-06 22:14（新加坡时间）确认设备身份和 Updater 后，返回 `registered_manager_approval_differs`。旧版诊断在检查 Manager 或 HA 之前停止，未定位是清单、到期时间还是目标资料差异。新版只读诊断列出不匹配项，并继续读候选缓存、Manager IPC 和 HA 实体。安装入口仍要求批准记录精确匹配。 [首次诊断回执](artifacts/r9-03-signing/r9-05-ha-diagnostic-approval-stop.json)
+
+在原 Mac 仓库执行以下命令，使用同一台备用 T1 的 SSH 目标。它读取本地批准和候选缓存、宿主候选与 Manager 容器的 IPC 投影，以及该发现主题的持久 MQTT 发布规则、近期拒绝计数和 HA 实体注册信息。回传最后一行 JSON。 [诊断源码](https://github.com/chrenguo-stack/HomeAssistant_Anti/blob/afe8cefd2e3a11ac0b1d3d9b4186d168cec0e228/experiments/n3w_t1_updater/run_spare_r9_05_manager_trial.py)
 
 ```bash
 (
   set -euo pipefail
-  pin='ceca590a15fbdfae0a22022288717e6c6783771a'
+  pin='afe8cefd2e3a11ac0b1d3d9b4186d168cec0e228'
   runner='experiments/n3w_t1_updater/run_r9_05_spare_manager_trial.sh'
   stage=$(mktemp -d)
   trap 'rm -rf -- "$stage"' EXIT
@@ -22,7 +24,7 @@
 )
 ```
 
-129 项隔离回归通过。在备用机当前 Manager 的精确源码上注入只读 IPC 夹具，确认会生成该按钮名称。诊断仅记录与该按钮相关的规则判断和实体字段，MQTT 身份、凭据和日志原文留在设备。现场原因尚待诊断 JSON。
+新版 131 项隔离回归通过，覆盖旧批准或批准文件缺失时继续只读诊断，同时拒绝用不匹配的批准读取试验安装状态。备用机当前 Manager 的精确源码已用只读 IPC 夹具确认按钮名称。现场原因尚待新版诊断 JSON。
 
 ## 1. 原 Mac 登记并等候候选就绪
 
@@ -59,4 +61,4 @@
 
 下一步根据诊断回执定位按钮在哪一段缺失，核对 HA 正常展示后再继续本轮升级。实际安装后，核对同一请求、宿主事务、实际 Manager 版本、同伴组件及 HA 展示并归档。人为故障注入及断电断网属于后续独立验收。
 
-`TEST_EVIDENCE_IDS=EV-20261206-029,EV-20261206-030,EV-20261206-031,EV-20261206-032`
+`TEST_EVIDENCE_IDS=EV-20261206-029,EV-20261206-030,EV-20261206-031,EV-20261206-032,EV-20261206-033,EV-20261206-034`
