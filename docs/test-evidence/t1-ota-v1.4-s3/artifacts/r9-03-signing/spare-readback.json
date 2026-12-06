@@ -1,0 +1,54 @@
+{
+  "accepted_release": {
+    "components": {
+      "broker": {"identity": {"kind": "tar_sha256", "sha256": "5992cfb4105f31eb80c9f220bc1ae2c6ab6506b8f4b685ccfb74df17865879b6"}, "image": "local/n3w-mosquitto:2.1.2-3184566d", "platform": "linux/arm64"},
+      "homeassistant": {"identity": {"kind": "tar_sha256", "sha256": "eba1da958fc9c759c30d1cb34445c364e895bcd8d5e6c0d8392ab6849ece9973"}, "image": "local/n3w-homeassistant:2026.10.4-5881590f", "platform": "linux/arm64"},
+      "manager": {"identity": {"kind": "tar_sha256", "sha256": "a1f74c7c21bec398fa63493182d61321f1548381d803fc7d3884a641fd7e24d8"}, "image": "local/greenhouse-manager:fresh-051ee767a901", "platform": "linux/arm64"}
+    },
+    "product_source_head": "051ee767a901b52131386470ed8d5fa96a82d2f7",
+    "release_id": "9368976c0ff9692e63859f365d2bde3782c29700e03f1b295bbda6b6aff2e29d",
+    "runtime_contract": {
+      "image_binding_modes": {"broker": "dynamic", "homeassistant": "dynamic", "manager": "dynamic"},
+      "live_compose_path": "/etc/n3wfc4/docker-compose.yml",
+      "service_owners": {"broker": "n3wfc4-broker-activation.service", "homeassistant": "n3wfc4-services-activation.service", "manager": "n3wfc4-services-activation.service"}
+    },
+    "schema": "gh.n3w-t1-core-stack-release/1",
+    "stack_version": "0.0.6"
+  },
+  "activation_phase": "COMMITTED",
+  "boot_id_sha256": "d800205efd9f05c30534b8f2e9e4168748d8fcbbfba803df370f8eba4c1bdc20",
+  "channel": {
+    "business_key_sha256": "a81ab2c446f9fd160c090f97e3c08af88e85e25d8302d29351c978facdfbb425",
+    "committed_index_pins": {
+      "broker": {"sequence": 4, "sha256": "51c4f112501868af09101fab3fb3f6bdbaaa3a1482faf0e6dbf598eed63cb901"},
+      "manager": {"sequence": 5, "sha256": "2bfd12ee85f7e361516c80ac9dfbce7b6fda4becdeff2080c636847ba1436a85"}
+    },
+    "local_maximum_observed_sequence": 5,
+    "origin": "https://ota.hahub.top/host/s1-06-test/",
+    "policy_minimum_sequence": 5,
+    "protected_cache_observations": {
+      "broker": {"sequence": 4, "sha256": "51c4f112501868af09101fab3fb3f6bdbaaa3a1482faf0e6dbf598eed63cb901"},
+      "manager": {"sequence": 5, "sha256": "2bfd12ee85f7e361516c80ac9dfbce7b6fda4becdeff2080c636847ba1436a85"}
+    },
+    "published_index": {"below_local_maximum": false, "expired": true, "expires_at_unix": 1796439154, "sequence": 5, "sha256": "2bfd12ee85f7e361516c80ac9dfbce7b6fda4becdeff2080c636847ba1436a85", "signature": "VERIFIED"},
+    "updater_key_sha256": "90e381d5c5478adb02c18844576be430ddc143000cc1f8af7a72a156c3a72d24"
+  },
+  "compose_path": "/etc/n3wfc4/docker-compose.yml",
+  "fixed_entry_sha256": "5be405c104cd1c72aaf21ab788666ceec77b10eca15fbe29d8776bb2e8b09e26",
+  "highest_accepted_version": "0.2.0",
+  "image_binding_modes": {"broker": "dynamic", "homeassistant": "dynamic", "manager": "dynamic"},
+  "installed_version": "0.2.0",
+  "maintenance_files": {"updater-activation.json": true, "updater-bootstrap.json": true, "updater-installed.json": true, "updater-trust.json": true},
+  "observed_at_utc": "2026-12-06T02:11:33.231843+00:00",
+  "running": {
+    "broker": {"image_id": "sha256:df265f1e2b2e3dc35d5eb194e698c598e01c5ebca370da307b34332f9bf0a563", "image_ref": "local/n3w-mosquitto:2.1.2-3184566d", "platform": "linux/arm64"},
+    "homeassistant": {"image_id": "sha256:31bc185bfa185ed3dddce2f5bab867eb7d4ae96302bfd8b7f839fb0a9d5b7365", "image_ref": "local/n3w-homeassistant:2026.10.4-5881590f", "platform": "linux/arm64"},
+    "manager": {"image_id": "sha256:5bedcb1407201e1a566948f218da8c611e64638adf1cbb8a4e78ec9d05625928", "image_ref": "local/greenhouse-manager:fresh-051ee767a901", "platform": "linux/arm64"}
+  },
+  "runtime_binding_sha256": "c02ebafb652a7d8ba57810bfd545dcffcd96bf64d2a4380da7e7ac53d7d0aaf7",
+  "scope": "read_only",
+  "slot_sha256": "3f3d275d7e2839fe29d06ce4b69603d2a60339ad0768fce4357cb32d3db8fa05",
+  "spare_identity": "MATCH",
+  "stage": "R9-03",
+  "status": "BASELINE_OBSERVED"
+}
