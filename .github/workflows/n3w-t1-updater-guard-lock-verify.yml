@@ -38,10 +38,21 @@ jobs:
       - name: Check Manager target and rollback conditions under real systemd
         run: |
           set -euo pipefail
+          set +e
           sudo env PYTHONPATH="$GITHUB_WORKSPACE/tools" "$(command -v python)" \
             experiments/n3w_t1_updater/verify_guard_systemd.py \
             "$RUNNER_TEMP/frozen-entry/ha-recovery.pyz" "$RUNNER_TEMP/fixed-entry/ha-recovery.pyz" \
-            "$RUNNER_TEMP/frozen-slot/ha-recovery.pyz" | tee "$RUNNER_TEMP/evidence/systemd.json"
+            "$RUNNER_TEMP/frozen-slot/ha-recovery.pyz" 2>&1 | tee "$RUNNER_TEMP/evidence/systemd.json"
+          result=${PIPESTATUS[0]}
+          python - "$result" "$RUNNER_TEMP/evidence/systemd.json" <<'PY'
+          import pathlib
+          import sys
+          level = "error" if int(sys.argv[1]) else "notice"
+          result = pathlib.Path(sys.argv[2]).read_text()
+          result = result.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+          print(f"::{level} title=Systemd guard results::{result}")
+          PY
+          exit "$result"
       - name: Run Updater and recovery contract regressions
         run: |
           set -euo pipefail
@@ -53,6 +64,7 @@ jobs:
             tests/tools/test_n3w_t1_core_updater_manager_data.py \
             tests/tools/test_n3w_t1_core_updater_ha_recovery_deploy.py \
             tests/tools/test_n3w_t1_core_updater_release_contract.py | tee "$RUNNER_TEMP/evidence/regression.txt"
+          printf '::notice title=Contract regression::%s\n' "$(tail -1 "$RUNNER_TEMP/evidence/regression.txt")"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
