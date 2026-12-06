@@ -131,6 +131,9 @@ def test_prepared_ready_rechecks_archive_and_exact_offer(inputs, monkeypatch):
     report = {}
     assert trial.inspect_trial(*inputs.args, report) == "R9_05_READY_FOR_ONE_HA_CLICK"
     assert report["offer_id"] == offer_id and report["next_ha_action"] == "UPGRADE"
+    assert report["prepared_index_sequence"] == 6
+    assert report["prepared_manifest_sha256"] == freeze["manifest_sha256"]
+    assert report["prepared_release_id"] == freeze["target_release_id"]
     trial.state_access.atomic_policy(path, b"x" * len(archive))
     with pytest.raises(RuntimeError, match="prepared_archive_differs"):
         trial.inspect_trial(*inputs.args, {})
@@ -142,6 +145,16 @@ def test_completed_journal_cannot_rearm_even_when_baseline_is_unchanged(inputs, 
     monkeypatch.setattr(inputs.product, "_journal", lambda: journal)
     with pytest.raises(RuntimeError, match="one_click_already_requested"):
         trial.register_locked(*inputs.args)
+
+
+def test_existing_exact_manager_transaction_blocks_rearming_after_approval_changes(inputs, monkeypatch):
+    path, previous = old_approval(inputs)
+    manager_record = {"status": "ROLLED_BACK", "signed_release": {"release_id": inputs.freeze["target_release_id"]}}
+    monkeypatch.setattr(inputs.store, "require_idle", lambda: {"v2": manager_record})
+    with pytest.raises(RuntimeError, match="frozen_manager_candidate_already_attempted"):
+        trial.register_locked(*inputs.args)
+    assert path.read_bytes() == previous
+    assert not (inputs.root / trial.BACKUP_FILE).exists()
 
 
 @pytest.mark.parametrize("state", ["COMMITTED", "ROLLED_BACK"])

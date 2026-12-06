@@ -64,6 +64,11 @@ def register_locked(store, product, host, freeze, prior, target):
     root = store.root / "signed-releases"
     records = store.require_idle()
     baseline.require(not product.pending(), "ota_transaction_active")
+    manager_record = records["v2"] or {}
+    manager_pin = manager_record.get("signed_release") or {}
+    baseline.require(manager_pin.get("release_id") != freeze["target_release_id"]
+                     and manager_pin.get("manifest_sha256") != freeze["manifest_sha256"],
+                     "frozen_manager_candidate_already_attempted")
     channel, _ = probe.local_channel(root, records, business_key_sha256=freeze["business_key_sha256"])
     sequence = freeze["index_sequence"]
     accepted = read_accepted_release(root)
@@ -181,6 +186,9 @@ def inspect_trial(store, product, host, freeze, prior, target, report):
         baseline.require(journal == product._journal() and candidate == product._offer("manager"),
                          "offer_changed_during_readback")
         report.update(candidate_image=freeze["manager_image"], archive_sha256=freeze["archive_sha256"],
+                      prepared_index_sequence=candidate.pin.index_sequence,
+                      prepared_manifest_sha256=candidate.pin.manifest_sha256,
+                      prepared_release_id=candidate.pin.release_id,
                       next_ha_action="UPGRADE")
         return "R9_05_READY_FOR_ONE_HA_CLICK"
 
