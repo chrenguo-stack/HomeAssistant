@@ -12,6 +12,8 @@
 
 签名输入保留 HA、Broker 和 Compose 运行合同。源码差异复核覆盖本轮状态与用户提示，对比实机前代源码没有数据库或生产 Compose 模板变更。S2 已接纳的 Updater 作为前置底座。隔离 Runner 使用原始 ZIP、冻结 Updater、临时 Ed25519 签名及替身序号 5 索引走完回验，错误公钥和索引变化均在调用候选私钥操作前拒绝。 [工件绑定](artifacts/r9-03-maintenance/manager-arm64-binding.json) · [验签演练](https://github.com/chrenguo-stack/HomeAssistant_Anti/actions/runs/47597994119/job/145919405871) · [演练结果](artifacts/r9-03-signing/rehearsal.json)
 
+原 S1 业务私钥无可用备份，以下命令作为历史交接保留。当前现场先准备公钥重新登记。 [现行步骤](20261206-R9-03-business-key-replacement.md)
+
 ## 在原 S1 签名 Mac 上执行一次
 
 命令使用原来已登录 GitHub 的 `gh`、Python 3.12、OpenSSL 3，以及原 S1 业务签名公钥 DER 和私钥。按提示输入两个文件的绝对路径。OpenSSL 如需口令会在本机提示。命令先获取并重核仍在站点上的序号 5 索引和原始 ARM64 ZIP，再生成本地签名包。
