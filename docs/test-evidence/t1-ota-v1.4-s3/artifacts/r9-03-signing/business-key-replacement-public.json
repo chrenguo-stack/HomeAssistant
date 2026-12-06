@@ -1,0 +1,7 @@
+{
+  "previous_public_key_der_base64": "MCowBQYDK2VwAyEAbp1Q1ON9aqbndrL4U4Tp941haH7qeJXRqXAEKDhzfwg=",
+  "previous_public_key_sha256": "a81ab2c446f9fd160c090f97e3c08af88e85e25d8302d29351c978facdfbb425",
+  "replacement_public_key_der_base64": "MCowBQYDK2VwAyEAimVGG/S7RI3Te5ertZbrPOWVuDZ9MDjwwryri0vgW1s=",
+  "replacement_public_key_sha256": "4cfe5eebd13a8c16e51d5bba8611e1b794ecbd8383408cd047631b444b9d417d",
+  "scope": "SPARE_T1_MANAGER_S1_CHANNEL_ONLY"
+}

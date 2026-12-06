@@ -1,0 +1,14 @@
+{
+  "artifact_zip_sha256": "9115802ff9a2d69789796aa640c07fd9fde5af5cb9f65eb3e56591f2e44f8193",
+  "next_sequence": 6,
+  "origin": "https://ota.hahub.top/host/s1-06-test/",
+  "predecessor_runtime_sha256": "c02ebafb652a7d8ba57810bfd545dcffcd96bf64d2a4380da7e7ac53d7d0aaf7",
+  "previous_business_key_sha256": "a81ab2c446f9fd160c090f97e3c08af88e85e25d8302d29351c978facdfbb425",
+  "previous_index_sequence": 5,
+  "previous_index_sha256": "2bfd12ee85f7e361516c80ac9dfbce7b6fda4becdeff2080c636847ba1436a85",
+  "replacement_business_key_sha256": "4cfe5eebd13a8c16e51d5bba8611e1b794ecbd8383408cd047631b444b9d417d",
+  "schema": "gh.n3w-t1-r9-03-spare-business-key-replacement/1",
+  "scope": "SPARE_T1_MANAGER_S1_CHANNEL_ONLY",
+  "target_release_id": "14e9aef6b781c7545bafec9b4e5db720da2d0c34fb834a9e7fdab05b48baae72",
+  "updater_key_sha256": "90e381d5c5478adb02c18844576be430ddc143000cc1f8af7a72a156c3a72d24"
+}
