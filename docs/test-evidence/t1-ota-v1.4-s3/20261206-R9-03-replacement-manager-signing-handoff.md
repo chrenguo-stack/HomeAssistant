@@ -91,6 +91,12 @@ PY
 
 原 Mac 已返回 `MANAGER_CHANNEL_SIGNED_AND_VERIFIED`。使用冻结 Updater、归档前代、精确工件、候选范围和回执有效期独立重建，序号 6 的索引原字节为 344 字节，发布清单为 3,099 字节，二者 SHA-256 与回执逐项相同。新旧公钥指纹、目标与前代 release ID、兼容性摘要和 TAR 摘要也匹配。回执的到期时间为 2026-12-07 15:55:14（新加坡时间）。
 
-当前已取得终端回执，独立验签待 Mac 回传 ZIP 里的两份原始 Ed25519 分离签名。设备信任与发布仍按后续授权办理。 [终端回执与复算结果](artifacts/r9-03-signing/replacement-manager-mac-receipt.json)
+终端回执之后另行收到验证 ZIP，见下方独立验签。设备信任与发布仍按后续授权办理。 [终端回执与复算结果](artifacts/r9-03-signing/replacement-manager-mac-receipt.json)
 
-`TEST_EVIDENCE_IDS=EV-20261206-013,EV-20261206-014,EV-20261206-015,EV-20261206-016`
+## 正式回传 ZIP 的独立验签
+
+收到原 Mac 的 2,709 字节验证 ZIP，SHA-256 为 `41e8c354a0dd00f1c669af5d5ce9e11b821a523b3e2dd48d5eb9c9babe8e29f0`。六项白名单文件的类型、大小和 ZIP CRC 校验通过。用归档中的新 Ed25519 公钥和从工件 `15860198124` 取得的冻结 Updater 校验器独立验证两份原始分离签名。索引序号为 `6`，候选组合为 `0.0.7`，实测前代为组合 `0.0.6`。签名中的 ARM64 TAR 长度和摘要与原工件独立回下载及冻结装载演练逐项一致。另复核兼容性原字节和回退边界。签名有效至 2026-12-07 15:55:14（新加坡时间）。 [验签报告](artifacts/r9-03-signing/replacement-manager-formal-signature-verification.json) · [原工件回下载](https://github.com/chrenguo-stack/HomeAssistant_Anti/actions/runs/47547493619/job/145759317465) · [冻结装载演练](https://github.com/chrenguo-stack/HomeAssistant_Anti/actions/runs/47624497475/job/146002777240)
+
+上一现场回执显示备用 T1 仍登记旧业务信任。对正式序号 6 的索引用该旧公钥核对，校验器返回 `signed_release_signature_invalid`；在临时目录验证的新公钥信任策略接受同一索引。R9-03 的 Manager 签名门禁通过，正式冻结仍按设备信任和测试通道发布门禁推进。回传 ZIP 保留在操作员原 Mac 和会话附件，Git 只归档签名及原件摘要。
+
+`TEST_EVIDENCE_IDS=EV-20261206-013,EV-20261206-014,EV-20261206-015,EV-20261206-016,EV-20261206-017`
