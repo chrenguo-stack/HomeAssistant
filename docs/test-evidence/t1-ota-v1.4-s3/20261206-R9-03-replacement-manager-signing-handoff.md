@@ -87,4 +87,10 @@ PY
 
 隔离伪终端用隐藏输入验证，只出现一次口令提示，索引和清单签名均验过，捕获输出未包含口令。独立 GitHub Runner 使用原始 ARM64 ZIP、冻结 Updater 和临时加密 Ed25519 钥复跑同一流程。 [精确工件演练](https://github.com/chrenguo-stack/HomeAssistant_Anti/actions/runs/47624497475/job/146002777240) · [绑定结果](artifacts/r9-03-signing/single-prompt-signing-rehearsal.json)
 
-`TEST_EVIDENCE_IDS=EV-20261206-013,EV-20261206-014,EV-20261206-015`
+## Mac 正式签名回执
+
+原 Mac 已返回 `MANAGER_CHANNEL_SIGNED_AND_VERIFIED`。使用冻结 Updater、归档前代、精确工件、候选范围和回执有效期独立重建，序号 6 的索引原字节为 344 字节，发布清单为 3,099 字节，二者 SHA-256 与回执逐项相同。新旧公钥指纹、目标与前代 release ID、兼容性摘要和 TAR 摘要也匹配。回执的到期时间为 2026-12-07 15:55:14（新加坡时间）。
+
+当前已取得终端回执，独立验签待 Mac 回传 ZIP 里的两份原始 Ed25519 分离签名。设备信任与发布仍按后续授权办理。 [终端回执与复算结果](artifacts/r9-03-signing/replacement-manager-mac-receipt.json)
+
+`TEST_EVIDENCE_IDS=EV-20261206-013,EV-20261206-014,EV-20261206-015,EV-20261206-016`
