@@ -2,6 +2,8 @@
 
 原 S1 业务私钥无可用备份。备用机目前信任的业务公钥指纹为 `a81ab2c446f9fd160c090f97e3c08af88e85e25d8302d29351c978facdfbb425`。最近的备用机只读回执核实了历史索引序号 `5` 的签名和原字节摘要，并核实了独立的 Updater 指纹。R9-03 的目标仍为 Manager 单组件，保留组合 `0.0.6` 的既有前代口径，候选组合为 `0.0.7`，首次拟发布新索引序号为 `6`。 [只读回执](artifacts/r9-03-signing/spare-readback.json) · [候选工件绑定](artifacts/r9-03-maintenance/manager-arm64-binding.json)
 
+两份公开材料已回传并核对。当前进入原 Mac 离线签名步骤。 [现行交接](20261206-R9-03-replacement-manager-signing-handoff.md)
+
 ## 第一步，在原 Mac 上准备两份公开材料
 
 这一步从备用 T1 只读导出已经登记的旧业务公钥，然后在 Mac 上生成一把受口令保护的新业务私钥。旧公钥用于验证历史序号 5 的索引，不需要旧私钥。新私钥和口令留在本地，回传文件只含公钥及其指纹。 [S1 登记流程](../../development/N3W_T1_OTA_HOST_SIGNER_ENROLLMENT.md)

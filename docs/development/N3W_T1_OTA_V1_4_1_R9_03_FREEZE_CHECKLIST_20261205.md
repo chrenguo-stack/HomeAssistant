@@ -30,6 +30,6 @@
 
 ## 正式冻结前的只读输入
 
-备用 T1 已回传同一快照。验收前代为组合 `0.0.6`，现行 Updater `0.2.0`。已准备 Manager 单组件组合 `0.0.7`、S1 索引序号 `6` 的签名包，原业务私钥无可用备份，正式签名待新公钥材料和批准的重新登记。 [重新登记准备](../test-evidence/t1-ota-v1.4-s3/20261206-R9-03-business-key-replacement.md) · [原送签材料](../test-evidence/t1-ota-v1.4-s3/20261206-R9-03-manager-signing-handoff.md)
+备用 T1 已回传同一快照。验收前代为组合 `0.0.6`，现行 Updater `0.2.0`。已准备 Manager 单组件组合 `0.0.7`、S1 索引序号 `6` 的签名包，原业务私钥无可用备份。新旧业务公钥均已核对，正式离线签名回件待独立回验。备用机信任切换仍待批准。 [新公钥签名交接](../test-evidence/t1-ota-v1.4-s3/20261206-R9-03-replacement-manager-signing-handoff.md) · [重新登记准备](../test-evidence/t1-ota-v1.4-s3/20261206-R9-03-business-key-replacement.md) · [原送签材料](../test-evidence/t1-ota-v1.4-s3/20261206-R9-03-manager-signing-handoff.md)
 
 沿用同一台备用 T1、S1 测试下载通道及原受控签名入口。优先以 Manager 单组件候选做核对。在同一份现行快照内核对已接纳 Stack release ID、三个实际 Docker 镜像 ID、Compose 路径及绑定模式、业务通道当前索引高水位和设备信任指纹。用设备的实际前代生成候选兼容性材料，然后提交相应单组件范围与签名。历史 S1/S2 回执用于复核和预填。HA、Broker 及 Updater 是否有适用迁移，以实际前代和已批准范围为准。
