@@ -111,17 +111,46 @@ def material(receipt, binding):
     return before, after, plan, target, review
 
 
-def build(receipt, binding, archive_zip, public, current, sign, verify, output):
+def rotation_approval(receipt, binding, target_release_id, replacement_sha256):
+    channel = receipt["channel"]
+    return {
+        "schema": "gh.n3w-t1-r9-03-spare-business-key-replacement/1",
+        "scope": "SPARE_T1_MANAGER_S1_CHANNEL_ONLY",
+        "origin": channel["origin"],
+        "previous_business_key_sha256": channel["business_key_sha256"],
+        "replacement_business_key_sha256": replacement_sha256,
+        "updater_key_sha256": channel["updater_key_sha256"],
+        "previous_index_sequence": channel["published_index"]["sequence"],
+        "previous_index_sha256": channel["published_index"]["sha256"],
+        "next_sequence": NEXT_SEQUENCE,
+        "predecessor_runtime_sha256": receipt["runtime_binding_sha256"],
+        "target_release_id": target_release_id,
+        "artifact_zip_sha256": binding["zip_sha256"],
+    }
+
+
+def build(receipt, binding, archive_zip, public, current, sign, verify, output,
+          *, previous_public=None, approved_replacement=None):
     before, after, plan, target, review = material(receipt, binding)
     channel = receipt["channel"]
     key = trust_key(base64.b64encode(public).decode("ascii"))
     key_sha = hashlib.sha256(key).hexdigest()
-    require(key_sha == channel["business_key_sha256"] and key_sha != channel["updater_key_sha256"],
-            "unexpected_business_signer")
+    previous_key = key
+    require((previous_public is None) == (approved_replacement is None), "incomplete_key_replacement_inputs")
+    if approved_replacement is None:
+        require(key_sha == channel["business_key_sha256"], "unexpected_business_signer")
+    else:
+        previous_key = trust_key(base64.b64encode(previous_public).decode("ascii"))
+        require(hashlib.sha256(previous_key).hexdigest() == channel["business_key_sha256"],
+                "unexpected_previous_business_key")
+        require(key_sha != channel["business_key_sha256"], "replacement_key_unchanged")
+        require(approved_replacement == rotation_approval(receipt, binding, after["release_id"], key_sha),
+                "key_replacement_approval_mismatch")
+    require(key_sha != channel["updater_key_sha256"], "unexpected_business_signer")
     old_index, old_sig = current
     require(len(old_index) <= INDEX_LIMIT and hashlib.sha256(old_index).hexdigest() == channel["published_index"]["sha256"],
             "published_index_changed_refresh_spare_readback")
-    verify(key, old_index, old_sig)
+    verify(previous_key, old_index, old_sig)
     previous = signed_object(old_index, INDEX_SCHEMA, {"sequence", "expires_at_unix", "entries"})
     component_index_entries(previous)
     require(previous["sequence"] == NEXT_SEQUENCE - 1, "published_index_sequence_changed")
@@ -195,6 +224,8 @@ def build(receipt, binding, archive_zip, public, current, sign, verify, output):
                   "release_id": release.pin.release_id, "index_sha256": release.pin.index_sha256,
                   "manifest_sha256": manifest_sha, "archive_sha256": release.archive_sha256,
                   "business_key_sha256": key_sha, "compatibility_sha256": compatibility_sha}
+        if approved_replacement is not None:
+            result["previous_business_key_sha256"] = channel["business_key_sha256"]
         (root / "signing-receipt.json").write_bytes(canonical(result) + b"\n")
         require(not output.exists() and not output.is_symlink(), "output_already_exists")
         root.rename(output)
@@ -228,13 +259,18 @@ def main():
     for name in ("artifact", "private-key", "public-key", "current-index-dir", "output"):
         parser.add_argument(f"--{name}", required=True, type=Path)
     parser.add_argument("--openssl", required=True)
+    parser.add_argument("--previous-public-key", type=Path)
+    parser.add_argument("--rotation-approval", type=Path)
     args = parser.parse_args()
     receipt, binding = (json.loads(path.read_bytes()) for path in (READBACK, BINDING))
     current = tuple((args.current_index_dir / name).read_bytes() for name in ("index.json", "index.json.sig"))
+    previous_public = args.previous_public_key.read_bytes() if args.previous_public_key else None
+    approved_replacement = json.loads(args.rotation_approval.read_bytes()) if args.rotation_approval else None
     with tempfile.TemporaryDirectory(prefix="r903-ed25519-") as folder:
         sign, verify = openssl_callbacks(args.openssl, args.private_key.resolve(strict=True), Path(folder))
         result = build(receipt, binding, args.artifact, args.public_key.read_bytes(), current, sign, verify,
-                       args.output.absolute())
+                       args.output.absolute(), previous_public=previous_public,
+                       approved_replacement=approved_replacement)
     print(json.dumps(result, sort_keys=True))
 
 
