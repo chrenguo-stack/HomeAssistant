@@ -153,7 +153,7 @@ def verify(old_entry: Path, fixed_entry: Path, original_slot: Path) -> dict:
         for name, item in result.items():
             expected = name in {"target_start", "rollback_start"}
             assert item["exec_start_ran"] == item["permit_consumed"] == expected, (name, item)
-            assert item["systemd_exit"] == 0, (name, item)
+            assert item["systemd_exit"] == (0 if expected else 1), (name, item)
         return {"fixed_entry_sha256": sha(fixed_entry), "frozen_slot_sha256": sha(original_slot),
                 "systemd": subprocess.check_output(("systemctl", "--version"), text=True).splitlines()[0],
                 "systemd_cases": result}
