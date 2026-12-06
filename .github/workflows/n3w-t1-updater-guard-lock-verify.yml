@@ -1,0 +1,64 @@
+name: N3W T1 Updater guard lock verification
+
+on:
+  push:
+    branches:
+      - verify/n3w-t1-updater-guard-lock-20261206
+
+permissions:
+  contents: read
+
+jobs:
+  systemd-guard:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      FIX_HEAD: d9780d30e128bb0cfbd7258f1c3147d450fc92f3
+      FROZEN_HEAD: 80e45af247bf260c2bd54e51acb7689a93d7bdeb
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Rebuild the exact frozen and fixed launchers
+        run: |
+          set -euo pipefail
+          umask 022
+          builder=tools/n3w_t1_core_updater_ha_recovery_deploy.py
+          python "$builder" --source-head "$FROZEN_HEAD" --destination "$RUNNER_TEMP/frozen-slot"
+          python "$builder" --source-head "$FROZEN_HEAD" --updater-bootstrap --destination "$RUNNER_TEMP/frozen-entry"
+          python "$builder" --source-head "$FIX_HEAD" --updater-bootstrap --destination "$RUNNER_TEMP/fixed-entry"
+          python "$builder" --source-head "$FIX_HEAD" --updater-bootstrap --destination "$RUNNER_TEMP/repeat"
+          diff -r "$RUNNER_TEMP/fixed-entry" "$RUNNER_TEMP/repeat"
+          mkdir "$RUNNER_TEMP/evidence"
+          cp "$RUNNER_TEMP/fixed-entry/manifest.json" "$RUNNER_TEMP/evidence/bootstrap-manifest.json"
+      - name: Check Manager target and rollback conditions under real systemd
+        run: |
+          set -euo pipefail
+          sudo env PYTHONPATH="$GITHUB_WORKSPACE/tools" "$(command -v python)" \
+            experiments/n3w_t1_updater/verify_guard_systemd.py \
+            "$RUNNER_TEMP/frozen-entry/ha-recovery.pyz" "$RUNNER_TEMP/fixed-entry/ha-recovery.pyz" \
+            "$RUNNER_TEMP/frozen-slot/ha-recovery.pyz" | tee "$RUNNER_TEMP/evidence/systemd.json"
+      - name: Run Updater and recovery contract regressions
+        run: |
+          set -euo pipefail
+          umask 022
+          python -m pip install 'pytest>=8,<9'
+          PYTHONPATH=tools python -m pytest -q \
+            tests/tools/test_n3w_t1_core_updater_bootstrap.py \
+            tests/tools/test_n3w_t1_core_updater_self_update.py \
+            tests/tools/test_n3w_t1_core_updater_manager_data.py \
+            tests/tools/test_n3w_t1_core_updater_ha_recovery_deploy.py \
+            tests/tools/test_n3w_t1_core_updater_release_contract.py | tee "$RUNNER_TEMP/evidence/regression.txt"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: n3w-t1-updater-guard-lock-review
+          path: |
+            ${{ runner.temp }}/evidence/
+            ${{ runner.temp }}/fixed-entry/
+          if-no-files-found: error
+          retention-days: 30
