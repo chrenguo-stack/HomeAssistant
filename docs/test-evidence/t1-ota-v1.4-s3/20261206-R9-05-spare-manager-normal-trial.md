@@ -24,16 +24,20 @@
 )
 ```
 
-新版 131 项隔离回归通过，覆盖旧批准或批准文件缺失时继续只读诊断，同时拒绝用不匹配的批准读取试验安装状态。备用机当前 Manager 的精确源码已用只读 IPC 夹具确认按钮名称。现场原因尚待新版诊断 JSON。
+新版诊断的隔离回归覆盖旧批准或批准文件缺失时继续只读诊断，同时拒绝用不匹配的批准读取试验安装状态。备用机当前 Manager 的精确源码已用只读 IPC 夹具确认按钮名称。
+
+2026-12-06 22:19（新加坡时间），新版现场诊断确认备用机上的批准记录、待用清单和候选缓存都指向已过期的序号 `5`，目标仍是当前运行的 `fresh-051ee767a901`。原批准和候选摘要与已归档的 S1 实机升级一致。宿主当前没有可呈现的新候选，Manager 的 IPC 同样没有候选，因此没有生成升级按钮。Broker 当前已匹配该发现主题的允许规则，近期日志中的对应发布拒绝为 0。 [现场回执](artifacts/r9-03-signing/r9-05-ha-diagnostic-seq5-readback.json) · [原序号 5 验收](../t1-ota-v1.4-s1/20261204-S1-06-manager-https-channel-verification.md)
+
+按原 R9-05 授权重新执行步骤 1，备份过期批准并登记冻结序号 `6`。现有定时器负责从线上签名资源准备候选。本次就绪回执同时报告索引序号、目标清单和发布 ID。若宿主已有本轮候选的事务记录，入口会停止再次登记。收到此前就绪提示后为何现场仍读到旧记录，现有证据未能还原。
 
 ## 1. 原 Mac 登记并等候候选就绪
 
-在原 Mac 的 `HomeAssistant_Anti` 仓库目录粘贴整段命令，使用上次的备用 T1 SSH 地址或别名。入口重新核对现场设备、前代和线上签名。通过后只登记本轮 Manager 批准，原有过期批准保留受保护的备份。现有定时器下载和验签。命令最多观察 15 分钟，等候完整 TAR 的大小和摘要复查通过。 [固定入口](https://github.com/chrenguo-stack/HomeAssistant_Anti/blob/31636b7a9e438bbf061be7bf15a0b410967ef027/experiments/n3w_t1_updater/run_spare_r9_05_manager_trial.py)
+在原 Mac 的 `HomeAssistant_Anti` 仓库目录粘贴整段命令，使用上次的备用 T1 SSH 地址或别名。入口重新核对现场设备、前代和线上签名。通过后只登记本轮 Manager 批准，原有过期批准保留受保护的备份。现有定时器下载和验签。命令最多观察 15 分钟，等候完整 TAR 的大小和摘要复查通过。 [固定入口](https://github.com/chrenguo-stack/HomeAssistant_Anti/blob/31575314b738433d36ff4d23b4ca1057612b8bdc/experiments/n3w_t1_updater/run_spare_r9_05_manager_trial.py)
 
 ```bash
 (
   set -euo pipefail
-  pin='31636b7a9e438bbf061be7bf15a0b410967ef027'
+  pin='31575314b738433d36ff4d23b4ca1057612b8bdc'
   mode='prepare'
   runner='experiments/n3w_t1_updater/run_r9_05_spare_manager_trial.sh'
   stage=$(mktemp -d)
@@ -45,7 +49,7 @@
 )
 ```
 
-`R9_05_READY_FOR_ONE_HA_CLICK` 表示确切候选已准备，可以进行步骤 2。若返回 `R9_05_PREPARING`，把上面命令的 `mode='prepare'` 改成 `mode='status'` 重新只读查询。出现 `STOP` 时回传最后一行 JSON，等待核对。
+看到 `R9_05_READY_FOR_ONE_HA_CLICK`、`prepared_index_sequence: 6` 且 `candidate_image` 为 `local/greenhouse-manager:fresh-dc1b3bde17ff` 后，继续到步骤 2 核对 HA 按钮。若返回 `R9_05_PREPARING`，把上面命令的 `mode='prepare'` 改成 `mode='status'` 重新只读查询。若出现 `STOP` 或该按钮仍不显示，回传最后一行 JSON。
 
 ## 2. 从真实 HA 入口做一次升级
 
@@ -59,6 +63,6 @@
 
 冻结 Updater 的相关回归共 126 项通过。登记保护、写后回读失败恢复、只登记一次、准确镜像准备和宿主终态对照均在隔离目录中验证。Mac 命令用 SSH 替身验证固定入口。云端没有备用 T1 的 SSH 入口，线上真实候选登记及安装结果待现场回执。
 
-下一步根据诊断回执定位按钮在哪一段缺失，核对 HA 正常展示后再继续本轮升级。实际安装后，核对同一请求、宿主事务、实际 Manager 版本、同伴组件及 HA 展示并归档。人为故障注入及断电断网属于后续独立验收。
+新版登记入口通过 132 项隔离回归。下一步从原 Mac 登记序号 `6`，回验实际新候选后再核对 HA 按钮。实际安装后，核对同一请求、宿主事务、实际 Manager 版本、同伴组件及 HA 展示并归档。人为故障注入及断电断网属于后续独立验收。
 
-`TEST_EVIDENCE_IDS=EV-20261206-029,EV-20261206-030,EV-20261206-031,EV-20261206-032,EV-20261206-033,EV-20261206-034`
+`TEST_EVIDENCE_IDS=EV-20261206-029,EV-20261206-030,EV-20261206-031,EV-20261206-032,EV-20261206-033,EV-20261206-034,EV-20261206-035,EV-20261206-036`
