@@ -67,12 +67,29 @@ Updater 恢复锁已单独修复并完成真实 systemd 隔离验证；2026-12-0
 
 ## 3. 回传宿主和 HA 两份结果
 
-在同一 Mac 重新运行步骤 1 的命令，使用 `mode='status'`。该模式只读。`R9_05_COMMITTED_HEALTHY` 表示宿主已验证目标组合和业务健康。`R9_05_ROLLED_BACK_HEALTHY` 表示已经健康地恢复原组合。途中若显示 `R9_05_QUEUED` 或 `R9_05_RUNNING`，等候同一笔事务并继续只读查询。回传最后一行 JSON，以及 HA 终态截图或页面原文、点击时间和恢复耗时。
+2026-12-07 09:00（新加坡时间），操作员在真实 HA 完成点击后，HA「系统更新状态」已从「Manager 正在处理」更新为「Manager 升级成功（当前运行 `fresh-dc1b3bde17ff`）」。同轮旧版 `mode='status'` 返回 `STOP / unexpected_manager_intent`，根因是旧版回读脚本误把账本里的 `entry["digest"]`（即 `signed-releases/manager/frontend.json` 的 SHA-256）与审批摘要 `offer_id`（`manager-product-approval.json` 的 SHA-256）直接比对。已修正为核对 `frontend.json` 的 `offer_id`、`approval_sha256`、`release_id`、`target` 及其精确摘要后再与 `entry["digest"]` 比对，23 项相关回归通过。 [假阴性回执与 HA 现象](artifacts/r9-03-signing/r9-05-status-false-oracle-stop.json) · [修正后的只读回读入口](https://github.com/chrenguo-stack/HomeAssistant_Anti/blob/9aeefa848e4df7480168f8a136a8550e8cbf1a82/experiments/n3w_t1_updater/run_spare_r9_05_manager_trial.py)
+
+在原 Mac 执行以下只读查询命令（`mode='status'`），取回宿主完整终态 JSON（`R9_05_COMMITTED_HEALTHY` 或 `R9_05_ROLLED_BACK_HEALTHY`），并一并补充点击时间与恢复耗时以便最终归档：
+
+```bash
+(
+  set -euo pipefail
+  pin='9aeefa848e4df7480168f8a136a8550e8cbf1a82'
+  mode='status'
+  runner='experiments/n3w_t1_updater/run_r9_05_spare_manager_trial.sh'
+  stage=$(mktemp -d)
+  trap 'rm -rf -- "$stage"' EXIT
+  git -c http.version=HTTP/1.1 fetch 'https://github.com/chrenguo-stack/HomeAssistant_Anti.git' "$pin"
+  test "$(git rev-parse FETCH_HEAD)" = "$pin"
+  git archive "$pin" -- "$runner" | tar -x -C "$stage"
+  bash "$stage/$runner" "$pin" "$mode"
+)
+```
 
 ## 隔离验证与下一步任务计划
 
 冻结 Updater 的相关回归共 126 项通过。登记保护、写后回读失败恢复、只登记一次、准确镜像准备和宿主终态对照均在隔离目录中验证。Mac 命令用 SSH 替身验证固定入口。云端没有备用 T1 的 SSH 入口，线上真实候选登记及安装结果待现场回执。
 
-新版登记入口通过 132 项隔离回归。实机恢复保护锁问题另由本页顶部的复现与修复边界跟踪。实际安装后，核对同一请求、宿主事务、实际 Manager 版本、同伴组件及 HA 展示并归档。人为故障注入及断电断网属于后续独立验收。
+新版登记入口通过 132 项隔离回归；修正 `frontend.json` 摘要校验后 23 项 R9-05 回归通过。取回完整宿主终态 JSON 后，核对同一请求、宿主事务、实际 Manager 版本、同伴组件及 HA 展示并完成 R9-05 收口归档。人为故障注入及断电断网属于后续独立验收。
 
-`TEST_EVIDENCE_IDS=EV-20261206-029,EV-20261206-030,EV-20261206-031,EV-20261206-032,EV-20261206-033,EV-20261206-034,EV-20261206-035,EV-20261206-036,EV-20261206-037,EV-20261206-038,EV-20261206-042,EV-20261207-001`
+`TEST_EVIDENCE_IDS=EV-20261206-029,EV-20261206-030,EV-20261206-031,EV-20261206-032,EV-20261206-033,EV-20261206-034,EV-20261206-035,EV-20261206-036,EV-20261206-037,EV-20261206-038,EV-20261206-042,EV-20261207-001,EV-20261207-002,EV-20261207-003`
