@@ -337,15 +337,23 @@ def main(bundle, mode, approval):
                     and report["slot_sha256"] == freeze["updater_pyz_sha256"],
                     "trial_inputs_differ",
                 )
+                import tempfile
+
                 from n3w_t1_core_updater_host import LocalHost
                 from n3w_t1_core_updater_product_intent import ProductIntents
                 from n3w_t1_core_updater_v2_state import V2StateStore
 
+                tempfile.tempdir = "/dev/shm"
                 store = V2StateStore(baseline.STATE)
                 product = ProductIntents(store)
                 host = LocalHost()
                 if mode == "prepare":
-                    with store.exclusive_lock():
+                    for unit in ("n3w-t1-ha-ota-ipc.socket", "n3w-t1-ha-recovery-retry.timer"):
+                        baseline.require(
+                            baseline.run("/usr/bin/systemctl", "is-active", "--quiet", unit).returncode == 0,
+                            "required_product_unit_inactive",
+                        )
+                    with state_access.product_worker_lock(store.root), store.lock():
                         offer_id = register_locked(store, product, host, freeze, prior, target)
                     print(
                         f"R10-03 KF-175 Manager approval verified ({offer_id[:12]}). Waiting for the OTA timer.",

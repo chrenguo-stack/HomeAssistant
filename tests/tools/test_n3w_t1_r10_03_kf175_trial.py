@@ -463,6 +463,42 @@ def test_inspect_trial_committed_healthy_verifies_frontend_json_digest(tmp_path:
     assert report["running_images"]["manager"] == builder.EXPECTED_TARGET_MANAGER
 
 
+def test_main_prepare_uses_real_store_and_worker_locks(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    state_root = tmp_path / "state"
+    state_root.mkdir(mode=0o700)
+    (state_root / "signed-releases").mkdir(mode=0o700)
+    worker_lock = state_root / ".product-intent-worker"
+    worker_lock.write_bytes(b"")
+    worker_lock.chmod(0o600)
+    bundle = {
+        "schema": "gh.n3w-t1-r10-03-kf175-trial-bundle/1",
+        "freeze": {
+            "scope": "SPARE_T1_R10_03_KF175_MANAGER_S1_CHANNEL_ONLY",
+            "component": "manager",
+            "index_sequence": 7,
+            "updater_pyz_sha256": builder.EXPECTED_UPDATER_SLOT_SHA256,
+        },
+        "target": {"component": "manager"},
+        "prior": {"accepted_release": {}, "running": {}},
+    }
+
+    def fake_identity(report: dict) -> Path:
+        report["slot_sha256"] = builder.EXPECTED_UPDATER_SLOT_SHA256
+        return ROOT / "tools"
+
+    with (
+        patch.object(runner.probe, "device_identity", side_effect=fake_identity),
+        patch.object(runner.baseline, "STATE", state_root),
+        patch.object(runner.baseline, "run", return_value=SimpleNamespace(returncode=0)),
+        patch.object(runner, "register_locked", return_value="a" * 64),
+        patch.object(runner, "inspect_trial", return_value="R10_03_KF175_READY_FOR_ONE_HA_CLICK"),
+    ):
+        rc = runner.main(bundle, "prepare", runner.APPROVAL_ID)
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "R10_03_KF175_READY_FOR_ONE_HA_CLICK"
+
+
 def test_shell_runner_syntax() -> None:
     script = ROOT / "experiments/n3w_t1_updater/run_r10_03_kf175_spare_trial.sh"
     res = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True, check=False)
