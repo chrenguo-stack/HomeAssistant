@@ -306,24 +306,165 @@ def test_system_entry_displays_observed_upgrade_status(active, status, intent, m
 def test_long_image_tags_keep_terminal_messages_within_ha_sensor_limit() -> None:
     surface = HomeAssistantUpdateSurface(system_id="system-001")
     projected = projection("DISCOVERED")
-    snapshot = ProductOtaSnapshot({
-        "schema": "gh.n3w-t1-ota-product-status/4",
+    components = {
+        component: {
+            "transaction_status": "ROLLED_BACK", "phase": None,
+            "recovery_required": False, "media_state": "NOT_APPLICABLE",
+            "running": True, "running_image_tag": "a" * 240,
+        }
+        for component in ("manager", "homeassistant", "broker")
+    }
+    # Without latest_component or an active intent, multiple stale ledgers must not be concatenated.
+    ambiguous = ProductOtaSnapshot({
+        "schema": "gh.n3w-t1-ota-status/4",
+        "active_component": None,
+        "transaction_state_available": True,
+        "components": components,
+    }, datetime.now(UTC))
+    ambiguous_attrs = by_topic(
+        surface.messages(manifest=None, status=projected.status, product_status=ambiguous)
+    )["gh/v1/system-001/state/t1/homeassistant/ota/attributes"].payload
+    assert "product_ota_message" not in ambiguous_attrs
+    assert ambiguous_attrs["product_ota_status"]["components"]["manager"]["running_image_tag"] == "a" * 240
+
+    # With a focused component whose tag would exceed the HA 255-char sensor limit, drop only the tag suffix.
+    focused = ProductOtaSnapshot({
+        "schema": "gh.n3w-t1-ota-status/5",
+        "active_component": None,
+        "latest_component": "homeassistant",
+        "transaction_state_available": True,
+        "components": components,
+    }, datetime.now(UTC))
+    focused_attrs = by_topic(
+        surface.messages(manifest=None, status=projected.status, product_status=focused)
+    )["gh/v1/system-001/state/t1/homeassistant/ota/attributes"].payload
+    assert focused_attrs["product_ota_message"] == "Home Assistant 升级失败，已恢复升级前的版本"
+    assert len(focused_attrs["product_ota_message"] + " · USB 可安全拔除") <= 255
+
+
+@pytest.mark.parametrize(("intent", "manager_status", "latest", "expected_message"), [
+    ("QUEUED", "COMMITTED", None, "Manager 已排队"),
+    ("RUNNING", "COMMITTED", None, "Manager 正在处理"),
+    ("COMMITTED", "COMMITTED", None, "Manager 升级成功（当前运行 fresh-dc1b3bde17ff）"),
+    (None, "COMMITTED", "manager", "Manager 升级成功（当前运行 fresh-dc1b3bde17ff）"),
+])
+def test_manager_transaction_never_mixes_historical_ha_or_broker_status(
+    intent, manager_status, latest, expected_message,
+) -> None:
+    surface = HomeAssistantUpdateSurface(system_id="system-001")
+    projected = projection("DISCOVERED")
+    status_doc = {
+        "schema": "gh.n3w-t1-ota-status/5" if latest else "gh.n3w-t1-ota-status/4",
         "active_component": None,
         "transaction_state_available": True,
         "components": {
-            component: {
-                "transaction_status": "ROLLED_BACK", "phase": None,
+            "manager": {
+                "transaction_status": manager_status, "phase": "COMMITTED",
                 "recovery_required": False, "media_state": "NOT_APPLICABLE",
-                "running": True, "running_image_tag": "a" * 128,
-            }
-            for component in ("manager", "homeassistant", "broker")
+                "running": True, "running_image_tag": "fresh-dc1b3bde17ff",
+            },
+            "homeassistant": {
+                "transaction_status": "ROLLED_BACK", "phase": "U13B_ROLLED_BACK",
+                "recovery_required": False, "media_state": "EJECT_NOT_VERIFIED",
+                "running": True, "running_image_tag": "2026.10.4-5881590f",
+            },
+            "broker": {
+                "transaction_status": "COMMITTED", "phase": "B10A_COMMITTED",
+                "recovery_required": False, "media_state": "NOT_APPLICABLE",
+                "running": True, "running_image_tag": "2.1.2-3184566d",
+            },
         },
-    }, datetime.now(UTC))
-    messages = by_topic(surface.messages(manifest=None, status=projected.status, product_status=snapshot))
+    }
+    if latest is not None:
+        status_doc["latest_component"] = latest
+    snapshot = ProductOtaSnapshot(status_doc, datetime.now(UTC))
+    offers = {}
+    if intent is not None:
+        offers["manager"] = {
+            "offer_id": "a" * 64, "release_id": "b" * 64, "target_tag": "fresh-dc1b3bde17ff",
+            "next_action": None, "last_result": intent,
+        }
+    panel = {
+        "schema": "gh.n3w-t1-ota-product-intent/1",
+        "offers": offers,
+        "usb_eject_state": "SAFE_TO_REMOVE",
+    }
+    messages = by_topic(surface.messages(
+        manifest=projected.manifest, status=projected.status, product_status=snapshot, product_intents=panel,
+    ))
     attributes = messages["gh/v1/system-001/state/t1/homeassistant/ota/attributes"].payload
-    assert attributes["product_ota_message"].count("升级失败，已恢复升级前的版本") == 3
-    assert len(attributes["product_ota_message"] + " · USB 可安全拔除") <= 255
-    assert attributes["product_ota_status"]["components"]["manager"]["running_image_tag"] == "a" * 128
+    assert attributes["product_ota_message"] == expected_message
+    assert "Home Assistant" not in attributes["product_ota_message"]
+    assert "Broker" not in attributes["product_ota_message"]
+    template = messages["homeassistant/sensor/n3w_t1_system_ota/config"].payload["value_template"]
+    assert "message[:15] == 'Home Assistant '" in template
+    # All three components stay inspectable in attributes while the summary shows one transaction.
+    comps = attributes["product_ota_status"]["components"]
+    assert comps["homeassistant"]["transaction_status"] == "ROLLED_BACK"
+    assert comps["broker"]["transaction_status"] == "COMMITTED"
+
+
+def test_value_template_appends_usb_eject_only_for_homeassistant_focus() -> None:
+    jinja2 = pytest.importorskip("jinja2")
+    surface = HomeAssistantUpdateSurface(system_id="system-001")
+    projected = projection("DISCOVERED")
+    now = datetime.now(UTC)
+
+    def render_for(latest: str) -> str:
+        snapshot = ProductOtaSnapshot({
+            "schema": "gh.n3w-t1-ota-status/5",
+            "active_component": None,
+            "latest_component": latest,
+            "transaction_state_available": True,
+            "components": {
+                "manager": {
+                    "transaction_status": "COMMITTED", "phase": "COMMITTED",
+                    "recovery_required": False, "media_state": "NOT_APPLICABLE",
+                    "running": True, "running_image_tag": "fresh-dc1b3bde17ff",
+                },
+                "homeassistant": {
+                    "transaction_status": "ROLLED_BACK", "phase": "U13B_ROLLED_BACK",
+                    "recovery_required": False, "media_state": "EJECT_NOT_VERIFIED",
+                    "running": True, "running_image_tag": "2026.10.4-5881590f",
+                },
+                "broker": {
+                    "transaction_status": "COMMITTED", "phase": "B10A_COMMITTED",
+                    "recovery_required": False, "media_state": "NOT_APPLICABLE",
+                    "running": True, "running_image_tag": "2.1.2-3184566d",
+                },
+            },
+        }, now)
+        panel = {
+            "schema": "gh.n3w-t1-ota-product-intent/1",
+            "offers": {},
+            "usb_eject_state": "SAFE_TO_REMOVE",
+        }
+        messages = by_topic(surface.messages(
+            manifest=projected.manifest,
+            status=projected.status,
+            product_status=snapshot,
+            product_intents=panel,
+        ))
+        template_str = messages["homeassistant/sensor/n3w_t1_system_ota/config"].payload["value_template"]
+        attrs = messages["gh/v1/system-001/state/t1/homeassistant/ota/attributes"].payload
+
+        def as_timestamp(value, default=None):
+            if value is None:
+                return default
+            if isinstance(value, datetime):
+                return value.timestamp()
+            return datetime.fromisoformat(value).timestamp()
+
+        env = jinja2.Environment()
+        return env.from_string(template_str).render(
+            value_json=attrs, now=lambda: now, as_timestamp=as_timestamp,
+        )
+
+    assert render_for("manager") == "Manager 升级成功（当前运行 fresh-dc1b3bde17ff）"
+    assert render_for("broker") == "Broker 升级成功（当前运行 2.1.2-3184566d）"
+    assert render_for("homeassistant") == (
+        "Home Assistant 升级失败，已恢复升级前的版本（当前运行 2026.10.4-5881590f） · USB 可安全拔除"
+    )
 
 
 @pytest.mark.parametrize(("active", "ha_status", "phase", "media", "presence", "recovery", "message"), [

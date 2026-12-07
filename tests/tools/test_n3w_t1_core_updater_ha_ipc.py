@@ -48,6 +48,7 @@ from n3w_t1_core_updater_host import LocalHost
 from n3w_t1_core_updater_product_status import (
     PRODUCT_STATUS_HISTORY_REQUEST_SCHEMA,
     PRODUCT_STATUS_HISTORY_SCHEMA,
+    PRODUCT_STATUS_LATEST_SCHEMA,
     PRODUCT_STATUS_MEDIA_REQUEST_SCHEMA,
     PRODUCT_STATUS_MEDIA_SCHEMA,
     PRODUCT_STATUS_MOUNT_REQUEST_SCHEMA,
@@ -881,8 +882,9 @@ raise SystemExit(startup.cli(["--serve-ipc"]))
                 assert status.installed_version == "2026.10.0"
                 queued = store.read()
                 product = client.get_product_ota_status()
-                assert product["schema"] == PRODUCT_STATUS_MOUNT_SCHEMA
+                assert product["schema"] == PRODUCT_STATUS_LATEST_SCHEMA
                 assert product["active_component"] == "homeassistant"
+                assert product["latest_component"] == "homeassistant"
                 assert product["components"]["homeassistant"]["media_state"] == "AWAITING_BINDING"
                 assert product["components"]["homeassistant"]["bound_media_presence"] == "NOT_BOUND"
                 assert product["components"]["homeassistant"]["bound_media_mounts"] == "NOT_BOUND"
@@ -1141,3 +1143,54 @@ def test_eject_fresh_filesystem_probe_uses_generation_checked_partition(tmp_path
         with pytest.raises(UpdaterV2Error, match="ha_usb_eject_filesystem_identity_changed"):
             eject._verify_bound_filesystem(attachment, 26, "bound")
     assert events == ["open", "generation", "probe", 27]
+
+
+def test_product_status_v5_identifies_latest_component_and_fails_closed_on_ties(tmp_path):
+    from n3w_t1_core_updater_product_status import read_product_status
+
+    class FakeStore:
+        def __init__(self, records, active_owner=None):
+            self.root = tmp_path
+            self._snapshot = (records, active_owner)
+
+        def read_transaction_snapshot(self):
+            return self._snapshot
+
+        def read_terminal_history(self):
+            return {"manager": None, "homeassistant": None, "broker": None}
+
+    images = lambda: {"manager": [], "homeassistant": [], "broker": []}
+    records = {
+        "legacy": None,
+        "v2": {"component": "manager", "status": "COMMITTED", "phase": "COMMITTED", "started_at_unix": 3000},
+        "ha": {
+            "status": "ROLLED_BACK", "phase": "U13B_ROLLED_BACK",
+            "recovery_required": False, "usb_capacity_verified": True, "updated_at_unix": 2000,
+        },
+        "broker": {"status": "COMMITTED", "phase": "B10A_COMMITTED", "recovery_required": False, "updated_at_unix": 1000},
+    }
+    v5 = read_product_status(
+        FakeStore(records), images,
+        observe_bound_mounts=lambda *_: ("NOT_OBSERVED", "UNKNOWN"),
+        include_latest=True,
+    )
+    assert v5["schema"] == PRODUCT_STATUS_LATEST_SCHEMA
+    assert v5["latest_component"] == "manager"
+
+    # Legacy v4 response must not include latest_component.
+    v4 = read_product_status(
+        FakeStore(records), images,
+        observe_bound_mounts=lambda *_: ("NOT_OBSERVED", "UNKNOWN"),
+    )
+    assert v4["schema"] == PRODUCT_STATUS_MOUNT_SCHEMA
+    assert "latest_component" not in v4
+
+    # Exact timestamp tie fails closed to None instead of guessing.
+    tied = {**records, "ha": {**records["ha"], "updated_at_unix": 3000}}
+    v5_tied = read_product_status(
+        FakeStore(tied), images,
+        observe_bound_mounts=lambda *_: ("NOT_OBSERVED", "UNKNOWN"),
+        include_latest=True,
+    )
+    assert v5_tied["latest_component"] is None
+

@@ -13,6 +13,8 @@ import pytest
 from greenhouse_manager.runtime.t1_ota_ipc import (
     PRODUCT_STATUS_HISTORY_REQUEST_SCHEMA,
     PRODUCT_STATUS_HISTORY_SCHEMA,
+    PRODUCT_STATUS_LATEST_REQUEST_SCHEMA,
+    PRODUCT_STATUS_LATEST_SCHEMA,
     PRODUCT_STATUS_MEDIA_REQUEST_SCHEMA,
     PRODUCT_STATUS_MEDIA_SCHEMA,
     PRODUCT_STATUS_MOUNT_REQUEST_SCHEMA,
@@ -99,16 +101,16 @@ def test_bridge_status_uses_exact_narrow_schema(tmp_path: Path) -> None:
     assert captured == [{"schema": REQUEST_SCHEMA, "operation": VERSIONED_STATUS_OPERATION}]
 
 
-def _product_status(schema: str = PRODUCT_STATUS_MOUNT_SCHEMA) -> dict[str, Any]:
+def _product_status(schema: str = PRODUCT_STATUS_LATEST_SCHEMA) -> dict[str, Any]:
     component = {
         "transaction_status": "IDLE", "phase": None, "recovery_required": False,
         "media_state": "NOT_APPLICABLE", "running": None, "running_image_tag": None,
     }
     if schema != PRODUCT_STATUS_SCHEMA:
         component.update(archive_state_available=True, archived_terminal=None)
-    if schema in (PRODUCT_STATUS_MEDIA_SCHEMA, PRODUCT_STATUS_MOUNT_SCHEMA):
+    if schema in (PRODUCT_STATUS_MEDIA_SCHEMA, PRODUCT_STATUS_MOUNT_SCHEMA, PRODUCT_STATUS_LATEST_SCHEMA):
         component["bound_media_presence"] = "NOT_APPLICABLE"
-    if schema == PRODUCT_STATUS_MOUNT_SCHEMA:
+    if schema in (PRODUCT_STATUS_MOUNT_SCHEMA, PRODUCT_STATUS_LATEST_SCHEMA):
         component["bound_media_mounts"] = "NOT_APPLICABLE"
     response = {
         "schema": schema,
@@ -123,10 +125,12 @@ def _product_status(schema: str = PRODUCT_STATUS_MOUNT_SCHEMA) -> dict[str, Any]
                        "recovery_required": True, "running": False},
         },
     }
-    if schema in (PRODUCT_STATUS_MEDIA_SCHEMA, PRODUCT_STATUS_MOUNT_SCHEMA):
+    if schema in (PRODUCT_STATUS_MEDIA_SCHEMA, PRODUCT_STATUS_MOUNT_SCHEMA, PRODUCT_STATUS_LATEST_SCHEMA):
         response["components"]["homeassistant"]["bound_media_presence"] = "OBSERVED"
-    if schema == PRODUCT_STATUS_MOUNT_SCHEMA:
+    if schema in (PRODUCT_STATUS_MOUNT_SCHEMA, PRODUCT_STATUS_LATEST_SCHEMA):
         response["components"]["homeassistant"]["bound_media_mounts"] = "MOUNT_SEEN"
+    if schema == PRODUCT_STATUS_LATEST_SCHEMA:
+        response["latest_component"] = "broker"
     return response
 
 
@@ -140,7 +144,7 @@ def test_bridge_reads_product_status_through_separate_schema(tmp_path):
     thread = _serve_once(path, response, captured)
     assert UnixSocketOtaBridge(path).get_product_ota_status() == response
     thread.join(2)
-    assert captured == [{"schema": PRODUCT_STATUS_MOUNT_REQUEST_SCHEMA, "operation": "status"}]
+    assert captured == [{"schema": PRODUCT_STATUS_LATEST_REQUEST_SCHEMA, "operation": "status"}]
 
 
 def test_independent_http_page_uses_only_the_read_only_unix_status_operation(tmp_path):
@@ -177,7 +181,7 @@ def test_independent_http_page_uses_only_the_read_only_unix_status_operation(tmp
             assert "请在系统更新状态中确认 U 盘可以安全拔除" in page
             assert str(path) not in page
             ipc.join(2)
-            assert captured == [{"schema": PRODUCT_STATUS_MOUNT_REQUEST_SCHEMA, "operation": "status"}]
+            assert captured == [{"schema": PRODUCT_STATUS_LATEST_REQUEST_SCHEMA, "operation": "status"}]
 
             connection.request("GET", "/")
             unavailable = connection.getresponse()
@@ -195,6 +199,7 @@ def test_independent_http_page_uses_only_the_read_only_unix_status_operation(tmp
     (PRODUCT_STATUS_SCHEMA, PRODUCT_STATUS_REQUEST_SCHEMA),
     (PRODUCT_STATUS_HISTORY_SCHEMA, PRODUCT_STATUS_HISTORY_REQUEST_SCHEMA),
     (PRODUCT_STATUS_MEDIA_SCHEMA, PRODUCT_STATUS_MEDIA_REQUEST_SCHEMA),
+    (PRODUCT_STATUS_MOUNT_SCHEMA, PRODUCT_STATUS_MOUNT_REQUEST_SCHEMA),
 ])
 def test_bridge_falls_back_to_supported_product_status(tmp_path, monkeypatch, schema, older_request):
     bridge = UnixSocketOtaBridge(tmp_path / "ota.sock")
@@ -210,8 +215,9 @@ def test_bridge_falls_back_to_supported_product_status(tmp_path, monkeypatch, sc
     monkeypatch.setattr(bridge, "_exchange", exchange)
     assert bridge.get_product_ota_status() == legacy
     requests = [
-        PRODUCT_STATUS_MOUNT_REQUEST_SCHEMA, PRODUCT_STATUS_MEDIA_REQUEST_SCHEMA,
-        PRODUCT_STATUS_HISTORY_REQUEST_SCHEMA, PRODUCT_STATUS_REQUEST_SCHEMA,
+        PRODUCT_STATUS_LATEST_REQUEST_SCHEMA, PRODUCT_STATUS_MOUNT_REQUEST_SCHEMA,
+        PRODUCT_STATUS_MEDIA_REQUEST_SCHEMA, PRODUCT_STATUS_HISTORY_REQUEST_SCHEMA,
+        PRODUCT_STATUS_REQUEST_SCHEMA,
     ]
     attempted = requests[:requests.index(older_request) + 1]
     assert captured == [{"schema": item, "operation": "status"} for item in attempted]
@@ -220,7 +226,8 @@ def test_bridge_falls_back_to_supported_product_status(tmp_path, monkeypatch, sc
 @pytest.mark.parametrize(
     "fault", ["legacy", "private_field", "bad_tag", "active_mismatch", "unavailable_terminal",
               "archive_unavailable", "archive_active", "archive_private_field",
-              "eject_claim", "presence_wrong_component", "mount_without_identity", "safe_eject_by_mount"],
+              "eject_claim", "presence_wrong_component", "mount_without_identity", "safe_eject_by_mount",
+              "latest_mismatch_active", "latest_invalid_name"],
 )
 def test_bridge_does_not_publish_malformed_or_legacy_product_status(tmp_path, fault):
     path = tmp_path / "ota.sock"
@@ -251,6 +258,10 @@ def test_bridge_does_not_publish_malformed_or_legacy_product_status(tmp_path, fa
         broker["bound_media_presence"] = "OBSERVED"
     elif fault == "mount_without_identity":
         response["components"]["homeassistant"]["bound_media_presence"] = "NOT_OBSERVED"
+    elif fault == "latest_mismatch_active":
+        response["latest_component"] = "manager"
+    elif fault == "latest_invalid_name":
+        response["latest_component"] = "unknown"
     else:
         response["components"]["homeassistant"]["bound_media_mounts"] = "SAFE_TO_EJECT"
     thread = _serve_once(path, response, [])
@@ -262,7 +273,7 @@ def test_bridge_does_not_publish_malformed_or_legacy_product_status(tmp_path, fa
 def test_bridge_keeps_runtime_observation_when_ledger_status_is_unknown(tmp_path):
     path = tmp_path / "ota.sock"
     response = _product_status()
-    response.update(transaction_state_available=False, active_component=None)
+    response.update(transaction_state_available=False, active_component=None, latest_component=None)
     for name, record in response["components"].items():
         record.update(transaction_status="UNKNOWN", phase=None, recovery_required=None)
         if name == "homeassistant":

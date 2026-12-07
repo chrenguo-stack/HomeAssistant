@@ -175,10 +175,11 @@ class HomeAssistantUpdateSurface:
                 "{% set available = panel.offers | default({}, true) | dictsort"
                 " | selectattr('1.next_action', 'eq', 'UPGRADE') | list %}"
                 "{% set eject = status and not status.active_component"
+                " and message and message[:15] == 'Home Assistant '"
                 " and panel.usb_eject_state == 'SAFE_TO_REMOVE' and 0 <= age <= 30 %}"
                 "{% if not status or not status.transaction_state_available"
                 " or not 0 <= status_age <= 30 %}状态不可用"
-                "{% elif eject %}{{ (message ~ ' · ' if message else '') ~ 'USB 可安全拔除' }}"
+                "{% elif eject %}{{ message ~ ' · USB 可安全拔除' }}"
                 "{% elif message %}{{ message }}"
                 "{% elif value_json.update_available or (available and 0 <= age <= 30) %}有可用更新"
                 "{% elif 0 <= age <= 30 %}暂无可安装的更新"
@@ -258,33 +259,80 @@ class HomeAssistantUpdateSurface:
         return messages
 
     @staticmethod
+    def _focus_component(
+        snapshot: ProductOtaSnapshot, panel: ProductIntentPanel | None,
+    ) -> str | None:
+        status = snapshot.status
+        active = status["active_component"]
+        if active is not None:
+            return active
+
+        components = status["components"]
+        latest = status.get("latest_component")
+        offers = panel["offers"] if panel else {}
+
+        in_flight = [
+            component
+            for component in PRODUCT_COMPONENT_NAMES
+            if (offer := offers.get(component)) is not None
+            and offer["last_result"] in {"QUEUED", "RUNNING", "NEEDS_RECOVERY", "OUTCOME_UNKNOWN"}
+        ]
+        if len(in_flight) == 1:
+            return in_flight[0]
+        if len(in_flight) > 1:
+            return None
+
+        recorded = [
+            component
+            for component in PRODUCT_COMPONENT_NAMES
+            if (offer := offers.get(component)) is not None and offer["last_result"] is not None
+        ]
+        if len(recorded) == 1:
+            return recorded[0]
+        if len(recorded) > 1 and latest in recorded:
+            return latest
+
+        if latest in PRODUCT_COMPONENT_NAMES:
+            if product_component_message(components[latest], active=False):
+                return latest
+            return None
+
+        with_message = [
+            component
+            for component in PRODUCT_COMPONENT_NAMES
+            if product_component_message(components[component], active=False)
+        ]
+        return with_message[0] if len(with_message) == 1 else None
+
+    @classmethod
     def _product_message(
-        snapshot: ProductOtaSnapshot | None, panel: ProductIntentPanel | None,
+        cls, snapshot: ProductOtaSnapshot | None, panel: ProductIntentPanel | None,
     ) -> str | None:
         if snapshot is None or not snapshot.status["transaction_state_available"]:
             return None
-        components = snapshot.status["components"]
-        active = snapshot.status["active_component"]
-        if active is not None:
-            message = product_component_message(components[active], active=True)
-            return f"{PRODUCT_COMPONENT_NAMES[active]} {message}"
+        focus = cls._focus_component(snapshot, panel)
+        if focus is None:
+            return None
 
-        results = []
-        versions = []
-        for component, name in PRODUCT_COMPONENT_NAMES.items():
-            offer = panel["offers"].get(component) if panel else None
-            pending = _PENDING_MESSAGES.get(offer["last_result"]) if offer and offer["last_result"] else None
-            record = components[component]
-            message = pending or product_component_message(record, active=False)
-            if message:
-                result = f"{name} {message}"
-                results.append(result)
-                tag = record.get("running_image_tag")
-                if pending is None and record.get("running") is True and tag:
-                    result += f"（当前运行 {tag}）"
-                versions.append(result)
-        detailed = " · ".join(versions)
-        return (detailed if len(detailed) <= _PRODUCT_STATE_LIMIT else " · ".join(results)) or None
+        components = snapshot.status["components"]
+        name = PRODUCT_COMPONENT_NAMES[focus]
+        record = components[focus]
+        if snapshot.status["active_component"] == focus:
+            message = product_component_message(record, active=True)
+            return f"{name} {message}" if message else None
+
+        offer = panel["offers"].get(focus) if panel else None
+        pending = _PENDING_MESSAGES.get(offer["last_result"]) if offer and offer["last_result"] else None
+        message = pending or product_component_message(record, active=False)
+        if not message:
+            return None
+        result = f"{name} {message}"
+        tag = record.get("running_image_tag")
+        if pending is None and record.get("running") is True and tag:
+            detailed = f"{result}（当前运行 {tag}）"
+            if len(detailed) <= _PRODUCT_STATE_LIMIT:
+                return detailed
+        return result
 
     def messages(
         self,

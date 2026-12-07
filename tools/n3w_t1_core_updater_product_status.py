@@ -19,8 +19,18 @@ PRODUCT_STATUS_MEDIA_REQUEST_SCHEMA = "gh.n3w-t1-ota-status-request/3"
 PRODUCT_STATUS_MEDIA_SCHEMA = "gh.n3w-t1-ota-status/3"
 PRODUCT_STATUS_MOUNT_REQUEST_SCHEMA = "gh.n3w-t1-ota-status-request/4"
 PRODUCT_STATUS_MOUNT_SCHEMA = "gh.n3w-t1-ota-status/4"
+PRODUCT_STATUS_LATEST_REQUEST_SCHEMA = "gh.n3w-t1-ota-status-request/5"
+PRODUCT_STATUS_LATEST_SCHEMA = "gh.n3w-t1-ota-status/5"
 _COMPONENT_BY_LEDGER = {"legacy": "manager", "ha": "homeassistant", "broker": "broker"}
 _IMAGE_TAG = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}")
+
+
+def _ledger_timestamp(record: dict[str, Any]) -> int | None:
+    for field in ("updated_at_unix", "started_at_unix", "created_at_unix"):
+        value = record.get(field)
+        if type(value) is int and value > 0:
+            return value
+    return None
 
 
 def _ha_media_state(record: dict[str, Any] | None) -> str:
@@ -35,7 +45,7 @@ def _ha_media_state(record: dict[str, Any] | None) -> str:
 
 def _ledger_projection(
     records: dict[str, dict[str, Any] | None], active_owner: str | None,
-) -> tuple[str | None, dict[str, dict[str, Any]]]:
+) -> tuple[str | None, str | None, dict[str, dict[str, Any]]]:
     current = {component: records[owner] for owner, component in _COMPONENT_BY_LEDGER.items()}
     active = _COMPONENT_BY_LEDGER.get(active_owner)
     v2 = records["v2"]
@@ -50,8 +60,11 @@ def _ledger_projection(
         ):
             current[component] = v2
     result = {}
+    non_idle: list[tuple[str, dict[str, Any]]] = []
     for component, record in current.items():
         status = record["status"] if record is not None else "IDLE"
+        if record is not None:
+            non_idle.append((component, record))
         recovery_required = record is not None and record.get("recovery_required") is True
         if record is not None and (component == "manager" or record is v2):
             recovery_required = status not in TERMINAL_TX_V2
@@ -64,7 +77,22 @@ def _ledger_projection(
             "recovery_required": recovery_required,
             "media_state": media_state,
         }
-    return active, result
+    latest: str | None
+    if active is not None:
+        latest = active
+    elif len(non_idle) == 1:
+        latest = non_idle[0][0]
+    elif len(non_idle) > 1:
+        stamped = [(component, _ledger_timestamp(record)) for component, record in non_idle]
+        if any(ts is None for _, ts in stamped):
+            latest = None
+        else:
+            max_ts = max(ts for _, ts in stamped if ts is not None)
+            winners = [component for component, ts in stamped if ts == max_ts]
+            latest = winners[0] if len(winners) == 1 else None
+    else:
+        latest = None
+    return active, latest, result
 
 
 def _runtime_projection(component: str, images: list[str] | None) -> dict[str, Any]:
@@ -83,15 +111,17 @@ def read_product_status(
     *, include_history: bool = False,
     observe_bound_media: Callable[[str, Path], str] | None = None,
     observe_bound_mounts: Callable[[str, Path], tuple[str, str]] | None = None,
+    include_latest: bool = False,
 ) -> dict[str, Any]:
     """Project public state without a writer lock, service actions or acceptance probes."""
     include_media = observe_bound_media is not None or observe_bound_mounts is not None
     include_history = include_history or include_media
     media_presence = "UNKNOWN"
     mount_observation = "UNKNOWN"
+    latest: str | None = None
     try:
         before = store.read_transaction_snapshot()
-        active, components = _ledger_projection(*before)
+        active, latest, components = _ledger_projection(*before)
     except (UpdaterV2Error, OSError, TypeError, ValueError):
         before = None
 
@@ -133,6 +163,7 @@ def read_product_status(
         available = True
     except (UpdaterV2Error, OSError, TypeError, ValueError):
         active = None
+        latest = None
         available = False
         media_presence = "UNKNOWN"
         mount_observation = "UNKNOWN"
@@ -159,13 +190,18 @@ def read_product_status(
         if observe_bound_mounts is not None:
             status["bound_media_mounts"] = mount_observation if component == "homeassistant" else "NOT_APPLICABLE"
     schema = PRODUCT_STATUS_HISTORY_SCHEMA if include_history else PRODUCT_STATUS_SCHEMA
-    if observe_bound_mounts is not None:
+    if include_latest:
+        schema = PRODUCT_STATUS_LATEST_SCHEMA
+    elif observe_bound_mounts is not None:
         schema = PRODUCT_STATUS_MOUNT_SCHEMA
     elif include_media:
         schema = PRODUCT_STATUS_MEDIA_SCHEMA
-    return {
+    payload: dict[str, Any] = {
         "schema": schema,
         "transaction_state_available": available,
         "active_component": active,
         "components": components,
     }
+    if include_latest:
+        payload["latest_component"] = latest if available else None
+    return payload

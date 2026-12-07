@@ -35,6 +35,8 @@ PRODUCT_STATUS_MEDIA_REQUEST_SCHEMA = "gh.n3w-t1-ota-status-request/3"
 PRODUCT_STATUS_MEDIA_SCHEMA = "gh.n3w-t1-ota-status/3"
 PRODUCT_STATUS_MOUNT_REQUEST_SCHEMA = "gh.n3w-t1-ota-status-request/4"
 PRODUCT_STATUS_MOUNT_SCHEMA = "gh.n3w-t1-ota-status/4"
+PRODUCT_STATUS_LATEST_REQUEST_SCHEMA = "gh.n3w-t1-ota-status-request/5"
+PRODUCT_STATUS_LATEST_SCHEMA = "gh.n3w-t1-ota-status/5"
 MAX_FRAME_BYTES = 8192
 MAX_MANIFEST_BYTES = 65536
 DEFAULT_TIMEOUT_S = 2.0
@@ -73,9 +75,13 @@ def _validate_archived_terminal(component: dict[str, Any], name: str) -> None:
 
 def _validate_product_status(response: object, schema: str) -> ProductOtaStatus:
     error = "ota_product_status_invalid"
+    with_latest = schema == PRODUCT_STATUS_LATEST_SCHEMA
+    expected_top_keys = {"schema", "transaction_state_available", "active_component", "components"}
+    if with_latest:
+        expected_top_keys.add("latest_component")
     if (
         not isinstance(response, dict)
-        or set(response) != {"schema", "transaction_state_available", "active_component", "components"}
+        or set(response) != expected_top_keys
         or response["schema"] != schema
         or type(response["transaction_state_available"]) is not bool
     ):
@@ -88,7 +94,7 @@ def _validate_product_status(response: object, schema: str) -> ProductOtaStatus:
     fields = {
         "transaction_status", "phase", "recovery_required", "media_state", "running", "running_image_tag",
     }
-    with_mounts = schema == PRODUCT_STATUS_MOUNT_SCHEMA
+    with_mounts = with_latest or schema == PRODUCT_STATUS_MOUNT_SCHEMA
     with_media = with_mounts or schema == PRODUCT_STATUS_MEDIA_SCHEMA
     with_history = with_media or schema == PRODUCT_STATUS_HISTORY_SCHEMA
     if with_history:
@@ -148,8 +154,17 @@ def _validate_product_status(response: object, schema: str) -> ProductOtaStatus:
                 }.get(presence, ("UNKNOWN",))
                 if component["bound_media_mounts"] not in mount_states:
                     raise OtaControlError(error)
-    if len(active) > 1 or response["active_component"] != next(iter(active), None):
+    active_component = next(iter(active), None)
+    if len(active) > 1 or response["active_component"] != active_component:
         raise OtaControlError(error)
+    if with_latest:
+        latest = response["latest_component"]
+        if latest is not None and (not isinstance(latest, str) or latest not in _COMPONENTS):
+            raise OtaControlError(error)
+        if not available and latest is not None:
+            raise OtaControlError(error)
+        if active_component is not None and latest != active_component:
+            raise OtaControlError(error)
     return cast(ProductOtaStatus, response)
 
 
@@ -416,6 +431,7 @@ class UnixSocketOtaBridge:
 
     def get_product_ota_status(self) -> ProductOtaStatus:
         for request_schema, response_schema in (
+            (PRODUCT_STATUS_LATEST_REQUEST_SCHEMA, PRODUCT_STATUS_LATEST_SCHEMA),
             (PRODUCT_STATUS_MOUNT_REQUEST_SCHEMA, PRODUCT_STATUS_MOUNT_SCHEMA),
             (PRODUCT_STATUS_MEDIA_REQUEST_SCHEMA, PRODUCT_STATUS_MEDIA_SCHEMA),
             (PRODUCT_STATUS_HISTORY_REQUEST_SCHEMA, PRODUCT_STATUS_HISTORY_SCHEMA),

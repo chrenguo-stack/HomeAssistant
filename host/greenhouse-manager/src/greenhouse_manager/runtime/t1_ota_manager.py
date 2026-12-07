@@ -131,6 +131,7 @@ class ProductOtaStatus(TypedDict):
     schema: str
     transaction_state_available: bool
     active_component: str | None
+    latest_component: NotRequired[str | None]
     components: dict[str, ProductComponentStatus]
 
 
