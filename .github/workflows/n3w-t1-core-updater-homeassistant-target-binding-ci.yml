@@ -58,6 +58,11 @@ on:
       - "tests/tools/test_n3w_t1_core_updater_ha_target_binding_ci_contract.py"
       - ".github/workflows/n3w-t1-core-updater-homeassistant-target-binding-ci.yml"
   workflow_dispatch:
+    inputs:
+      verify_historical_artifact:
+        description: "Run historical upstream HA artifact check (artifact 13391983948, expired on GitHub)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -174,6 +179,7 @@ jobs:
 
   exact-binding:
     needs: source
+    if: github.event_name == 'workflow_dispatch' && inputs.verify_historical_artifact == true
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
