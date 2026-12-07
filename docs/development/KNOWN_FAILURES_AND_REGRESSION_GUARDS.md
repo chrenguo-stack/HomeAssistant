@@ -1,3 +1,19 @@
+### 2026-12-07 — KF-175 HA「系统更新状态」在单笔单组件 OTA 事务中混杂其他组件历史终态与 USB 拔除提示（OPEN：源码与 1712 项回归通过，待新镜像实机复核）
+
+- 备用 T1 R9-05 实机升级 Manager 时，HA「系统更新状态」同时把 12-03 HA 历史回滚（「Home Assistant 升级失败，已恢复升级前的版本」及「USB 可安全拔除」）和 Broker 历史提交拼进同一行，严重误导用户。
+- 根因是 `HomeAssistantUpdateSurface._product_message` 遍历拼接了全部三组件账本，`value_template` 未将 `USB 可安全拔除` 限定在 Home Assistant 焦点组件，且旧宿主状态协议 `/4` 未暴露 `latest_component`。
+- 修复提交 `c4d1ba1` 改为单笔事务单组件焦点展示、仅焦点为 `Home Assistant ` 时附加 `USB 可安全拔除`，并新增向后兼容 `/5` 协议（`latest_component`，对 `0.2.0` 旧宿主自动回退 `/4`～`/1`）；1712 项回归及真实 Jinja2 3.1.6 沙箱验证通过，保持 OPEN 至新 ARM64 镜像实机复核。 [EV-20261207-005](../test-evidence/t1-ota-v1.4-s3/20261207-R9-05-single-transaction-status-isolation.md)
+
+### 2026-12-07 — KF-174 R9-05 只读状态回读脚本误把 frontend.json 摘要与审批 offer_id 直接比对导致假阴性 STOP（GUARDED）
+
+- R9-05 实机 Manager 一键升级成功后，`mode='status'` 返回 `STOP / unexpected_manager_intent`。根因是 `run_spare_r9_05_manager_trial.py` 把意图账本里的 `entry["digest"]`（实际为 `signed-releases/manager/frontend.json` SHA-256）误与审批文件摘要 `offer_id` 直接比对，且旧单测用 `digest=offer_id` 遮蔽了该差异。
+- 修复提交 `9aeefa8` 改为读取并校验 `frontend.json` 的 `schema`/`offer_id`/`approval_sha256`/`release_id`/`target` 及其精确摘要，补齐真实 `frontend.json` 回归并在备用 T1 实机回读通过 `R9_05_COMMITTED_HEALTHY`。 [EV-20261207-002～004](../test-evidence/t1-ota-v1.4-s3/20261206-R9-05-spare-manager-normal-trial.md)
+
+### 2026-12-07 — KF-173 Updater 固定启动器与业务事务争用同一状态目录锁阻断恢复保护与 systemd 启动检查（GUARDED）
+
+- 备用 T1 R9-05 登记序号 `6` 时在 `require_manager_recovery_guard` 报 `manager_recovery_guard_not_available`；隔离复现确认父进程持有 `/var/lib/n3w-t1-core-updater` 业务目录锁时，旧固定启动器执行能力检查和 `ExecCondition` `--check-application-start` 均因非阻塞加锁失败返回 `updater_bootstrap_io_unavailable`。
+- 修复提交 `d9780d3` 仅对白名单只读保护命令在锁争用时校验受保护终态记录与已接纳槽位摘要并复读一致后执行，非保护命令与 Updater 非终态仍拒绝；通过隔离 Linux 真实 systemd 255 验收、备用 T1 受控备份更换现场持锁复核及 R9-05 实机一键升级提交健康。 [EV-20261206-038～042、EV-20261207-004](../test-evidence/t1-ota-v1.4-s3/20261206-R9-05-updater-guard-lock-repair.md)
+
 ### 2026-12-06 — KF-172 Mac 离线签包重复提示加密私钥口令（隔离回归通过）
 
 - 原入口用独立 OpenSSL 进程校验公钥、签索引和签清单，每次单独提示口令。操作员在公钥校验通过后，第一次签名的独立解锁报 `bad decrypt`，没有生成可回传签包。

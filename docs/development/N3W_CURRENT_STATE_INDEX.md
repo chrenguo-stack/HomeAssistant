@@ -1,6 +1,6 @@
 ## Current T1 Core Stack OTA authority index — V1.4.1 / S3 (2026-12-05)
 
-R9-05 首轮备用 T1 Manager 正常一键升级（`0.0.6 → 0.0.7`，`fresh-dc1b3bde17ff`）已通过真实 HA 入口实机验收并提交健康（`R9_05_COMMITTED_HEALTHY`），固定启动器修复更换及首轮升级授权均已消费。已完成「系统更新状态」单笔事务隔离源码修复（`c4d1ba1`，1712 项回归通过，待后续出镜像实机复核）。R9-05 其余实机场景（真实回滚/断电断网/重复点击）或转入 R9-06 结论收口待用户拍板。 [单笔状态隔离修复](../test-evidence/t1-ota-v1.4-s3/20261207-R9-05-single-transaction-status-isolation.md) · [R9-05 验收记录](../test-evidence/t1-ota-v1.4-s3/20261206-R9-05-spare-manager-normal-trial.md) · [固定入口修复验收](../test-evidence/t1-ota-v1.4-s3/20261206-R9-05-updater-guard-lock-repair.md)
+R9-06 完成 S3 限定范围产品验收收口，交接 S4 / `R10-01`。备用 T1 新底座（修复版固定启动器 + Updater `0.2.0`）已实机完成真实 HA 一键升级 Manager `0.0.6 → 0.0.7`（`R9_05_COMMITTED_HEALTHY`）；单笔事务状态隔离修复（`c4d1ba1`，`KF-175`）已完成源码与 1712 项回归，待 R10 新镜像实机复核；新底座真机断电/回滚/重复点击按方案 A 作为明确边界带入 R10 评审。 [R9-06 收口与发布范围](../test-evidence/t1-ota-v1.4-s3/20261207-R9-06-stage-closure-and-release-scope.md) · [R9-05 验收记录](../test-evidence/t1-ota-v1.4-s3/20261206-R9-05-spare-manager-normal-trial.md)
 
 R9-03 本轮交付范围经用户批准调整。用户在升级前通过 HA 现有入口了解维护影响和操作要求，宿主独立执行并自动恢复，HA 恢复可用后由「系统更新状态」展示真实终态和运行版本。独立「OTA 进程状态页」保留隔离原型记录。本轮冻结门禁以更新后的清单为准。 [R9-03 冻结清单](N3W_T1_OTA_V1_4_1_R9_03_FREEZE_CHECKLIST_20261205.md)
 
