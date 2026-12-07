@@ -1,5 +1,7 @@
 ## Current T1 Core Stack OTA authority — V1.4.1 / S4 (2026-12-07)
 
+R10-05 完成 Stage S4（V1.4.1 发布准备）最终闭环（`S4_STATUS=CLOSED_PASS_RELEASE_PREP_COMPLETE`），停在**另行独立授权的生产上线阶段**前。正式主仓 `chrenguo-stack/HomeAssistant` `main`（`2574a367`，PR #828 44/44 全绿、合并后 `main` CI 18/18 全绿）与 4 项 ARM64 正式工件均已绑定留档，备用 T1 `KF-175` 实机闭环通过（`0.0.8` `fresh-2574a3671741`，`KF-173`/`KF-174`/`KF-175` 全部 `GUARDED`），生产权威清单 `t1-core-stack-current.json` 全程零改动，未生成生产私钥、未触碰生产 T1（`PRODUCTION_ROLLOUT_AUTHORIZED=false`）。 [R10-05 最终闭环报告](../test-evidence/t1-ota-v1.4-s4/20261207-R10-05-stage-s4-closure-and-handoff.md) · [R10-04 发布准备报告](../test-evidence/t1-ota-v1.4-s4/20261207-R10-04-release-package-and-authority-prep.md) · [发布准备清单 JSON](../test-evidence/t1-ota-v1.4-s4/artifacts/r10-04-release-package-readiness.json)
+
 R10-04 完成正式发布包清单与生产上线前准备（未改动生产权威清单 `t1-core-stack-current.json`，未触碰生产 T1），停在 **`R10-05`（发布准备最终闭环）** 前。已绑定正式主仓 `main`（`2574a367`，树 `a5558a7f`）全部 4 项已验证工件（三镜像 `16026457151`、Manager 候选 `16026690159`、全新部署载荷 `16025617038`、恢复安装包 `16024420424` 及确定性固定启动器 `5d021fdcde...`/槽位执行器 `fc40fd3a...`），明确全新出厂与现有生产 T1 分步受控迁入路线、独立生产双密钥与通道隔离、工件 `2027-01-06` 防过期转存提醒及生产实机验收后再刷新权威清单的门禁规则。 [R10-04 发布准备报告](../test-evidence/t1-ota-v1.4-s4/20261207-R10-04-release-package-and-authority-prep.md) · [发布准备清单 JSON](../test-evidence/t1-ota-v1.4-s4/artifacts/r10-04-release-package-readiness.json)
 
 R10-03 备用 T1 实机 `KF-175` 闭环通过：使用正式主仓 `main`（`2574a367`）ARM64 候选工件 `16026690159` 经 S1 测试通道序号 `7` 与真实 HA 设备页一键完成 Manager `0.0.7 → 0.0.8`（`fresh-2574a3671741`）升级并提交健康（`R10_03_KF175_COMMITTED_HEALTHY`，`accepted_release_id: f136c5f9...`，`runtime_binding_sha256: dd5cdbfb...`，同伴 HA/Broker 零漂移）；现场确认 HA「系统更新状态」仅显示 `Manager 升级成功（当前运行 fresh-2574a3671741）`，彻底消除历史 HA/Broker/USB 混杂，`KF-175` 正式关闭为 `GUARDED`。停在 `R10-04`（生产权威清单与发布包准备）前。 [KF-175 实机闭环报告](../test-evidence/t1-ota-v1.4-s4/20261207-R10-03-kf175-spare-manager-live-closure.md) · [R10-03 核对报告](../test-evidence/t1-ota-v1.4-s4/20261207-R10-03-post-merge-main-ci-and-artifacts.md)
@@ -73,10 +75,11 @@ S2_MASTER_TASK_DOCUMENT_SHA=962b4853f5f60d167abc129d8454763ea206ce7b
 S1_MASTER_TASK_DOCUMENT_SHA=fb565e7626a59b7e51f361fdd79d04eed58eae89
 S1_CLOSURE_ARCHIVE_COMMIT=2b42a294161e8ba0bdd7c2579bb4fdf7c89d683f
 ACTIVE_STAGE_ID=N3W_T1_CORE_STACK_OTA_V1_4_1_R10_RELEASE_PREP
-CURRENT_TASK_ID=R10-04
-NEXT_TASK_ID=R10-05
+CURRENT_TASK_ID=R10-05
+NEXT_TASK_ID=STOP_BEFORE_SEPARATELY_AUTHORIZED_PRODUCTION_ROLLOUT
 NEXT_TASK_BLOCKED=true
-S4_STATUS=IN_PROGRESS
+S4_STATUS=CLOSED_PASS_RELEASE_PREP_COMPLETE
+S4_PRODUCTION_ROLLOUT_AUTHORIZED=false
 R10_01_STATUS=COMPLETE_AUDIT_WITH_PRE_MERGE_DEBT_LIST
 R10_01_AUDITED_HEAD=cb0344c6b838195d69cf9b790fc8b4ae70ccf546
 R10_01_AUDITED_TREE=847d288a71031256e1d93e4b9411ea951c9c3814
@@ -105,6 +108,11 @@ R10_04_STATUS=COMPLETE_RELEASE_PACKAGE_PREPARED_PROD_AUTHORITY_UNCHANGED
 R10_04_READINESS_MANIFEST=docs/test-evidence/t1-ota-v1.4-s4/artifacts/r10-04-release-package-readiness.json
 R10_04_EXIT_EVIDENCE_ID=EV-20261207-011
 R10_04_PRODUCTION_ROLLOUT_AUTHORIZED=false
+R10_05_STATUS=COMPLETE_STAGE_S4_CLOSED_PASS
+R10_05_EXIT_EVIDENCE_ID=EV-20261207-012
+R10_05_TEST_EVIDENCE_IDS=EV-20261207-007,EV-20261207-008,EV-20261207-009,EV-20261207-010,EV-20261207-011,EV-20261207-012
+R10_05_OPEN_V1_4_1_KF_COUNT=0
+R10_05_PRODUCTION_ROLLOUT_AUTHORIZED=false
 S2_STATUS=CLOSED_PASS_SCOPED_LIVE_AND_ISOLATED
 S2_PRODUCTION_RELEASE_READY=false
 S3_ENTRY_TASK_ID=R9-01
