@@ -1,5 +1,7 @@
 ## Current T1 Core Stack OTA authority index — V1.4.1 / S4 (2026-12-07)
 
+R10-05 完成 Stage S4（V1.4.1 发布准备）最终闭环（`CLOSED_PASS_RELEASE_PREP_COMPLETE`，生产权威清单零改动、生产推送另行独立授权），全四阶段 S1–S4 与 `KF-173`/`KF-174`/`KF-175` 均已收口留档。 [R10-05 最终闭环报告](../test-evidence/t1-ota-v1.4-s4/20261207-R10-05-stage-s4-closure-and-handoff.md) · [R10-04 发布准备报告](../test-evidence/t1-ota-v1.4-s4/20261207-R10-04-release-package-and-authority-prep.md)
+
 R10-04 完成正式发布包清单与生产上线前准备（生产权威清单零改动、生产推送另行授权），绑定正式主仓 `main`（`2574a367`）4 项已验证工件与分步受控迁入路线，停在 `R10-05` 最终闭环前。 [R10-04 发布准备报告](../test-evidence/t1-ota-v1.4-s4/20261207-R10-04-release-package-and-authority-prep.md) · [KF-175 实机闭环报告](../test-evidence/t1-ota-v1.4-s4/20261207-R10-03-kf175-spare-manager-live-closure.md)
 
 R10-03 备用 T1 实机 `KF-175` 闭环通过（`0.0.7 → 0.0.8` `fresh-2574a3671741`，`R10_03_KF175_COMMITTED_HEALTHY`），现场确认 HA「系统更新状态」仅显示当前单笔 Manager 结果，零 HA/Broker/USB 混杂，`KF-175` 关闭为 `GUARDED`，停在 `R10-04` 前。 [KF-175 实机闭环报告](../test-evidence/t1-ota-v1.4-s4/20261207-R10-03-kf175-spare-manager-live-closure.md) · [R10-03 核对报告](../test-evidence/t1-ota-v1.4-s4/20261207-R10-03-post-merge-main-ci-and-artifacts.md)
