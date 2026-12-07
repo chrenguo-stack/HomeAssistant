@@ -192,13 +192,25 @@ def inspect_trial(store, product, host, freeze, prior, target, report):
                       next_ha_action="UPGRADE")
         return "R9_05_READY_FOR_ONE_HA_CLICK"
 
-    baseline.require(entry["action"] == "UPGRADE" and entry["digest"] == offer_id, "unexpected_manager_intent")
+    from n3w_t1_core_updater_product_intent import OFFER_SCHEMA, _read
+
+    root = store.root / "signed-releases"
+    frontend_doc, frontend_digest = _read(root / "manager" / "frontend.json", 16384)
+    baseline.require(
+        entry["action"] == "UPGRADE"
+        and frontend_doc.get("schema") == OFFER_SCHEMA
+        and frontend_doc.get("offer_id") == offer_id
+        and frontend_doc.get("approval_sha256") == offer_id
+        and frontend_doc.get("release_id") == freeze["target_release_id"]
+        and frontend_doc.get("target") == target
+        and entry["digest"] == frontend_digest,
+        "unexpected_manager_intent",
+    )
     state = entry["state"]
-    report.update(intent_state=state, transaction_id_sha256=entry["transaction"])
+    report.update(intent_state=state, frontend_offer_digest=frontend_digest, transaction_id_sha256=entry["transaction"])
     if state not in {"COMMITTED", "ROLLED_BACK"}:
         return "R9_05_" + state
 
-    root = store.root / "signed-releases"
     record = product._product_record("manager", entry)
     pin = record["signed_release"] if record else {}
     baseline.require(record and record["status"] == state and record["authorization_consumed"]

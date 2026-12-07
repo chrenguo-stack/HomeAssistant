@@ -159,9 +159,25 @@ def test_existing_exact_manager_transaction_blocks_rearming_after_approval_chang
 
 @pytest.mark.parametrize("state", ["COMMITTED", "ROLLED_BACK"])
 def test_terminal_requires_exact_transaction_and_healthy_runtime(inputs, monkeypatch, state):
+    from n3w_t1_core_updater_product_intent import OFFER_SCHEMA
+
     offer_id = trial.register_locked(*inputs.args)
     freeze = inputs.freeze
-    terminal = {"action": "UPGRADE", "state": state, "digest": offer_id, "transaction": "a" * 64}
+    manager_dir = inputs.root / "manager"
+    manager_dir.mkdir(mode=0o700)
+    frontend_raw = trial.state_access.canonical({
+        "schema": OFFER_SCHEMA,
+        "offer_id": offer_id,
+        "approval_sha256": offer_id,
+        "expires_at_unix": freeze["expires_at_unix"],
+        "release_id": freeze["target_release_id"],
+        "target": inputs.target,
+        "baseline": {"fixture": "baseline"},
+    })
+    trial.state_access.atomic_policy(manager_dir / "frontend.json", frontend_raw)
+    frontend_digest = trial.probe.digest(frontend_raw)
+    assert frontend_digest != offer_id
+    terminal = {"action": "UPGRADE", "state": state, "digest": frontend_digest, "transaction": "a" * 64}
     journal = {"offers": {f"manager:{offer_id}": terminal}}
     record = {"status": state, "authorization_consumed": True, "started_at_unix": 100,
               "signed_release": {"release_id": freeze["target_release_id"], "index_sequence": 6,
@@ -183,8 +199,12 @@ def test_terminal_requires_exact_transaction_and_healthy_runtime(inputs, monkeyp
     report = {}
     assert trial.inspect_trial(*inputs.args, report) == f"R9_05_{state}_HEALTHY"
     assert report["stack_version"] == stack_version
+    assert report["frontend_offer_digest"] == frontend_digest
     record["signed_release"]["index_sequence"] = 5
     with pytest.raises(RuntimeError, match="exact_manager_transaction_unavailable"):
+        trial.inspect_trial(*inputs.args, {})
+    terminal["digest"] = offer_id
+    with pytest.raises(RuntimeError, match="unexpected_manager_intent"):
         trial.inspect_trial(*inputs.args, {})
 
 
