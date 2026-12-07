@@ -1,0 +1,31 @@
+{
+  "canonical_payload_sha256": "bdfb41cf68a759b474436e84ff8940ec7844e094222a099c1edf9191b3a5998d",
+  "canonicalization": "SHA256 of UTF-8 JSON payload with keys recursively sorted and separators=(',',':')",
+  "payload": {
+    "schema": "gh.n3w-t1-core-updater-compatibility/1",
+    "component": "broker",
+    "mutation_profile": "IMAGE_ONLY_V1",
+    "predecessor_image_ref": "local/n3w-mosquitto:2.1.2-3184566d",
+    "predecessor_upstream_tag": "eclipse-mosquitto:2.1.2-alpine",
+    "target_upstream_tag": "eclipse-mosquitto:2.1.4-alpine",
+    "target_platform": "linux/arm64",
+    "upstream_release_date": "2026-11-17",
+    "upstream_release_classification": "security_and_bugfix_patch_release_2_1_x",
+    "mosquitto_conf_compatible": true,
+    "dynamic_security_plugin_path": "/usr/lib/mosquitto_dynamic_security.so",
+    "dynamic_security_json_forward_backward_compatible": true,
+    "mosquitto_db_persistence_forward_backward_compatible": true,
+    "tls_v1_2_listener_compatible": true,
+    "container_uid_gid_preserved": "1883:1883",
+    "anonymous_log_volume_suppressed_by_tmpfs": true,
+    "peer_contracts_compatible": true,
+    "persistent_schema_compatible": true,
+    "database_migration_required": false,
+    "config_migration_required": false,
+    "runtime_template_change_required": false,
+    "manager_change_required": false,
+    "homeassistant_change_required": false,
+    "board_change_required": false,
+    "rollback_compatible": true
+  }
+}

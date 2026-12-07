@@ -1,10 +1,15 @@
 name: N3W T1 HA bootstrap isolated CI
 
 on:
+  workflow_call:
   pull_request:
     paths:
       - "infra/n3w-t1/homeassistant/**"
       - "tests/tools/test_n3w_ha_mqtt_bootstrap_isolated_runtime.py"
+      - "tools/n3w_t1_core_updater*.py"
+      - "host/greenhouse-manager/src/**"
+      - "host/greenhouse-manager/Dockerfile"
+      - "host/greenhouse-manager/pyproject.toml"
       - ".github/workflows/n3w-t1-ha-bootstrap-isolated-ci.yml"
   push:
     branches:
@@ -12,6 +17,10 @@ on:
     paths:
       - "infra/n3w-t1/homeassistant/**"
       - "tests/tools/test_n3w_ha_mqtt_bootstrap_isolated_runtime.py"
+      - "tools/n3w_t1_core_updater*.py"
+      - "host/greenhouse-manager/src/**"
+      - "host/greenhouse-manager/Dockerfile"
+      - "host/greenhouse-manager/pyproject.toml"
       - ".github/workflows/n3w-t1-ha-bootstrap-isolated-ci.yml"
 
 concurrency:
@@ -25,14 +34,27 @@ jobs:
   isolated-runtime:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    env:
+      SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+      N3W_OTA_TEST_BROKER_IMAGE: eclipse-mosquitto:2.1.4-alpine@sha256:fa12172a051310efe5bcb7a6a11b77bd5faacb82cbacd7742aa758bf024fd8e4
+      N3W_OTA_TEST_MANAGER_IMAGE: n3w-mqtt-manager:isolated
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_HEAD }}
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
       - run: python -m pip install "pytest>=8,<9"
       - run: docker pull ghcr.io/home-assistant/home-assistant:2026.10.0
-      - run: docker pull eclipse-mosquitto:2.1.2-alpine
-      - run: >-
-          python -m pytest -q
-          tests/tools/test_n3w_ha_mqtt_bootstrap_isolated_runtime.py
+      - run: docker pull "$N3W_OTA_TEST_BROKER_IMAGE"
+      - name: Build disposable Manager and recovery package
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_HEAD"
+          docker build --tag "$N3W_OTA_TEST_MANAGER_IMAGE" host/greenhouse-manager
+          package="$RUNNER_TEMP/n3w-mqtt-recovery"
+          python tools/n3w_t1_core_updater_ha_recovery_deploy.py --source-head "$SOURCE_HEAD" --destination "$package"
+          printf 'N3W_OTA_TEST_RECOVERY_PACKAGE=%s\n' "$package" >> "$GITHUB_ENV"
+      - name: Prove natural MQTT delivery without probe interference
+        run: python -m pytest -q tests/tools/test_n3w_ha_mqtt_bootstrap_isolated_runtime.py

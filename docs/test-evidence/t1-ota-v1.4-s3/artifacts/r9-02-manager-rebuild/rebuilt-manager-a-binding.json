@@ -1,0 +1,22 @@
+{
+  "archive_bytes": 218916864,
+  "archive_sha256": "cbe01c8f4348b2d31aacae37d3e51cbd8fa66d15e358d392f8588c1148e82d4b",
+  "base": "python:3.11-slim@sha256:db20d8506e2f15b6db39b40b6015ca46bae855dec6dd326d462cfe79ae972893",
+  "config_id": "sha256:1db20157f0e1a86e03c4404951ce3e851c9800fb66dbd28d3a37c5769d5f5b67",
+  "lab_image": "local/greenhouse-manager:r9-02-a-b863ddd95909",
+  "matches_historical_config_id": false,
+  "matches_historical_tar": false,
+  "purpose": "R9-02 isolated rebuild",
+  "rootfs_diff_ids": [
+    "sha256:685889762157cefb6370119253b3c709f70bb2622402052065c92243e3d9105f",
+    "sha256:8efab0dd6d82ab4ad8dbc93201c9fb7188bdd09bfda539a3c0c6815e3345d643",
+    "sha256:bb6dae5d5844b335a6a0b9069c65da4cc7be5c5c60501c86bd3a8b1ad538b5e1",
+    "sha256:d8aaae1e7a01d907b4d831e9f3d484dbbd05e0ba8ab73bbe1c63f79b8d9cb148",
+    "sha256:2bf9d3d9fbe3052e7babb978c2102b1d7b530823f0b25c37cdcca3fc10b14567",
+    "sha256:b746ee5c5e8041e5290f4cdd71586119dd02a65f761edb34342544a00cf784c2",
+    "sha256:2e9aac0b1d0a6277cc7c419240fa34f137f2330fc5df184a681c4c1cb308e66d",
+    "sha256:0e5bb2a4fe4af0c82efc3a2113d440d704ae9c6a6dd9a9ed410480ae3da74940",
+    "sha256:08061d81521dd2246b663057f61f4c71273c3ceb1220f2a68cad0b5338b7f5b1"
+  ],
+  "source_head": "b863ddd959090ca139af76bd68dbef31d773e6de"
+}

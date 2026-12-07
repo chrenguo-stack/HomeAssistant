@@ -1,0 +1,116 @@
+{
+  "activation_phase": "COMMITTED",
+  "approval_id": "R9-05-SPARE-BOOTSTRAP-LOCK-REPAIR-REPLACE",
+  "backup": {
+    "backup_dir": "/var/lib/n3w-t1-core-updater/bootstrap-repair-backup-r9-05",
+    "backup_entry_sha256": "5be405c104cd1c72aaf21ab788666ceec77b10eca15fbe29d8776bb2e8b09e26",
+    "backup_manifest_sha256": "65dd3db1ca66434ecf8fbfd9898841d9f758567a2799724d2455c935072e3bf5",
+    "restore_bundle_verified": true
+  },
+  "boot_id_sha256": "d800205efd9f05c30534b8f2e9e4168748d8fcbbfba803df370f8eba4c1bdc20",
+  "bootstrap_manifest_sha256": "a352a356d7afb8f227f2e210b6a93d0689d0da86c439b870c779e81875dd8179",
+  "business_baseline_after": {
+    "accepted_release_id": "9368976c0ff9692e63859f365d2bde3782c29700e03f1b295bbda6b6aff2e29d",
+    "ledger_states": {
+      "broker": "COMMITTED",
+      "ha": "ROLLED_BACK",
+      "legacy": null,
+      "v2": "COMMITTED"
+    },
+    "running_image_ids": {
+      "broker": "sha256:df265f1e2b2e3dc35d5eb194e698c598e01c5ebca370da307b34332f9bf0a563",
+      "homeassistant": "sha256:31bc185bfa185ed3dddce2f5bab867eb7d4ae96302bfd8b7f839fb0a9d5b7365",
+      "manager": "sha256:5bedcb1407201e1a566948f218da8c611e64638adf1cbb8a4e78ec9d05625928"
+    },
+    "stack_version": "0.0.6"
+  },
+  "business_baseline_before": {
+    "accepted_release_id": "9368976c0ff9692e63859f365d2bde3782c29700e03f1b295bbda6b6aff2e29d",
+    "ledger_states": {
+      "broker": "COMMITTED",
+      "ha": "ROLLED_BACK",
+      "legacy": null,
+      "v2": "COMMITTED"
+    },
+    "running_image_ids": {
+      "broker": "sha256:df265f1e2b2e3dc35d5eb194e698c598e01c5ebca370da307b34332f9bf0a563",
+      "homeassistant": "sha256:31bc185bfa185ed3dddce2f5bab867eb7d4ae96302bfd8b7f839fb0a9d5b7365",
+      "manager": "sha256:5bedcb1407201e1a566948f218da8c611e64638adf1cbb8a4e78ec9d05625928"
+    },
+    "stack_version": "0.0.6"
+  },
+  "completed_at_utc": "2026-12-06T23:56:05.165340+00:00",
+  "enrollment_verified": true,
+  "fixed_entry_sha256": "5d021fdcde835d8e24cff667c3cf9a25245f81c3c60d62f4f87c36430f4fdf47",
+  "highest_accepted_version": "0.2.0",
+  "installed_version": "0.2.0",
+  "ipc_process_slot_match": true,
+  "locked_verification": {
+    "capabilities": {
+      "--manager-recovery-capability": "MANAGER_RECOVERY_GUARD_V2",
+      "--manager-target-acceptance-capability": "MANAGER_TARGET_ACCEPTANCE_V1"
+    },
+    "manager_recovery_guard": "PASS",
+    "non_guard_blocked_reason": "updater_bootstrap_io_unavailable",
+    "slot_guards": {
+      "--check-application-start": "PASS",
+      "--check-broker-cert-lifecycle": "PASS",
+      "--check-broker-start": "PASS"
+    }
+  },
+  "mode": "apply",
+  "observed_at_utc": "2026-12-06T23:54:28.695081+00:00",
+  "previous_entry_sha256": "5be405c104cd1c72aaf21ab788666ceec77b10eca15fbe29d8776bb2e8b09e26",
+  "previous_manifest_sha256": "65dd3db1ca66434ecf8fbfd9898841d9f758567a2799724d2455c935072e3bf5",
+  "recovery_units_verified": true,
+  "replacement_action": "REPLACED",
+  "slot_sha256": "3f3d275d7e2839fe29d06ce4b69603d2a60339ad0768fce4357cb32d3db8fa05",
+  "spare_identity": "MATCH",
+  "stage": "R9-05-BOOTSTRAP-REPAIR",
+  "status": "SPARE_BOOTSTRAP_REPLACED_AND_VERIFIED",
+  "systemd_units": {
+    "n3w-t1-ha-ota-ipc.service": {
+      "ActiveState": "active",
+      "LoadState": "loaded",
+      "UnitFileState": "static"
+    },
+    "n3w-t1-ha-ota-ipc.socket": {
+      "ActiveState": "active",
+      "LoadState": "loaded",
+      "UnitFileState": "enabled"
+    },
+    "n3w-t1-ha-recovery-retry.timer": {
+      "ActiveState": "active",
+      "LoadState": "loaded",
+      "UnitFileState": "enabled"
+    },
+    "n3w-t1-ha-recovery-startup.service": {
+      "ActiveState": "inactive",
+      "LoadState": "loaded",
+      "UnitFileState": "enabled"
+    },
+    "n3w-t1-updater-recovery.service": {
+      "ActiveState": "activating",
+      "LoadState": "loaded",
+      "UnitFileState": "enabled"
+    },
+    "n3w-t1-updater-recovery.timer": {
+      "ActiveState": "active",
+      "LoadState": "loaded",
+      "UnitFileState": "enabled"
+    }
+  },
+  "unlocked_verification": {
+    "capabilities": {
+      "--manager-recovery-capability": "MANAGER_RECOVERY_GUARD_V2",
+      "--manager-target-acceptance-capability": "MANAGER_TARGET_ACCEPTANCE_V1"
+    },
+    "product_status_idle": true,
+    "slot_guards": {
+      "--check-application-start": "PASS",
+      "--check-broker-cert-lifecycle": "PASS",
+      "--check-broker-start": "PASS"
+    },
+    "slot_parity": "MATCH"
+  }
+}

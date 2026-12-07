@@ -1,0 +1,23 @@
+{
+  "schema": "gh.n3w-t1-core-updater-target/2",
+  "component": "broker",
+  "mutation_profile": "IMAGE_ONLY_V1",
+  "target_image_ref": "local/n3w-mosquitto:2.1.4-5d96ab48",
+  "target_platform": "linux/arm64",
+  "target_archive_sha256": "e20fd5e3abbc9715d82a8f5d3821e746d71ef1b530e3b146053423e8bb133a8c",
+  "artifact_identity": {
+    "artifact_id": 2026112701,
+    "artifact_digest_sha256": "e20fd5e3abbc9715d82a8f5d3821e746d71ef1b530e3b146053423e8bb133a8c",
+    "artifact_name": "n3w-t1-broker-2.1.4-arm64-5d96ab48"
+  },
+  "expected_predecessor_image_ref": "local/n3w-mosquitto:2.1.2-3184566d",
+  "rollback_compatible": true,
+  "compatibility_evidence": {
+    "schema": "gh.n3w-t1-core-updater-compatibility/1",
+    "mutation_profile": "IMAGE_ONLY_V1",
+    "peer_contracts_compatible": true,
+    "persistent_schema_compatible": true,
+    "review_evidence_sha256": "bdfb41cf68a759b474436e84ff8940ec7844e094222a099c1edf9191b3a5998d"
+  },
+  "a1_classification_sha256": "e664ced300ea2bb743b116550b7a3e22237e7f556f54400a060eef30671d30e7"
+}

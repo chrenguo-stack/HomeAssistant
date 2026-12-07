@@ -8,6 +8,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 
+import n3w_t1_core_updater as updater_cli
 import n3w_t1_core_updater_common as common
 import n3w_t1_core_updater_core as core
 import n3w_t1_core_updater_host as hostmod
@@ -23,6 +24,14 @@ for module in (common, core, state):
     for name in dir(module):
         if not name.startswith("__"):
             setattr(m, name, getattr(module, name))
+
+
+class _LegacyWriteTestHarness(m.CoreUpdater):
+    def __init__(self, host, store):
+        super().__init__(host, store, _test_only_allow_legacy_apply=True)
+
+
+m.CoreUpdater = _LegacyWriteTestHarness
 
 OLD = "local/greenhouse-manager:fresh-24382caae4a1"
 OLD_ID = "sha256:" + "1" * 64
@@ -198,6 +207,37 @@ class FakeHost:
     def wait_services(self, timeout=120):
         pass
 
+
+
+def test_product_legacy_apply_is_disabled_by_default(tmp_path):
+    host = FakeHost()
+    updater = core.CoreUpdater(host, state.StateStore(tmp_path / "state"))
+    target_value = target(tmp_path)
+    with pytest.raises(common.UpdaterError, match="legacy_new_write_disabled"):
+        updater.apply(
+            target_value,
+            tmp_path / "manager.tar",
+            authorization_id="N3W_T1_CORE_UPDATER_LEGACY_DISABLED",
+            confirmation=common.APPLY_CONFIRMATION,
+        )
+
+
+@pytest.mark.parametrize("command", ["plan", "apply"])
+def test_legacy_cli_new_transaction_entrypoints_are_disabled(tmp_path, capsys, command):
+    target(tmp_path)
+    argv = [command, "--target-manifest", str(tmp_path / "target.json")]
+    if command == "apply":
+        argv.extend([
+            "--manager-tar", str(tmp_path / "manager.tar"),
+            "--authorization-id", "N3W_T1_CORE_UPDATER_LEGACY_DISABLED",
+            "--confirmation", common.APPLY_CONFIRMATION,
+        ])
+    assert updater_cli.main(argv) == 2
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "STOP"
+    assert result["reason"] == (
+        "legacy_new_plan_disabled" if command == "plan" else "legacy_new_write_disabled"
+    )
 
 def test_rewrite_manager_env_changes_only_unique_line():
     original = (
@@ -379,7 +419,7 @@ def test_apply_portable_mismatch_rolls_back_before_service_stop(
     assert store.read()["phase"] == "ROLLBACK_COMPLETE_PRESTOP"
 
 
-def test_explicit_rollback_uses_local_runtime_id_after_cross_store_apply(
+def test_committed_cross_store_apply_cannot_be_rolled_back(
     tmp_path,
     monkeypatch,
 ):
@@ -396,12 +436,13 @@ def test_explicit_rollback_uses_local_runtime_id_after_cross_store_apply(
         confirmation=m.APPLY_CONFIRMATION,
     )
     assert host.manager_id == NEW_RUNTIME_ID
-    result = updater.rollback(
-        confirmation=m.ROLLBACK_CONFIRMATION
-    )
-    assert result["transaction_status"] == "ROLLED_BACK"
-    assert host.manager == OLD
-    assert host.manager_id == OLD_ID
+    committed = store.path.read_bytes()
+    with pytest.raises(m.UpdaterError, match="committed_transaction_rollback_forbidden"):
+        updater.rollback(confirmation=m.ROLLBACK_CONFIRMATION)
+    assert host.manager == NEW
+    assert host.stop_calls == host.start_calls == 1
+    assert store.path.read_bytes() == committed
+    assert store.read()["status"] == "COMMITTED"
 
 
 def test_apply_post_failure_automatically_rolls_back(
@@ -426,7 +467,7 @@ def test_apply_post_failure_automatically_rolls_back(
     assert store.read()["status"] == "ROLLED_BACK"
 
 
-def test_explicit_rollback_restores_predecessor(
+def test_explicit_rollback_refuses_committed_predecessor_restore(
     tmp_path,
     monkeypatch,
 ):
@@ -441,13 +482,13 @@ def test_explicit_rollback_restores_predecessor(
         authorization_id="N3W_T1_CORE_UPDATER_MANAGER_TEST_03",
         confirmation=m.APPLY_CONFIRMATION,
     )
-    result = updater.rollback(
-        confirmation=m.ROLLBACK_CONFIRMATION
-    )
-    assert result["transaction_status"] == "ROLLED_BACK"
-    assert host.manager == OLD
-    assert host.manager_id == OLD_ID
-    assert store.read()["status"] == "ROLLED_BACK"
+    committed = store.path.read_bytes()
+    with pytest.raises(m.UpdaterError, match="committed_transaction_rollback_forbidden"):
+        updater.rollback(confirmation=m.ROLLBACK_CONFIRMATION)
+    assert host.manager == NEW
+    assert host.stop_calls == host.start_calls == 1
+    assert store.path.read_bytes() == committed
+    assert store.read()["status"] == "COMMITTED"
 
 
 def test_interrupted_poststop_transaction_can_be_recovered(
@@ -557,6 +598,7 @@ def test_terminal_transaction_archived_before_next_apply(tmp_path):
     store.write({
         "schema": m.TX_SCHEMA,
         "status": "COMMITTED",
+        "phase": "COMMITTED",
     })
     store.prepare_new()
     assert store.read() is None
@@ -595,6 +637,7 @@ def test_nonterminal_transaction_blocks_new_apply(tmp_path):
     store.write({
         "schema": m.TX_SCHEMA,
         "status": "APPLYING",
+        "phase": "AUTHORIZED",
     })
     with pytest.raises(
         m.UpdaterError,
@@ -1511,3 +1554,43 @@ def test_broker_identity_drift_fails_closed_without_broker_mutation(
     assert store.read()["status"] == "FAILED_EMERGENCY"
     assert store.read()["phase"] == "ROLLBACK_FAILED"
 
+
+
+@pytest.mark.parametrize("fault", ["commit_write_before_publish", "commit_write_after_publish", "display"])
+def test_legacy_apply_obeys_the_durable_commit_boundary(tmp_path, monkeypatch, fault):
+    monkeypatch.setattr(m.os, "geteuid", lambda: 0)
+    host = FakeHost()
+    store = m.StateStore(tmp_path / "state")
+    updater = m.CoreUpdater(host, store)
+    original = store.write
+
+    def write(document):
+        if document["status"] == "COMMITTED":
+            if fault == "commit_write_before_publish":
+                raise OSError("publication interrupted")
+            original(document)
+            if fault == "commit_write_after_publish":
+                raise OSError("publication interrupted")
+        else:
+            original(document)
+
+    monkeypatch.setattr(store, "write", write)
+    if fault == "display":
+        def fail_display(_):
+            raise OSError("publication interrupted")
+
+        monkeypatch.setattr(updater, "_public_snapshot", fail_display)
+    selected = target(tmp_path)
+    with pytest.raises(OSError, match="publication interrupted"):
+        updater.apply(
+            selected, tmp_path / "manager.tar", authorization_id="N3W_T1_CORE_UPDATER_MANAGER_COMMIT_TEST",
+            confirmation=m.APPLY_CONFIRMATION,
+        )
+    if fault == "commit_write_before_publish":
+        assert store.read()["status"] == "ROLLED_BACK"
+        assert host.manager == OLD
+        assert host.stop_calls == host.start_calls == 2
+    else:
+        assert store.read()["status"] == "COMMITTED"
+        assert host.manager == NEW
+        assert host.stop_calls == host.start_calls == 1

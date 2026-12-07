@@ -10,6 +10,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 
 import n3w_t1_core_updater_v2 as core
+from n3w_t1_core_updater_release_contract import ReleasePin
 from n3w_t1_core_updater_v2_common import (
     A1_CLASSIFICATION_SHA256,
     APPLY_CONFIRMATION_V2,
@@ -247,11 +248,20 @@ def _baseline(host: P3Host) -> UpgradeBaseline:
     )
 
 
+class _P3SimulationUpdater(core.MultiComponentCoreUpdater):
+    def _recheck_install_admission(self, *_args, **_kwargs):
+        return "a" * 64, ReleasePin(1, "b" * 64, "c" * 64, "d" * 64)
+
+    def _require_manager_target(self, target: ComponentTarget) -> None:
+        if target.component != "homeassistant":
+            raise UpdaterV2Error("p3_simulation_component_invalid")
+
+
 def _updater(tmp_path: Path):
     target = ComponentTarget.load(TARGET_PATH)
     host = P3Host(target)
     state = tmp_path / "state"
-    updater = core.MultiComponentCoreUpdater(
+    updater = _P3SimulationUpdater(
         host,
         V2StateStore(state),
         P3Policy(),
@@ -297,7 +307,7 @@ def test_p3_frozen_ha_inspect_and_plan_are_readonly(
     assert not state.exists()
 
 
-def test_p3_frozen_ha_apply_and_rollback_restore_image_binding_and_peers(
+def test_p3_frozen_ha_committed_binding_and_peers_are_preserved(
     tmp_path: Path,
     monkeypatch,
 ):
@@ -334,13 +344,12 @@ def test_p3_frozen_ha_apply_and_rollback_restore_image_binding_and_peers(
     for name in ("manager", "broker"):
         assert host.inspect_v2()["runtime"][name] == peer_before[name]
 
-    rolled_back = updater.rollback(
-        confirmation=ROLLBACK_CONFIRMATION_V2,
-    )
-
-    assert rolled_back["transaction_status"] == "ROLLED_BACK"
-    assert host.bindings["homeassistant"] == target.expected_predecessor_image_ref
-    assert host.modes["homeassistant"] == "legacy_static"
+    committed = updater.store.path.read_bytes()
+    with pytest.raises(UpdaterV2Error, match="committed_transaction_rollback_forbidden"):
+        updater.rollback(confirmation=ROLLBACK_CONFIRMATION_V2)
+    assert updater.store.path.read_bytes() == committed
+    assert host.bindings["homeassistant"] == target.target_image_ref
+    assert host.modes["homeassistant"] == "dynamic"
     assert host.bindings["manager"] == MANAGER
     assert host.bindings["broker"] == BROKER
     for name in ("manager", "broker"):

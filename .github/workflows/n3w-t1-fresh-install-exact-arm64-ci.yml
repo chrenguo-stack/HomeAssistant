@@ -38,6 +38,7 @@ concurrency:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   exact-three-image:
@@ -46,8 +47,11 @@ jobs:
       github.event.pull_request.draft == false ||
       contains(github.event.pull_request.labels.*.name, 'ci-ready') ||
       contains(github.event.pull_request.body, 'CI_READY=true')
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
     env:
       SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
       HA_SOURCE_IMAGE: ghcr.io/home-assistant/home-assistant:2026.10.0
@@ -67,6 +71,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE_HEAD"
+          test "$(uname -m)" = aarch64
           printf 'SOURCE_HEAD=%s\n' "$SOURCE_HEAD"
 
       - uses: actions/setup-python@v5
@@ -82,10 +87,6 @@ jobs:
           python -m pip install -e '.[dev]'
           ruff check .
           pytest -q
-
-      - uses: docker/setup-qemu-action@v3
-        with:
-          platforms: arm64
 
       - uses: docker/setup-buildx-action@v3
 
@@ -113,6 +114,92 @@ jobs:
           ! grep -Eq 'PASSWORD=[^[:space:]]+' "$RUNNER_TEMP/r6-runtime.env"
           grep -q '^GH_SYSTEM_ID=' "$RUNNER_TEMP/r6-runtime.env"
           grep -q '^GH_N3W_PAIRING_MANAGER_ID=' "$RUNNER_TEMP/r6-runtime.env"
+
+      - name: Assemble the Manager OTA verification files
+        run: |
+          set -euo pipefail
+          PACKAGE="$RUNNER_TEMP/r6-manager-ota"
+          mkdir "$PACKAGE"
+          ln "$RUNNER_TEMP/r6-artifact/greenhouse-manager-arm64.tar" "$PACKAGE/manager-arm64.tar"
+          python tools/n3w_t1_core_updater_ha_recovery_deploy.py \
+            --source-head "$SOURCE_HEAD" --destination "$PACKAGE/recovery"
+          MANAGER_IMAGE_ID="$(docker image inspect "$MANAGER_TAG" --format '{{.Id}}')"
+          export MANAGER_IMAGE_ID
+          python - "$PACKAGE" <<'PY'
+          import hashlib
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+
+          def digest(path):
+              with path.open("rb") as stream:
+                  return hashlib.file_digest(stream, "sha256").hexdigest()
+
+          manager = root / "manager-arm64.tar"
+          binding = {
+              "schema": "gh.n3w-t1-manager-ota-verification/1",
+              "source_head": os.environ["SOURCE_HEAD"],
+              "manager": {
+                  "image": os.environ["MANAGER_TAG"],
+                  "image_id": os.environ["MANAGER_IMAGE_ID"],
+                  "platform": "linux/arm64",
+                  "tar_sha256": digest(manager),
+                  "tar_size_bytes": manager.stat().st_size,
+              },
+              "recovery_manifest_sha256": digest(root / "recovery/manifest.json"),
+              "test_only": True,
+              "signed_release_included": False,
+          }
+          (root / "binding.json").write_text(
+              json.dumps(binding, sort_keys=True, indent=2) + "\n", encoding="utf-8",
+          )
+          files = sorted(path for path in root.rglob("*") if path.is_file())
+          (root / "SHA256SUMS").write_text(
+              "".join(f"{digest(path)}  {path.relative_to(root)}\n" for path in files), encoding="utf-8",
+          )
+          print(json.dumps(binding, sort_keys=True))
+          PY
+
+      - name: Upload the Manager OTA verification files
+        id: upload-manager-ota
+        uses: actions/upload-artifact@v4
+        with:
+          name: n3w-t1-manager-ota-candidate-${{ env.SOURCE_HEAD }}
+          path: ${{ runner.temp }}/r6-manager-ota/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Re-download the Manager OTA verification files
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ steps.upload-manager-ota.outputs.artifact-id }}
+          path: ${{ runner.temp }}/r6-manager-ota-redownload
+          merge-multiple: true
+
+      - name: Verify the downloaded Manager OTA files
+        working-directory: ${{ runner.temp }}/r6-manager-ota-redownload
+        run: |
+          set -euo pipefail
+          sha256sum --strict --check SHA256SUMS
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          binding = json.loads(Path("binding.json").read_bytes())
+          manifest = Path("recovery/manifest.json").read_bytes()
+          assert binding["source_head"] == json.loads(manifest)["source_head"] == os.environ["SOURCE_HEAD"]
+          assert binding["recovery_manifest_sha256"] == hashlib.sha256(manifest).hexdigest()
+          manager = Path("manager-arm64.tar")
+          assert manager.stat().st_size == binding["manager"]["tar_size_bytes"]
+          with manager.open("rb") as stream:
+              assert hashlib.file_digest(stream, "sha256").hexdigest() == binding["manager"]["tar_sha256"]
+          PY
+          python -I recovery/ha-recovery.pyz --manager-recovery-capability
 
       - name: Resolve exact external ARM64 images
         run: |
@@ -174,13 +261,19 @@ jobs:
           PY
 
       - name: Validate exact ARM64 Home Assistant MQTT bootstrap runtime
+        env:
+          PYTHONPATH: tools
         run: |
           set -euo pipefail
           docker tag local/n3w-homeassistant:2026.10.0-0c73235a "$HA_SOURCE_IMAGE"
           docker tag local/n3w-mosquitto:2.1.2-3184566d eclipse-mosquitto:2.1.2-alpine
+          export N3W_OTA_TEST_MANAGER_IMAGE="$MANAGER_TAG"
+          export N3W_OTA_TEST_RECOVERY_PACKAGE="$RUNNER_TEMP/r6-manager-ota/recovery"
           python -m pip install "pytest>=8,<9"
           python -m pytest -q tests/tools/test_n3w_ha_mqtt_bootstrap_isolated_runtime.py
           printf 'HA_EXACT_ARM64_CONFIG_FLOW_RUNTIME=PASS\n'
+          printf 'HA_EXACT_ARM64_MANAGER_MONITORING_ROUND_TRIP=PASS\n'
+          printf 'HA_EXACT_ARM64_NATURAL_MONITORING=PASS\n'
 
       - name: Build exact three-image binding manifest
         run: |
@@ -261,17 +354,23 @@ jobs:
           retention-days: 30
           compression-level: 0
 
+  verify-uploaded-artifact:
+    needs: exact-three-image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+      ARTIFACT_ID: ${{ needs.exact-three-image.outputs.artifact_id }}
+      ARTIFACT_DIGEST: ${{ needs.exact-three-image.outputs.artifact_digest }}
+    steps:
       - name: Download uploaded artifact for exact binding
         uses: actions/download-artifact@v4
         with:
-          artifact-ids: ${{ steps.upload.outputs.artifact-id }}
+          artifact-ids: ${{ env.ARTIFACT_ID }}
           path: ${{ runner.temp }}/r6-redownload
           merge-multiple: true
 
       - name: Verify uploaded exact binding
-        env:
-          ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
-          ARTIFACT_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
         run: |
           set -euo pipefail
           python - "$RUNNER_TEMP/r6-redownload" "$SOURCE_HEAD" "$ARTIFACT_ID" "$ARTIFACT_DIGEST" <<'PY'

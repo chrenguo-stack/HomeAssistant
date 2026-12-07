@@ -1,0 +1,163 @@
+--- browser_ota.py
++++ browser_ota.py
+@@ -30,0 +31 @@
++import n3w_t1_core_updater_ha_recovery_deploy as deploy
+@@ -55,0 +57 @@
++from local_ha_release import stage as stage_reencoded_ha
+@@ -92,2 +94,5 @@
+-        state = work / "state"
+-        state.mkdir(mode=0o700)
++        state = (
++            work / "candidate-root" / deploy.STATE_ROOT_V2.relative_to("/")
++            if component == "homeassistant" else work / "state"
++        )
++        state.mkdir(mode=0o700, parents=True)
+@@ -97,0 +103 @@
++        candidate_path = work / "approved-homeassistant.json"
+@@ -99,8 +105,3 @@
+-            resolve = resolver.resolve_homeassistant_release
+-            def lab_release(release_identity):
+-                return replace(
+-                    resolve(release_identity), current_image_ref=CURRENT,
+-                    current_image_identity={"portable_identity_sha256": CURRENT_IDENTITY, "platform": "linux/arm64"},
+-                    target_image_ref=TARGET, target_archive_sha256=TARGET_SHA, target_archive_size=len(TARGET_BYTES),
+-                )
+-            resolver.resolve_homeassistant_release = lab_release
++            resolver, target_record = stage_reencoded_ha(deploy, distribution, work, state, candidate_path, patch)
++            evidence(event="materialized_reencoded_signed_ha", candidate_sha256=target_record.archive_sha256,
++                     package_size=target_record.archive_size_bytes, signature="isolated test key")
+@@ -109,5 +109,0 @@
+-        candidate_path, _, _ = _approved_release(work, ha_store)
+-        if candidate_path.name != "approved-homeassistant.json":
+-            candidate_path.rename(work / "approved-homeassistant.json")
+-        if component != "homeassistant":
+-            (work / "approved-homeassistant.json").unlink()
+@@ -118 +114,11 @@
+-            proposal = target("manager", sha256(image_archive(NEW["manager"])).hexdigest())
++            frozen = Path(os.environ["R902_FROZEN_MANAGER_DIR"])
++            package = json.loads((frozen / "package-binding.json").read_bytes())
++            artifact = json.loads((frozen / "manager-target-v2.json").read_bytes())
++            payload = (frozen / "greenhouse-manager-arm64.tar").read_bytes()
++            assert sha256(payload).hexdigest() == artifact["target_archive_sha256"]
++            proposal = replace(
++                target("manager", artifact["target_archive_sha256"]),
++                target_image_ref=artifact["target_image_ref"],
++                artifact_identity=artifact["artifact_identity"],
++            )
++            host.image_ids[proposal.target_image_ref] = package["manager_build_image_id"]
+@@ -161 +167 @@
+-            prepare_offer(work, store, host, before, proposal, patch)
++            prepare_offer(work, store, host, before, proposal, patch, archive=payload if component == "manager" else None)
+@@ -249 +255 @@
+-                ha_case(page, ha_store, work, media_present, mqtt_observations, ipc_observations)
++                ha_case(page, ha_store, work, media_present, mqtt_observations, ipc_observations, target_record)
+@@ -392 +398 @@
+-def prepare_offer(work, store, host, before, proposal, patch):
++def prepare_offer(work, store, host, before, proposal, patch, *, archive=None):
+@@ -394 +400 @@
+-        work / "publisher", proposal, host.inspect_v2(), canonical_sha256(before.public()), make_signer(work),
++        work / "publisher", proposal, host.inspect_v2(), canonical_sha256(before.public()), make_signer(work), archive=archive,
+@@ -455 +461 @@
+-def ha_case(page, ha_store, work, media_present, mqtt_observations, ipc_observations):
++def ha_case(page, ha_store, work, media_present, mqtt_observations, ipc_observations, target_record):
+@@ -473 +478,0 @@
+-    target_record = media.target_record()
+@@ -490,35 +495,5 @@
+-    predecessor = docker_fixture.verify_predecessor(media, docker_fixture.export_predecessor(media))
+-    ha_fixture.quiesce()
+-    doc = record_predecessor_recovery_and_ha_quiesced(
+-        start_predecessor_recovery(doc), predecessor=predecessor, ha_quiesced=not ha_fixture.running,
+-    )
+-    backup = ha_fixture.verify_backup(media, ha_fixture.create_backup(media))
+-    doc = record_recovery_admission(
+-        doc, target=target_record, predecessor=predecessor, backup=backup, observed_usb_filesystem_uuid=USB_UUID,
+-        capacity_report=media.report, production_prestate_exact=docker_fixture.active == CURRENT,
+-    )
+-    doc = claim_live_authorization(doc, AUTHORIZATION_ID)
+-    docker_fixture.remove_predecessor(predecessor)
+-    doc = record_predecessor_capacity_released(doc)
+-    docker_fixture.load_target(target_record)
+-    ha_fixture.start_target()
+-    doc = {**record_target_started(doc), "recovery_required": True}
+-    media_present[0] = False
+-    ha_store.write(doc)
+-    before = ha_store.path.read_bytes()
+-    assert classify_power_loss_reentry(doc, usb_present=False,
+-                                      observed_usb_filesystem_uuid=None) == "RECOVERY_MEDIA_REQUIRED"
+-    try:
+-        classify_power_loss_reentry(doc, usb_present=True, observed_usb_filesystem_uuid=OTHER_UUID)
+-    except UpdaterV2Error as error:
+-        assert str(error) == "usb_filesystem_uuid_mismatch"
+-    else:
+-        raise AssertionError("wrong fixture media accepted")
+-    assert ha_store.path.read_bytes() == before
+-
+-    close_dialog(page)
+-    evidence(event="ha_active_recovery", ledger_status=doc["status"], recovery_required=True,
+-             missing="RECOVERY_MEDIA_REQUIRED", wrong="usb_filesystem_uuid_mismatch")
+-    wait_text = "正在恢复，请插回本次升级使用的 U 盘"
+-    expect(page.get_by_text(wait_text, exact=False).first).to_be_visible(timeout=25000)
+-    assert wait_text in page_result()[1]
++    assert doc["target_archive_sha256"] == target_record.archive_sha256
++    assert doc["target_archive_size"] == target_record.archive_size_bytes
++    assert all(item["accepted"] for item in ipc_observations)
++    evidence(event="ha_reencoded_archive_admitted", install=doc["phase"],
++             candidate_sha256=doc["target_archive_sha256"], authority_consumed=False)
+@@ -526,57 +500,0 @@
+-    media_present[0] = True
+-    assert classify_power_loss_reentry(doc, usb_present=True,
+-                                      observed_usb_filesystem_uuid=USB_UUID) == "ROLLBACK_REQUIRED"
+-    expect(page.get_by_text(wait_text, exact=False)).to_have_count(0, timeout=25000)
+-    expect(page.get_by_text("Home Assistant 正在恢复", exact=False).first).to_be_visible(timeout=25000)
+-    docker_fixture.restore_predecessor(media, predecessor)
+-    ha_fixture.restore_backup(media, backup)
+-    restored = "preupgrade" in (ha_fixture.root / ".storage/core.config").read_text()
+-    terminal = record_rollback_complete(doc, observed_usb_filesystem_uuid=USB_UUID,
+-                                       predecessor_image_restored=docker_fixture.active == CURRENT,
+-                                       ha_data_backup_restored=restored)
+-    ha_store.write(terminal)
+-    expect(page.get_by_text("升级失败，已恢复升级前的版本", exact=False).first).to_be_visible(timeout=25000)
+-    assert page.get_by_text("USB 可安全拔除", exact=False).count() == 0
+-    assert terminal["transaction_id_sha256"] == current["transaction_id_sha256"]
+-    evidence(event="ha_original_media_returned", status=terminal["status"], same_transaction=True,
+-             predecessor_data_restored=restored, original="ROLLBACK_REQUIRED", safe_eject_shown=False)
+-    verify_eject_notice(page, ha_store, work, media_present, terminal["transaction_id_sha256"])
+-
+-
+-def verify_eject_notice(page, ha_store, work, media_present, tx_id):
+-    import n3w_t1_core_updater_ha_eject as eject
+-
+-    block_root = work / "fixture-sys-block"
+-    block = block_root / "8:16"
+-    block.mkdir(parents=True)
+-    domain = work / "fixture-sys-devices" / "usb"
+-    domain.mkdir(parents=True)
+-    attachment = eject.Attachment("/dev/sdb", "8:16", 123, block, domain, "/dev/sdb1", "8:17")
+-
+-    def release(device, uuid, root):
+-        assert (device, uuid, root) == (attachment, USB_UUID, ha_store.root)
+-        block.rmdir()
+-        domain.rmdir()
+-        media_present[0] = False
+-
+-    with MonkeyPatch.context() as fixture:
+-        fixture.setattr(eject, "_boot_id", lambda: "11111111-2222-3333-4444-555555555555")
+-        fixture.setattr(eject, "_SYS_BLOCK", block_root)
+-        fixture.setattr(eject, "_SYS_DEVICES", domain.parent)
+-        fixture.setattr(eject, "_bound_attachment", lambda *_: attachment)
+-        fixture.setattr(eject, "_release_attachment", release)
+-        fixture.setattr(eject, "observe_bound_usb_presence",
+-                        lambda *_: "OBSERVED" if media_present[0] else "NOT_OBSERVED")
+-        store = V2StateStore(ha_store.root)
+-        assert eject.read_eject_state(store) == "EJECT_NOT_VERIFIED"
+-        assert eject.eject_bound_disk(store, tx_id, eject.EJECT_CONFIRMATION) == "SAFE_TO_REMOVE"
+-        receipt = ha_store.read()["usb_safe_eject_receipt"]
+-        assert receipt["transaction_id_sha256"] == tx_id
+-        prompt = page.get_by_text("USB 可安全拔除", exact=False).first
+-        expect(prompt).to_be_visible(timeout=25000)
+-        block.mkdir()
+-        media_present[0] = True
+-        expect(prompt).to_have_count(0, timeout=25000)
+-        assert eject.read_eject_state(store) == "EJECT_NOT_VERIFIED"
+-        evidence(event="ha_eject_receipt", before="EJECT_NOT_VERIFIED", receipt="SAFE_TO_REMOVE",
+-                 reattached="EJECT_NOT_VERIFIED", backend="synthetic kernel detach")

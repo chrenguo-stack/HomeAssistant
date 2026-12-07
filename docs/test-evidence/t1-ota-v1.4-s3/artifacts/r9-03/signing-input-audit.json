@@ -1,0 +1,92 @@
+{
+  "approved_predecessor_attestation_available": false,
+  "broker": {
+    "rootfs_diff_ids_sha256": "8ca2e9ca3e713739ca7d3615b8c2a376165ad0b5eb46421ddf4f7e95a032db12",
+    "sha256": "e20fd5e3abbc9715d82a8f5d3821e746d71ef1b530e3b146053423e8bb133a8c",
+    "size_bytes": 27893760,
+    "tag": "local/n3w-mosquitto:2.1.4-5d96ab48",
+    "verified_with_frozen_reader": true
+  },
+  "candidate_frozen": false,
+  "formal_signer_available": false,
+  "formal_site_config_available": false,
+  "frozen_updater_digest": "3f3d275d7e2839fe29d06ce4b69603d2a60339ad0768fce4357cb32d3db8fa05",
+  "historical_spare_reference": {
+    "broker_image": "local/n3w-mosquitto:2.1.2-3184566d",
+    "field_snapshot_for_r9_03": "UNAVAILABLE",
+    "homeassistant_image": "local/n3w-homeassistant:2026.10.4-5881590f",
+    "manager_image": "local/greenhouse-manager:fresh-051ee767a901",
+    "release_id": "9368976c0ff9692e63859f365d2bde3782c29700e03f1b295bbda6b6aff2e29d",
+    "uota_06_expiry_unix": 1796441063,
+    "uota_06_signature": "VERIFIED_EXPIRED"
+  },
+  "homeassistant": {
+    "rootfs_diff_ids_sha256": "971b2515c2e33e9b661f40f87494519dd5d4db945a35384709c694ecc93f60c9",
+    "sha256": "3c9105d222a280a50fbbf99901e4383e593cb91ed3b9dd67aa39f0e7268a8782",
+    "size_bytes": 832049626,
+    "tag": "local/n3w-homeassistant:2026.10.4-5881590f",
+    "verified_with_frozen_reader": true
+  },
+  "host_status": {
+    "deb_sha256": "ac6e87c1d2c5d948d10f53c70311ab75d5f800e2cb9f13d9007d922066231eb0",
+    "transport": {
+      "digest": "sha256:3b93f9b106a8d9cf04fe6f71a358c5879746d7475d7d26b4925fcd7341340c8e",
+      "expired": false,
+      "id": 15932247644,
+      "size_in_bytes": 15320
+    }
+  },
+  "manager": {
+    "config_id": "sha256:f925711782b5aa88f144c22dc9777bf394537283ddb8cb3a52939222c41a8252",
+    "exact_archive_last_verified_job": 145731381765,
+    "sha256": "ea899108015053d80617de8001e9168895c4e4d8b5d4cb9a8fe2ad1b30a81320",
+    "size_bytes": 209010176,
+    "tag": "local/greenhouse-manager:fresh-c79e0b9bf3f0",
+    "transport": {
+      "digest": "sha256:8de5e641fd4b708350ff63c37a47431fc3037952285025ed615cc346c8cb497d",
+      "expired": false,
+      "id": 15931799235,
+      "size_in_bytes": 62446579
+    }
+  },
+  "product_source_head": "c79e0b9bf3f0e4a08bd9121bdc9e6003fb7a587f",
+  "product_source_tree": "dd1a10921b98aea4930c1d0bca6d5cff9f61bd77",
+  "repository_reference": {
+    "binding_modes": {
+      "broker": "legacy_static",
+      "homeassistant": "legacy_static",
+      "manager": "dynamic"
+    },
+    "checked_manager_shape_actions": {
+      "broker": "KEEP",
+      "homeassistant": "KEEP",
+      "manager": "UPGRADE"
+    },
+    "checked_manager_shape_runtime_contract": "KEEP",
+    "combined_ha_image_and_runtime_change": "REJECTED",
+    "frozen_contract_result_for_repository_reference": "signed_release_accepted_predecessor_drift",
+    "frozen_updater_compose_path": "/etc/n3wfc4/docker-compose.yml",
+    "ha_on_static_binding": "REJECTED",
+    "historical_manager_runtime_id": "sha256:228a42a8b14f36694cca6778b18c7be880def25c567ea5492a9e2a40a8ce912e",
+    "hypothetical_binding_with_build_id_sha256": "1ffb16c9eaeb9d5b38a9ca675e3265512dc61a0f7ad1ddc7eb2737d5ff5cfade",
+    "hypothetical_binding_with_historical_manager_id_sha256": "fa3da50dd1544ca14cf67f50478955d82cf460ff1a8a3c561220078e8a9ee613",
+    "normalized_laboratory_binding_model_only": true,
+    "reference_manager_build_id": "sha256:80d34358094638ce9c8ce5fb2635fe0a5c75ee7cc5e8c628b38ab223134e585f",
+    "release_id": "5debfbe23356d67ea5ff095f7ffc3e5443d771ddb4241589fa496b901ff2b7d9",
+    "repository_compose_path": "/opt/HomeAssistant/infra/n3w-t1/production/docker-compose.yml"
+  },
+  "status": "SIGNING_INPUTS_AUDITED_PENDING_SITE_AND_SIGNER",
+  "updater": {
+    "payloads": {
+      "bootstrap.zip": "83a469085a263adbba3f178932e3ade4fbafd26609f7b9ccf8aabb77fee9a9c2",
+      "ha-recovery.pyz": "3f3d275d7e2839fe29d06ce4b69603d2a60339ad0768fce4357cb32d3db8fa05",
+      "recovery.zip": "a68b2f6a572b8287a07318e18fb69a3633ed70e66528c40bc5d6975aa2820f1b"
+    },
+    "transport": {
+      "digest": "sha256:1871eaf5b1ea3a52d2ecf2e85a4210b812ed6759f5a42dfc58e9d17a94c431ce",
+      "expired": false,
+      "id": 15860198124,
+      "size_in_bytes": 211214
+    }
+  }
+}

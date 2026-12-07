@@ -1,0 +1,14 @@
+{
+  "job_id": 145622440361,
+  "markers": [
+    "R9_02_ARM64_IMAGE_IDENTITIES=PASS",
+    "R9_02_HA_ARM64_SWITCH_AND_RECORDING=PASS",
+    "R9_02_HA_ARM64_PREDECESSOR_RETURN_AND_HISTORY=PASS"
+  ],
+  "platform": "linux/arm64",
+  "result": "success",
+  "run_id": 47503470788,
+  "source_head": "323baf0a0916d5f3fe72af2b566ce7ba792bd6b4",
+  "test_count": 1,
+  "verifier_head": "eb0eb8f5512e7dd97b1b925eeca2dad8aa32ac1a"
+}

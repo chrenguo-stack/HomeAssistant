@@ -98,6 +98,21 @@ Prefer, in order:
 Raw logs must never be the only knowledge carrier when a test or gate can
 express the same contract.
 
+## Structured test and live evidence ledger
+
+Valuable test, simulation, E2E, board, and T1 execution results (including
+`PASS`, `FAIL`, and `STOP` attempts) must be recorded in the Git-tracked
+structured ledger `docs/test-evidence/index.jsonl` (see
+`docs/test-evidence/README.md`) using `tools/record_test_evidence.py` and
+validated by `tools/validate_test_evidence.py`.
+
+Do not rely on GitHub PR Conversation comments as the sole durable record for
+test or live results. PR comments should carry discussion and short pointers to
+committed `EV-YYYYMMDD-NNN` ledger IDs, while complex failures or live
+forensics link from `index.jsonl` to a short sanitized markdown page under
+`docs/test-evidence/<track>/`.
+
+
 ## Push readiness and final report
 
 Before every push, report source/test/doc/untracked counts, valuable local
@@ -117,6 +132,7 @@ ARCHIVE_AUDIT=PASS/FAIL
 PUBLIC_SOURCE_ARCHIVED=true/false
 PUBLIC_TESTS_ARCHIVED=true/false
 PUBLIC_DOCS_ARCHIVED=true/false
+TEST_EVIDENCE_IDS=<EV-YYYYMMDD-NNN,...|NONE_REQUIRED(reason)>
 KNOWN_FAILURES_UPDATED=true/false/not-required
 PRIVATE_RAW_EVIDENCE_PRESENT=true/false
 PRIVATE_RAW_EVIDENCE_PUBLICLY_EXPOSED=false

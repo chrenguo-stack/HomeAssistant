@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import stat
@@ -12,12 +11,13 @@ from typing import Any, Iterator
 
 from n3w_t1_core_updater_common import (
     STATE_ROOT,
-    TERMINAL_TX,
     TX_SCHEMA,
     UpdaterError,
     canonical,
     sha256_bytes,
 )
+from n3w_t1_core_updater_v2_common import UpdaterV2Error
+from n3w_t1_core_updater_v2_state import V2StateStore
 
 
 class StateStore:
@@ -50,26 +50,11 @@ class StateStore:
 
     @contextmanager
     def lock(self) -> Iterator[None]:
-        self._ensure_root()
-        descriptor = os.open(
-            self.root,
-            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
-        )
         try:
-            try:
-                fcntl.flock(
-                    descriptor,
-                    fcntl.LOCK_EX | fcntl.LOCK_NB,
-                )
-            except BlockingIOError as error:
-                raise UpdaterError("upgrade_transaction_busy") from error
-            yield
-        finally:
-            try:
-                fcntl.flock(descriptor, fcntl.LOCK_UN)
-            except OSError:
-                pass
-            os.close(descriptor)
+            with V2StateStore(self.root).lock():
+                yield
+        except UpdaterV2Error as error:
+            raise UpdaterError(str(error)) from error
 
     def read(self) -> dict[str, Any] | None:
         if not self._existing_root():
@@ -93,9 +78,10 @@ class StateStore:
 
     def prepare_new(self) -> None:
         self._ensure_root()
-        current = self.read()
-        if current is not None and current.get("status") not in TERMINAL_TX:
-            raise UpdaterError("upgrade_transaction_active")
+        try:
+            current = V2StateStore(self.root).require_idle(active_reason="upgrade_transaction_active")["legacy"]
+        except UpdaterV2Error as error:
+            raise UpdaterError(str(error)) from error
         if current is None:
             return
         if self.history.is_symlink():

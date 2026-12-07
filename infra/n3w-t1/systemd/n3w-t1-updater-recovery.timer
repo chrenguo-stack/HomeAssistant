@@ -1,0 +1,10 @@
+[Unit]
+Description=Recheck unfinished T1 Updater recovery
+
+[Timer]
+OnBootSec=30s
+OnUnitInactiveSec=30s
+Unit=n3w-t1-updater-recovery.service
+
+[Install]
+WantedBy=timers.target

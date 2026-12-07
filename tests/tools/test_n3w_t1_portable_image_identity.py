@@ -32,6 +32,7 @@ def _classic_archive(
     tag: str = "local/manager:test",
     cmd: list[str] | None = None,
     raw_config: bytes | None = None,
+    additional_tags: tuple[str, ...] = (),
 ) -> tuple[dict[str, object], bytes]:
     layer = b"classic-layer-content\n"
     diff_id = "sha256:" + _sha(layer)
@@ -58,7 +59,7 @@ def _classic_archive(
     config_name = _sha(config_bytes) + ".json"
     manifest = [{
         "Config": config_name,
-        "RepoTags": [tag],
+        "RepoTags": [tag, *additional_tags],
         "Layers": ["layer/layer.tar"],
     }]
     with tarfile.open(path, "w") as tar:
@@ -82,6 +83,20 @@ def _runtime(config_doc: dict[str, object], *, runtime_id: str = "sha256:" + "f"
     }
 
 
+def test_authenticated_load_rejects_a_second_repository_tag(tmp_path: Path) -> None:
+    path = tmp_path / "predecessor.tar"
+    tag = "local/n3w-homeassistant:predecessor"
+    _classic_archive(path, tag=tag, additional_tags=("local/other:untouched",))
+    normal = identity.parse_image_archive(path, expected_tag=tag)
+    with path.open("rb") as source, pytest.raises(
+        identity.PortableImageIdentityError, match="image_load_requires_exact_single_tag",
+    ):
+        identity.parse_verified_load_archive(
+            source, archive_sha256=normal.archive_sha256,
+            archive_size_bytes=normal.archive_size_bytes, expected_tag=tag,
+        )
+
+
 def _oci_archive(
     path: Path,
     *,
@@ -89,6 +104,7 @@ def _oci_archive(
     omit_platform: bool = False,
     descriptor_architecture: str = "arm64",
     descriptor_variant: str | None = None,
+    docker_tag: str | None = None,
 ) -> dict[str, object]:
     uncompressed_layer = b"uncompressed-rootfs"
     layer = gzip.compress(uncompressed_layer, mtime=0)
@@ -159,6 +175,13 @@ def _oci_archive(
         _tar_add(tar, "blobs/sha256/" + config_digest.split(":", 1)[1], config_bytes)
         _tar_add(tar, "blobs/sha256/" + manifest_digest.split(":", 1)[1], manifest_bytes)
         _tar_add(tar, "blobs/sha256/" + layer_digest.split(":", 1)[1], layer)
+        if docker_tag is not None:
+            docker_manifest = [{
+                "Config": "blobs/sha256/" + config_digest.split(":", 1)[1],
+                "Layers": ["blobs/sha256/" + layer_digest.split(":", 1)[1]],
+                "RepoTags": [docker_tag],
+            }]
+            _tar_add(tar, "manifest.json", json.dumps(docker_manifest).encode())
     return config
 
 
@@ -230,6 +253,21 @@ def test_classic_layer_diff_id_is_verified(tmp_path: Path) -> None:
         _tar_add(tar, "layer.tar", b"real-layer")
     with pytest.raises(identity.PortableImageIdentityError, match="docker_layer_diff_id_mismatch"):
         identity.parse_image_archive(archive)
+
+
+def test_rollback_budget_uses_the_expanded_oci_layer(tmp_path: Path) -> None:
+    path = tmp_path / "predecessor.tar"
+    tag = "local/n3w-homeassistant:predecessor"
+    _oci_archive(path, docker_tag=tag)
+    expected = identity.parse_image_archive(path, expected_tag=tag)
+    sizes: list[int] = []
+    with path.open("rb") as source:
+        actual = identity.parse_verified_load_archive(
+            source, archive_sha256=expected.archive_sha256, archive_size_bytes=expected.archive_size_bytes,
+            expected_tag=tag, unpacked_sizes=sizes,
+        )
+    assert actual.to_dict() == expected.to_dict()
+    assert sizes == [len(b"uncompressed-rootfs")]
 
 
 def test_oci_graph_and_platform_are_verified(tmp_path: Path) -> None:
@@ -704,3 +742,257 @@ def test_oci_uncompressed_layer_resource_limit_fails_closed(
         match="oci_layer_uncompressed_size_limit_exceeded",
     ):
         identity.parse_image_archive(archive)
+
+
+class _CountingArchiveStream(io.RawIOBase):
+    """Track total bytes read and backward seeks against a seekable archive."""
+
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+        self._pos = 0
+        self.total_bytes_read = 0
+        self.backward_seeks = 0
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def tell(self) -> int:
+        return self._pos
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        if whence == io.SEEK_CUR:
+            target = self._pos + offset
+        elif whence == io.SEEK_END:
+            target = len(self._data) + offset
+        elif whence == io.SEEK_SET:
+            target = offset
+        else:
+            raise ValueError("invalid whence")
+        if target < 0:
+            raise ValueError("negative seek")
+        if target < self._pos:
+            self.backward_seeks += 1
+        self._pos = target
+        return self._pos
+
+    def readinto(self, buffer: bytearray | memoryview) -> int:
+        end = min(len(self._data), self._pos + len(buffer))
+        count = end - self._pos
+        if count <= 0:
+            return 0
+        buffer[:count] = self._data[self._pos:end]
+        self._pos = end
+        self.total_bytes_read += count
+        return count
+
+
+def _multi_layer_oci_tar_gz(
+    path: Path,
+    *,
+    docker_tag: str = "local/n3w-homeassistant:2026.10.4-test",
+    concatenated_gzip_layer: bool = False,
+    trailing_garbage_on_gzip_layer: bool = False,
+    truncate_gzip_layer: bool = False,
+) -> tuple[dict[str, object], list[int]]:
+    raw_layers = [
+        (b"layer-0-uncompressed-" * 512, "application/vnd.oci.image.layer.v1.tar"),
+        (b"layer-1-gzipped-part-a-" * 512, "application/vnd.oci.image.layer.v1.tar+gzip"),
+        (b"layer-2-gzipped-part-b-" * 512, "application/vnd.oci.image.layer.v1.tar+gzip"),
+        (b"layer-3-uncompressed-" * 512, "application/vnd.oci.image.layer.v1.tar"),
+    ]
+    diff_ids: list[str] = []
+    unpacked_expected: list[int] = []
+    blobs: list[tuple[str, bytes]] = []
+    layer_descriptors: list[dict[str, object]] = []
+    for idx, (uncompressed, media_type) in enumerate(raw_layers):
+        diff_ids.append("sha256:" + _sha(uncompressed))
+        unpacked_expected.append(len(uncompressed))
+        if media_type.endswith("+gzip"):
+            if concatenated_gzip_layer and idx == 1:
+                mid = len(uncompressed) // 2
+                blob = gzip.compress(uncompressed[:mid], mtime=0) + gzip.compress(
+                    uncompressed[mid:], mtime=0
+                )
+            else:
+                blob = gzip.compress(uncompressed, mtime=0)
+            if trailing_garbage_on_gzip_layer and idx == 1:
+                blob = blob + b"not-gzip-trailing-garbage"
+            if truncate_gzip_layer and idx == 1:
+                blob = blob[:-10]
+        else:
+            blob = uncompressed
+        digest = "sha256:" + _sha(blob)
+        blobs.append(("blobs/sha256/" + digest.split(":", 1)[1], blob))
+        layer_descriptors.append({
+            "mediaType": media_type,
+            "digest": digest,
+            "size": len(blob),
+        })
+
+    config = {
+        "architecture": "arm64",
+        "os": "linux",
+        "rootfs": {"type": "layers", "diff_ids": diff_ids},
+        "config": {
+            "Entrypoint": ["homeassistant"],
+            "Cmd": None,
+            "User": "root",
+            "Env": ["TZ=UTC"],
+            "WorkingDir": "/config",
+            "Labels": {"org.example.release": "2026.10.4"},
+            "Healthcheck": None,
+            "StopSignal": None,
+            "Volumes": None,
+            "ExposedPorts": None,
+        },
+    }
+    config_bytes = json.dumps(config, sort_keys=True, separators=(",", ":")).encode()
+    config_digest = "sha256:" + _sha(config_bytes)
+    manifest = {
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": {
+            "mediaType": "application/vnd.oci.image.config.v1+json",
+            "digest": config_digest,
+            "size": len(config_bytes),
+        },
+        "layers": layer_descriptors,
+    }
+    manifest_bytes = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+    manifest_digest = "sha256:" + _sha(manifest_bytes)
+    index = {
+        "schemaVersion": 2,
+        "manifests": [{
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "digest": manifest_digest,
+            "size": len(manifest_bytes),
+            "platform": {"os": "linux", "architecture": "arm64"},
+            "annotations": {
+                "io.containerd.image.name": docker_tag,
+                "org.opencontainers.image.ref.name": docker_tag,
+            },
+        }],
+    }
+    docker_manifest = [{
+        "Config": "blobs/sha256/" + config_digest.split(":", 1)[1],
+        "Layers": [name for name, _ in blobs],
+        "RepoTags": [docker_tag],
+    }]
+    with tarfile.open(path, "w:gz") as tar:
+        # Place layers in reverse order before manifests/index to exercise non-sequential order.
+        for name, blob in reversed(blobs):
+            _tar_add(tar, name, blob)
+        _tar_add(tar, "blobs/sha256/" + config_digest.split(":", 1)[1], config_bytes)
+        _tar_add(tar, "blobs/sha256/" + manifest_digest.split(":", 1)[1], manifest_bytes)
+        _tar_add(tar, "oci-layout", b'{"imageLayoutVersion":"1.0.0"}')
+        _tar_add(tar, "index.json", json.dumps(index, sort_keys=True, separators=(",", ":")).encode())
+        _tar_add(tar, "manifest.json", json.dumps(docker_manifest).encode())
+    return config, unpacked_expected
+
+
+def test_parse_verified_load_archive_gzip_oci_multi_layer_reads_single_pass_without_rewind(
+    tmp_path: Path,
+) -> None:
+    archive = tmp_path / "target-oci.tar.gz"
+    tag = "local/n3w-homeassistant:2026.10.4-test"
+    _, expected_sizes = _multi_layer_oci_tar_gz(archive, docker_tag=tag)
+    raw = archive.read_bytes()
+    archive_sha = _sha(raw)
+    counter = _CountingArchiveStream(raw)
+    sizes: list[int] = []
+    with io.BufferedReader(counter) as source:
+        parsed = identity.parse_verified_load_archive(
+            source,
+            archive_sha256=archive_sha,
+            archive_size_bytes=len(raw),
+            expected_tag=tag,
+            unpacked_sizes=sizes,
+        )
+    reference = identity.parse_image_archive(archive, expected_tag=tag)
+    assert parsed == reference
+    assert sizes == expected_sizes
+    assert counter.backward_seeks == 0
+    assert counter.total_bytes_read <= len(raw)
+
+
+def test_parse_verified_load_archive_gzip_docker_save_reads_single_pass_without_rewind(
+    tmp_path: Path,
+) -> None:
+    archive = tmp_path / "target-docker-save.tar.gz"
+    tag = "local/n3w-homeassistant:2026.10.4-classic"
+    layers = [b"classic-layer-a-" * 512, b"classic-layer-b-" * 512, b"classic-layer-c-" * 512]
+    config_doc = {
+        "architecture": "arm64",
+        "os": "linux",
+        "rootfs": {"type": "layers", "diff_ids": ["sha256:" + _sha(data) for data in layers]},
+        "config": {
+            "Entrypoint": ["homeassistant"],
+            "Cmd": None,
+            "User": "root",
+            "Env": ["A=1"],
+            "WorkingDir": "/config",
+            "Labels": None,
+            "Healthcheck": None,
+            "StopSignal": None,
+            "Volumes": None,
+            "ExposedPorts": None,
+        },
+    }
+    config_bytes = json.dumps(config_doc, sort_keys=True, separators=(",", ":")).encode()
+    config_name = _sha(config_bytes) + ".json"
+    layer_names = [f"layer-{idx}/layer.tar" for idx in range(len(layers))]
+    manifest = [{"Config": config_name, "RepoTags": [tag], "Layers": layer_names}]
+    with tarfile.open(archive, "w:gz") as tar:
+        for name, data in reversed(list(zip(layer_names, layers))):
+            _tar_add(tar, name, data)
+        _tar_add(tar, config_name, config_bytes)
+        _tar_add(tar, "manifest.json", json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode())
+
+    raw = archive.read_bytes()
+    counter = _CountingArchiveStream(raw)
+    sizes: list[int] = []
+    with io.BufferedReader(counter) as source:
+        parsed = identity.parse_verified_load_archive(
+            source,
+            archive_sha256=_sha(raw),
+            archive_size_bytes=len(raw),
+            expected_tag=tag,
+            unpacked_sizes=sizes,
+        )
+    assert parsed.representation == "docker-save"
+    assert sizes == [len(data) for data in layers]
+    assert counter.backward_seeks == 0
+    assert counter.total_bytes_read <= len(raw)
+
+
+def test_oci_gzip_layer_edge_cases_concatenated_truncated_and_trailing_garbage(
+    tmp_path: Path,
+) -> None:
+    concat_path = tmp_path / "oci-concat-gzip.tar.gz"
+    _, expected_sizes = _multi_layer_oci_tar_gz(concat_path, concatenated_gzip_layer=True)
+    raw = concat_path.read_bytes()
+    sizes: list[int] = []
+    with io.BufferedReader(_CountingArchiveStream(raw)) as source:
+        parsed = identity.parse_verified_load_archive(
+            source,
+            archive_sha256=_sha(raw),
+            archive_size_bytes=len(raw),
+            expected_tag="local/n3w-homeassistant:2026.10.4-test",
+            unpacked_sizes=sizes,
+        )
+    assert parsed.representation == "oci-layout"
+    assert sizes == expected_sizes
+
+    truncated_path = tmp_path / "oci-truncated-gzip.tar.gz"
+    _multi_layer_oci_tar_gz(truncated_path, truncate_gzip_layer=True)
+    with pytest.raises(identity.PortableImageIdentityError, match="oci_layer_compression_invalid"):
+        identity.parse_image_archive(truncated_path)
+
+    garbage_path = tmp_path / "oci-garbage-gzip.tar.gz"
+    _multi_layer_oci_tar_gz(garbage_path, trailing_garbage_on_gzip_layer=True)
+    with pytest.raises(identity.PortableImageIdentityError, match="oci_layer_compression_invalid"):
+        identity.parse_image_archive(garbage_path)
+

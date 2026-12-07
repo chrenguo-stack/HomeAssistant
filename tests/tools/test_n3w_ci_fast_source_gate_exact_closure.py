@@ -46,11 +46,14 @@ class CiFastSourceExactClosureContractTest(unittest.TestCase):
                 for snippet in GATE_SNIPPETS:
                     self.assertIn(snippet, text)
 
-    def test_exact_arm64_fails_cheap_before_qemu_and_keeps_exact_proof(self) -> None:
+    def test_native_arm64_fails_cheap_before_build_and_keeps_exact_proof(self) -> None:
         text = self._workflow("n3w-t1-fresh-install-exact-arm64-ci.yml")
         preflight = text.index("Fast source preflight before ARM64 closure")
-        qemu = text.index("docker/setup-qemu-action@v3")
-        self.assertLess(preflight, qemu)
+        build = text.index("Build exact current ARM64 Manager image")
+        self.assertLess(preflight, build)
+        self.assertIn("runs-on: ubuntu-24.04-arm", text)
+        self.assertIn('test "$(uname -m)" = aarch64', text)
+        self.assertNotIn("docker/setup-qemu-action", text)
         self.assertIn("ruff check .", text)
         self.assertIn("pytest -q", text)
         self.assertIn("Upload exact three-image artifact", text)
@@ -65,6 +68,23 @@ class CiFastSourceExactClosureContractTest(unittest.TestCase):
             '      - "tests/tools/test_n3w_ha_mqtt_bootstrap_isolated_runtime.py"',
         ):
             self.assertIn(path, text)
+
+    def test_manager_ota_download_is_verified_before_three_image_runtime_checks(self) -> None:
+        text = self._workflow("n3w-t1-fresh-install-exact-arm64-ci.yml")
+        ordered_steps = (
+            "Exercise fresh constructors inside exact Manager image",
+            "Assemble the Manager OTA verification files",
+            "Upload the Manager OTA verification files",
+            "Re-download the Manager OTA verification files",
+            "Verify the downloaded Manager OTA files",
+            "Validate exact ARM64 Home Assistant MQTT bootstrap runtime",
+            "Upload exact three-image artifact",
+        )
+        indexes = [text.index(step) for step in ordered_steps]
+        self.assertEqual(indexes, sorted(indexes))
+        self.assertIn("sha256sum --strict --check SHA256SUMS", text)
+        self.assertIn('assert binding["source_head"] == json.loads(manifest)["source_head"]', text)
+        self.assertIn('"signed_release_included": False', text)
 
     def test_fresh_bootstrap_source_contract_precedes_qemu(self) -> None:
         text = self._workflow("n3w-t1-fresh-bootstrap-deployable-payload-ci.yml")

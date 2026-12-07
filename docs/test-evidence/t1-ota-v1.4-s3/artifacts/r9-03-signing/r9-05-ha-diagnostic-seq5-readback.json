@@ -1,0 +1,46 @@
+{
+  "approval_id": "R9-05-SPARE-MANAGER-SEQ6-NORMAL-ONE-CLICK",
+  "broker_discovery_denials_in_recent_logs": 0,
+  "cached_manager_metadata": {
+    "frontend_offer_id": "78fb212603942a5f58d3c8504d50d83ed7470c52c248de0e7f12afcd334e5e3d",
+    "frontend_release_id": "9368976c0ff9692e63859f365d2bde3782c29700e03f1b295bbda6b6aff2e29d",
+    "prepared_index_sequence": 5,
+    "prepared_manifest_sha256": "8fa38363cc0f905af9b9c3dbc5ffd21950ded55b8d8839cbe18696d454db6d19"
+  },
+  "completed_at_utc": "2026-12-06T14:19:28.487322+00:00",
+  "exact_candidate_ready": false,
+  "ha_manager_upgrade_entities": [],
+  "host_offer": null,
+  "installed_version": "0.2.0",
+  "manager_discovery_acl": {
+    "client_found": true,
+    "default_publish": false,
+    "matching_rule_decisions": ["ALLOW"]
+  },
+  "manager_projection": {
+    "button_name": null,
+    "discovery_topic": "homeassistant/button/n3w_t1_manager_upgrade/config",
+    "ha_discovery_enabled": true,
+    "offer": null,
+    "ota_enabled": true
+  },
+  "mode": "diagnose",
+  "observed_at_utc": "2026-12-06T14:19:19.831820+00:00",
+  "registered_approval": {
+    "differences": ["manifest_sha256", "expires_at_unix", "target"],
+    "expected_expires_at_unix": 1796630114,
+    "expected_manager_image": "local/greenhouse-manager:fresh-dc1b3bde17ff",
+    "expected_manifest_sha256": "c769a3644d790b9d5c257243d88f2631757cf04e11b3aa63a512e9d45ab0c11a",
+    "matches_frozen_approval": false,
+    "observed_archive_sha256": "a1f74c7c21bec398fa63493182d61321f1548381d803fc7d3884a641fd7e24d8",
+    "observed_expires_at_unix": 1796439154,
+    "observed_manager_image": "local/greenhouse-manager:fresh-051ee767a901",
+    "observed_manifest_sha256": "8fa38363cc0f905af9b9c3dbc5ffd21950ded55b8d8839cbe18696d454db6d19",
+    "offer_id": "78fb212603942a5f58d3c8504d50d83ed7470c52c248de0e7f12afcd334e5e3d"
+  },
+  "running_manager": "local/greenhouse-manager:fresh-051ee767a901",
+  "slot_sha256": "3f3d275d7e2839fe29d06ce4b69603d2a60339ad0768fce4357cb32d3db8fa05",
+  "spare_identity": "MATCH",
+  "stage": "R9-05",
+  "status": "R9_05_HA_DISCOVERY_DIAGNOSED"
+}

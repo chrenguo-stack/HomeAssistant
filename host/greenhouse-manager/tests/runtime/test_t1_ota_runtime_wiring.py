@@ -46,6 +46,7 @@ def test_ota_manager_wiring_uses_file_provider_and_unix_bridge(tmp_path) -> None
     assert isinstance(manager.manifest_provider, ApprovedManifestFileProvider)
     assert isinstance(manager.intent_sink, UnixSocketOtaBridge)
     assert manager.intent_sink is manager.runtime_state_provider
+    assert manager.intent_sink is manager.product_status_provider
 
 
 def test_selector_passes_same_ota_manager_into_simplified_builder(

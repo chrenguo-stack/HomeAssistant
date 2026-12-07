@@ -1,0 +1,25 @@
+[Unit]
+Description=N3-W T1 independent read-only OTA status page
+Wants=n3w-t1-ha-ota-ipc.socket
+After=n3w-t1-ha-ota-ipc.socket
+
+[Service]
+Type=exec
+ExecStartPre=/usr/bin/python3 -I /usr/lib/n3w-t1-ota-status/status.pyz --publish-configured-url
+ExecStart=/usr/bin/setpriv --reuid=999 --regid=999 --clear-groups /usr/bin/python3 -I /usr/lib/n3w-t1-ota-status/status.pyz
+Restart=on-failure
+RestartSec=2s
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID
+ProtectSystem=strict
+ReadWritePaths=-/run/n3w/t1-ota
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+
+[Install]
+WantedBy=multi-user.target

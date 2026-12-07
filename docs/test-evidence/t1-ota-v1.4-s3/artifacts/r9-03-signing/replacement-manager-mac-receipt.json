@@ -1,0 +1,22 @@
+{
+  "artifact_zip_sha256": "9115802ff9a2d69789796aa640c07fd9fde5af5cb9f65eb3e56591f2e44f8193",
+  "expires_at_singapore": "2026-12-07T15:55:14+08:00",
+  "independent_signature_verification": "PENDING",
+  "metadata_digest_reconstruction": "MATCH",
+  "operator_output": {
+    "archive_sha256": "2a13b87995924a8d2f105dfe67042ce6bf47eee3f0fad26b0a939361bb586976",
+    "business_key_sha256": "4cfe5eebd13a8c16e51d5bba8611e1b794ecbd8383408cd047631b444b9d417d",
+    "compatibility_sha256": "585ceda6ee894419c8a945afe1bc3e927c46d0162b0d645e4c90a740434a7c99",
+    "expires_at_unix": 1796630114,
+    "index_sha256": "7c7fe37e4689e5ba02e7d9fc91ed9f8d34d83745deeb99611f15f757ad470114",
+    "manifest_sha256": "c769a3644d790b9d5c257243d88f2631757cf04e11b3aa63a512e9d45ab0c11a",
+    "predecessor_release_id": "9368976c0ff9692e63859f365d2bde3782c29700e03f1b295bbda6b6aff2e29d",
+    "previous_business_key_sha256": "a81ab2c446f9fd160c090f97e3c08af88e85e25d8302d29351c978facdfbb425",
+    "release_id": "14e9aef6b781c7545bafec9b4e5db720da2d0c34fb834a9e7fdab05b48baae72",
+    "sequence": 6,
+    "status": "MANAGER_CHANNEL_SIGNED_AND_VERIFIED"
+  },
+  "operator_output_canonical_sha256": "42a835f33d7ce264c31da57067c883bc1e2bb3a41520fa915abcef7bc3e00532",
+  "signature_bytes_available": false,
+  "source": "operator_mac_terminal_receipt"
+}

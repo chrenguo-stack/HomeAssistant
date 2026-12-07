@@ -1,0 +1,51 @@
+{
+  "artifact_digest_sha256": "e1333c73533c0b425bebe0e1a20e29eca6b11e7aebd768eaf8f23f5641636de0",
+  "artifact_id": 15992936516,
+  "contract_regression": "266 passed in 42.74s",
+  "fixed_entry_sha256": "5d021fdcde835d8e24cff667c3cf9a25245f81c3c60d62f4f87c36430f4fdf47",
+  "frozen_slot_sha256": "3f3d275d7e2839fe29d06ce4b69603d2a60339ad0768fce4357cb32d3db8fa05",
+  "job_id": 146122202832,
+  "manifest_sha256": "a352a356d7afb8f227f2e210b6a93d0689d0da86c439b870c779e81875dd8179",
+  "source_head": "d9780d30e128bb0cfbd7258f1c3147d450fc92f3",
+  "systemd": "systemd 255 (255.4-1ubuntu8.19)",
+  "systemd_cases": {
+    "missing_permit": {
+      "exec_start_ran": false,
+      "permit_consumed": false,
+      "systemd_exit": 1,
+      "systemd_stderr": ""
+    },
+    "old_entry": {
+      "exec_start_ran": false,
+      "permit_consumed": false,
+      "systemd_exit": 1,
+      "systemd_stderr": ""
+    },
+    "rollback_start": {
+      "exec_start_ran": true,
+      "permit_consumed": true,
+      "systemd_exit": 0,
+      "systemd_stderr": ""
+    },
+    "target_start": {
+      "exec_start_ran": true,
+      "permit_consumed": true,
+      "systemd_exit": 0,
+      "systemd_stderr": ""
+    },
+    "updater_trial": {
+      "exec_start_ran": false,
+      "permit_consumed": false,
+      "systemd_exit": 1,
+      "systemd_stderr": ""
+    },
+    "wrong_image": {
+      "exec_start_ran": false,
+      "permit_consumed": false,
+      "systemd_exit": 1,
+      "systemd_stderr": ""
+    }
+  },
+  "verification_head": "050fa1653c983be2219d7126ef0da3931d442869",
+  "workflow_run_id": 47662251158
+}

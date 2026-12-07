@@ -1,0 +1,22 @@
+{
+  "build_run": 47547284440,
+  "build_job": 145758647205,
+  "roundtrip_run": 47547493619,
+  "roundtrip_job": 145759317465,
+  "roundtrip_evidence_artifact": 15944666434,
+  "roundtrip_evidence_zip_sha256": "49880414713d8237243a28f273f0cf2560eaa5327e2edfb98208a52824baa98a",
+  "artifact_id": 15944516210,
+  "zip_sha256": "9115802ff9a2d69789796aa640c07fd9fde5af5cb9f65eb3e56591f2e44f8193",
+  "manager": {
+    "archive_bytes": 209013760,
+    "archive_sha256": "2a13b87995924a8d2f105dfe67042ce6bf47eee3f0fad26b0a939361bb586976",
+    "base_image": "python:3.11-slim@sha256:db20d8506e2f15b6db39b40b6015ca46bae855dec6dd326d462cfe79ae972893",
+    "config_id": "sha256:45143264ec71d9e6064074ee0d21cba6e41c9d540eab03a4b66c60f78b988602",
+    "manager_image": "local/greenhouse-manager:fresh-dc1b3bde17ff",
+    "manager_subtree": "6f04e218906cc876c73b3a224a1bfcd6234f89f5",
+    "platform": "linux/arm64",
+    "source_head": "dc1b3bde17ffb7f15f0695194b0e40afe0f16498",
+    "source_tree": "013257231a8fa963a601e34c48089100c2abd998"
+  },
+  "round_trip": "PASS"
+}

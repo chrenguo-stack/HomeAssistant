@@ -1,0 +1,15 @@
+[Unit]
+Description=Advance pending N3-W core component OTA work and recovery
+After=docker.service n3wfc4-services-activation.service n3w-t1-ha-recovery-startup.service
+ConditionPathExists=|/var/lib/n3w-t1-core-updater/homeassistant-usb-upgrade.json
+ConditionPathExists=|/var/lib/n3w-t1-core-updater/broker-upgrade.json
+ConditionPathExists=|/var/lib/n3w-t1-core-updater/upgrade.json
+ConditionPathExists=|/var/lib/n3w-t1-core-updater/product-user-intent.json
+ConditionPathExists=|/var/lib/n3w-t1-core-updater/signed-releases/manager-product-approval.json
+ConditionPathExists=|/var/lib/n3w-t1-core-updater/signed-releases/broker-product-approval.json
+
+[Service]
+Type=oneshot
+PrivateMounts=yes
+ExecStart=/usr/bin/python3 -I /opt/n3w-t1-core-updater/ha-recovery.pyz --resume-pending
+TimeoutStartSec=45min

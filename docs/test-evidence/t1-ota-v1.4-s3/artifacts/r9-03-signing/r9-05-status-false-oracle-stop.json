@@ -1,0 +1,26 @@
+{
+  "ha_observed_transition": "Manager 正在处理 -> Manager 升级成功（当前运行 fresh-dc1b3bde17ff） · Home Assistant 升级失败，已恢复升级前的版本（当前运行 2026.10.4-5881590f） · Broker 升级成功（当前运行 2.1.2-3184566d） · USB 可安全拔除",
+  "status_reader_receipt": {
+    "activation_phase": "COMMITTED",
+    "approval_id": "R9-05-SPARE-MANAGER-SEQ6-NORMAL-ONE-CLICK",
+    "boot_id_sha256": "d800205efd9f05c30534b8f2e9e4168748d8fcbbfba803df370f8eba4c1bdc20",
+    "completed_at_utc": "2026-12-07T01:00:14.307138+00:00",
+    "fixed_entry_sha256": "5d021fdcde835d8e24cff667c3cf9a25245f81c3c60d62f4f87c36430f4fdf47",
+    "highest_accepted_version": "0.2.0",
+    "installed_version": "0.2.0",
+    "maintenance_files": {
+      "updater-activation.json": true,
+      "updater-bootstrap.json": true,
+      "updater-installed.json": true,
+      "updater-trust.json": true
+    },
+    "mode": "status",
+    "observed_at_utc": "2026-12-07T01:00:11.327340+00:00",
+    "offer_id": "0f0143ff52e9509d42bf83de100285f6a3cb004e54781592b1b69ca625768faa",
+    "reason": "unexpected_manager_intent",
+    "slot_sha256": "3f3d275d7e2839fe29d06ce4b69603d2a60339ad0768fce4357cb32d3db8fa05",
+    "spare_identity": "MATCH",
+    "stage": "R9-05",
+    "status": "STOP"
+  }
+}

@@ -152,8 +152,12 @@ broker_persistence_state
 5. Manager 持久化迁移 host-only harness；
 6. 旧 SYSTEM_ID 接纳 host-only harness；
 7. source boundary 和无敏感值输出检查；
-8. 生成包含实际 BASE_SHA、SOURCE_SHA、changed-files、review patch、三个 harness result 和
-   SHA256SUMS 的 Artifact。
+8. 生成包含目标分支 `BASE_SHA`、补丁起点 `PATCH_BASE_SHA`、测试源码 `SOURCE_SHA`、
+   changed-files、review patch、三个 harness result 和 SHA256SUMS 的 Artifact。
+
+测试检出 PR 的精确源码提交。评审包从 `origin/<base>` 记录目标分支 SHA，以它和 PR 源码的唯一共同祖先生成补丁。
+目标分支已在源码祖先链中时，两份基线 SHA 相同。目标分支前进后，只有 `AGENTS.md` 和
+`docs/development/local-ai-task-splitting-rules.md` 的净差异可以留在补丁起点之外。其他路径的基线差异使评审包生成失败。
 
 生产 T1、生产 Broker 和板卡均不在该工作流中。
 

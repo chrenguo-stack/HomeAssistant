@@ -414,6 +414,9 @@ Required user action
 
 这样无需反复读取大量提交和日志才能理解状态。
 
+重要测试与实机结果（含 `PASS`/`FAIL`/`STOP` 及授权消费状态）统一写入仓内结构化台账 `docs/test-evidence/index.jsonl`（通过 `tools/record_test_evidence.py` 追加并经 `tools/validate_test_evidence.py` 校验）；PR 评论只保留讨论和指向 `EV-YYYYMMDD-NNN` 的短摘要，不再作为唯一持久记录载体。
+
+
 # Script and Tooling Standards
 
 ## 1. 停止无限增加一次性 Vxx 脚本

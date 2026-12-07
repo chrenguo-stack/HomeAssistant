@@ -4,14 +4,17 @@ import hashlib
 import json
 import sys
 from pathlib import Path
+from subprocess import CompletedProcess
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 
+import n3w_t1_core_updater as updater_cli
 import n3w_t1_core_updater_a1_policy as policy_mod
 import n3w_t1_core_updater_host as hostmod
 import n3w_t1_core_updater_v2 as core
+from n3w_t1_core_updater_release_contract import ReleasePin
 from n3w_t1_core_updater_v2_common import (
     A1_CLASSIFICATION_SHA256,
     APPLY_CONFIRMATION_V2,
@@ -22,6 +25,7 @@ from n3w_t1_core_updater_v2_common import (
     UpdaterV2Error,
     converge_homeassistant_compose,
     converge_homeassistant_env,
+    converge_homeassistant_ota_version_env,
     parse_image_bindings,
     restore_homeassistant_compose,
     restore_homeassistant_env,
@@ -29,6 +33,16 @@ from n3w_t1_core_updater_v2_common import (
     validate_component_candidate,
 )
 from n3w_t1_core_updater_v2_state import V2StateStore
+
+
+def stub_release_admission(*_args, **_kwargs):
+    """These fixtures exercise the engine with synthetic archives, below signed admission."""
+    return "a" * 64, ReleasePin(1, "b" * 64, "c" * 64, "d" * 64)
+
+
+@pytest.fixture(autouse=True)
+def simulated_release_admission(monkeypatch):
+    monkeypatch.setattr(core.MultiComponentCoreUpdater, "_recheck_install_admission", stub_release_admission)
 
 
 OLD = {
@@ -45,6 +59,39 @@ IDS = {
     **{value: "sha256:" + hashlib.sha256(value.encode()).hexdigest() for value in OLD.values()},
     **{value: "sha256:" + hashlib.sha256(value.encode()).hexdigest() for value in NEW.values()},
 }
+
+
+class SimulatedManagerDataRecovery:
+    def capture(self):
+        return {
+            "schema": "gh.n3w-t1-manager-recovery-data/1",
+            "roots": {"manager": [1, 2], "n3w": [1, 3]},
+            "target_writes_possible": False,
+            "capacity": [],
+        }
+
+    def create(self, tx, record_capacity):
+        from n3w_t1_core_updater_ha_backup import HaDataBackupRecord
+
+        record = HaDataBackupRecord(
+            archive_sha256="a" * 64, archive_size_bytes=16, manifest_sha256="b" * 64,
+            verified=True, fsynced=True, consistent_preupgrade_point=True,
+            complete_production_config=True, storage_integrity_verified=True,
+            ownership_metadata_present=True, confidentiality_protected=True,
+            authenticity_protected=True, unsupported_external_state=False,
+        )
+        return {role: {"archive": record.public(), "restore_stage_bytes": 16}
+                for role in tx["manager_data"]["roots"]}
+
+    def restore(self, tx, record_capacity, persist):
+        tx["manager_data"]["restore"] = {
+            role: {"step": "PUBLISHED", "identity": [inode[0], inode[1] + 100]}
+            for role, inode in tx["manager_data"]["roots"].items()
+        }
+        persist()
+
+    def verify_live_roots(self, tx):
+        pass
 
 
 def target(component: str, archive_sha: str) -> ComponentTarget:
@@ -207,6 +254,24 @@ class FakeHost:
     def assert_component_upgradeable(self, component):
         assert component in OLD
 
+    def require_manager_recovery_guard(self):
+        pass
+
+    def observe_manager_recovery_state(self):
+        return self.observe_state_v2()
+
+    def manager_recovery_boot_identity(self):
+        return "b" * 64
+
+    def start_manager_predecessor(self):
+        self.activate_component("manager")
+
+    def assert_manager_data_quiesced(self):
+        pass
+
+    def manager_data_recovery(self, state_root):
+        return SimulatedManagerDataRecovery()
+
     def release_component_guard(self):
         self.events.append("release-guard")
 
@@ -243,6 +308,103 @@ class FakeHost:
         if self.peer_drift_after_activate is not None:
             peer = self.peer_drift_after_activate
             self.image_ids[self.bindings[peer]] = "sha256:" + "9" * 64
+
+
+@pytest.fixture
+def manager_data_host(tmp_path, monkeypatch):
+    roots = {target: tmp_path / Path(target).name for target in hostmod.MANAGER_DATA_BINDS}
+    for root in roots.values():
+        root.mkdir()
+    monkeypatch.setattr(hostmod, "MANAGER_DATA_BINDS", roots)
+    compose = {
+        "environment": {key: value for key, value in hostmod.MANAGER_DATA_PATHS.items()
+                        if key not in hostmod.MANAGER_DEFAULT_DATA_PATHS},
+        "read_only": True,
+        "restart": "no",
+        "tmpfs": ["/tmp:size=16m", "/run/greenhouse-manager:size=4m"],
+        "volumes": [{"type": "bind", "target": target, "source": str(root)} for target, root in roots.items()],
+    }
+    container = {
+        "Id": "a" * 64,
+        "State": {"Running": True},
+        "Config": {"Env": [f"{key}={value}" for key, value in compose["environment"].items()]},
+        "HostConfig": {"ReadonlyRootfs": True, "Privileged": False, "RestartPolicy": {"Name": "no"}},
+        "Mounts": [{"Type": "bind", "Destination": target, "Source": str(root), "RW": True}
+                   for target, root in roots.items()],
+    }
+    # A reader can inspect the Manager roots without becoming a second writer.
+    reader = {"Id": "b" * 64, "Mounts": [
+        {"Type": "bind", "Destination": "/inspect", "Source": str(tmp_path), "RW": False},
+    ]}
+
+    class GuardedHost(FakeHost, hostmod.LocalHost):
+        assert_mutation_safe = hostmod.LocalHost.assert_mutation_safe
+
+        def _listener_count(self, protocol, port):
+            return 0
+
+        def render_compose(self):
+            return {"services": {"manager": compose}}
+
+        def _container_id(self, service):
+            assert service == "manager"
+            return container["Id"][:12]
+
+        def _run(self, argv, *, check):
+            if argv == ("docker", "ps", "--quiet", "--no-trunc"):
+                return CompletedProcess(argv, 0, f"{container['Id']}\n{reader['Id']}\n".encode())
+            assert argv == ("docker", "inspect", "--type", "container", container["Id"], reader["Id"])
+            return CompletedProcess(argv, 0, json.dumps([container, reader]).encode())
+
+    return GuardedHost(), compose, container, reader
+
+
+def test_manager_plan_checks_writable_bind_and_runtime_authority(tmp_path, manager_data_host):
+    host, _, _, _ = manager_data_host
+    archive = tmp_path / "manager.tar"
+    archive.write_bytes(b"synthetic manager image")
+    updater = core.MultiComponentCoreUpdater(host, V2StateStore(tmp_path / "state"), FakePolicy())
+    result = updater.plan(target("manager", hashlib.sha256(archive.read_bytes()).hexdigest()), baseline(), archive)
+    assert result["status"] == "PASS"
+    assert host.events == []
+    assert not updater.store.root.exists()
+
+
+@pytest.mark.parametrize("fault,reason", [
+    ("shadowed", "manager_data_mount_shadowed"),
+    ("unscoped_writable", "manager_data_writable_mount_unscoped"),
+    ("changed_live_source", "manager_data_mount_drift"),
+    ("changed_live_setting", "manager_data_setting_drift"),
+    ("second_writer", "manager_data_additional_container_writer"),
+    ("autostart", "manager_data_running_start_contract_invalid"),
+])
+def test_manager_apply_rejects_unbounded_data_before_claim(tmp_path, monkeypatch, manager_data_host, fault, reason):
+    host, compose, container, reader = manager_data_host
+    if fault == "shadowed":
+        root = compose["volumes"][0]
+        compose["volumes"].append({**root, "target": root["target"] + "/manager-state.sqlite3", "read_only": True})
+    elif fault == "unscoped_writable":
+        compose["volumes"].append({"type": "bind", "target": "/external", "source": "/tmp"})
+    elif fault == "changed_live_source":
+        container["Mounts"][0]["Source"] = str(tmp_path / "other")
+    elif fault == "changed_live_setting":
+        container["Config"]["Env"].append("GH_N3W_CREDENTIAL_LIFECYCLE_DB_PATH=/tmp/other.sqlite3")
+    elif fault == "second_writer":
+        reader["Mounts"][0]["RW"] = True
+    elif fault == "autostart":
+        container["HostConfig"]["RestartPolicy"]["Name"] = "always"
+
+    monkeypatch.setattr(core.os, "geteuid", lambda: 0)
+    archive = tmp_path / "manager.tar"
+    archive.write_bytes(b"synthetic manager image")
+    updater = core.MultiComponentCoreUpdater(host, V2StateStore(tmp_path / "state"), FakePolicy())
+    with pytest.raises(hostmod.UpdaterError, match=reason):
+        updater.apply(
+            target("manager", hashlib.sha256(archive.read_bytes()).hexdigest()), baseline(), archive,
+            authorization_id="N3W_T1_CORE_UPDATER_MANAGER_GUARD", confirmation=APPLY_CONFIRMATION_V2,
+        )
+    assert updater.store.read() is None
+    assert host.events == ["release-guard"]
 
 
 def test_component_upgradeable_fails_closed_on_nonrunning_residue(monkeypatch):
@@ -331,6 +493,36 @@ def test_v2_manifest_rejects_unstructured_compatibility(tmp_path: Path):
     ):
         ComponentTarget.load(path)
 
+
+
+@pytest.mark.parametrize("component", ["homeassistant", "broker"])
+def test_generic_v2_plan_and_apply_reject_specialized_components(tmp_path: Path, component: str):
+    host = FakeHost()
+    updater = core.MultiComponentCoreUpdater(host, V2StateStore(tmp_path / "state"), FakePolicy())
+    selected = target(component, "a" * 64)
+    with pytest.raises(UpdaterV2Error, match="generic_v2_manager_only"):
+        updater.plan(selected, baseline())
+    with pytest.raises(UpdaterV2Error, match="generic_v2_manager_only"):
+        updater.apply(
+            selected,
+            baseline(),
+            tmp_path / "unused.tar",
+            authorization_id="N3W_T1_CORE_UPDATER_SPECIALIZED_REJECT",
+            confirmation=APPLY_CONFIRMATION_V2,
+        )
+
+
+def test_generic_v2_cli_rejects_ha_target_before_host_inspection(tmp_path: Path, capsys):
+    target_path = tmp_path / "ha-target.json"
+    baseline_path = tmp_path / "baseline.json"
+    target_path.write_text(json.dumps(target("homeassistant", "a" * 64).public()), encoding="utf-8")
+    baseline_path.write_text(json.dumps(baseline().public()), encoding="utf-8")
+    assert updater_cli.main([
+        "plan", "--target-manifest", str(target_path), "--baseline-manifest", str(baseline_path),
+    ]) == 2
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "STOP"
+    assert result["reason"] == "generic_v2_manager_only"
 
 def test_v2_manifest_rejects_wrong_a1_authority(tmp_path: Path):
     doc = manifest("manager", "f" * 64)
@@ -613,6 +805,37 @@ def test_homeassistant_binding_transition_rejects_ambiguous_env():
         )
 
 
+def test_homeassistant_ota_installed_version_is_bound_to_same_env_as_image():
+    payload = (
+        f"GH_HOMEASSISTANT_IMAGE={OLD['homeassistant']}\n"
+    ).encode()
+    bound = converge_homeassistant_ota_version_env(
+        payload,
+        OLD["homeassistant"],
+    )
+    assert b"GH_N3W_T1_OTA_INSTALLED_VERSION=2026.10.0\n" in bound
+
+    updated = rewrite_component_env(
+        bound,
+        "homeassistant",
+        OLD["homeassistant"],
+        NEW["homeassistant"],
+    )
+    assert f"GH_HOMEASSISTANT_IMAGE={NEW['homeassistant']}\n".encode() in updated
+    assert b"GH_N3W_T1_OTA_INSTALLED_VERSION=2026.11.0\n" in updated
+
+    with pytest.raises(UpdaterV2Error, match="homeassistant_ota_version_env_drift"):
+        rewrite_component_env(
+            bound.replace(
+                b"GH_N3W_T1_OTA_INSTALLED_VERSION=2026.10.0",
+                b"GH_N3W_T1_OTA_INSTALLED_VERSION=2026.9.0",
+            ),
+            "homeassistant",
+            OLD["homeassistant"],
+            NEW["homeassistant"],
+        )
+
+
 def test_generic_env_binding_rewrites_only_selected_component():
     payload = (
         "PRIVATE=unchanged\n"
@@ -665,7 +888,7 @@ def test_candidate_validation_allows_only_selected_image(component: str):
         )
 
 
-@pytest.mark.parametrize("component", ["manager", "homeassistant", "broker"])
+@pytest.mark.parametrize("component", ["manager"])
 def test_apply_mutates_only_target_binding(
     tmp_path: Path,
     monkeypatch,
@@ -712,7 +935,23 @@ def test_apply_mutates_only_target_binding(
     )
 
 
-def test_explicit_rollback_restores_selected_component(tmp_path: Path, monkeypatch):
+def test_product_manager_install_rejects_a_superseded_release_before_claim(tmp_path, monkeypatch):
+    monkeypatch.setattr(core.os, "geteuid", lambda: 0)
+    path = tmp_path / "archive.tar"
+    path.write_bytes(b"manager-image")
+    host = FakeHost()
+    store = V2StateStore(tmp_path / "state")
+    updater = core.MultiComponentCoreUpdater(host, store, FakePolicy())
+    with pytest.raises(UpdaterV2Error, match="manager_install_release_changed"):
+        updater.apply(
+            target("manager", hashlib.sha256(path.read_bytes()).hexdigest()), baseline(), path,
+            authorization_id="N3W_T1_CORE_UPDATER_MANAGER_STALE_SELECTION",
+            confirmation=APPLY_CONFIRMATION_V2, expected_release_id="f" * 64,
+        )
+    assert store.read() is None and host.bindings == OLD and host.events == ["release-guard"]
+
+
+def test_explicit_rollback_refuses_committed_component(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(core.os, "geteuid", lambda: 0)
     archive = tmp_path / "manager.tar"
     archive.write_bytes(b"manager-target")
@@ -728,15 +967,15 @@ def test_explicit_rollback_restores_selected_component(tmp_path: Path, monkeypat
         confirmation=APPLY_CONFIRMATION_V2,
     )
 
-    result = updater.rollback(
-        confirmation="T1_CORE_UPDATER_ROLLBACK"
-    )
-    assert result["status"] == "PASS"
-    assert host.bindings == OLD
-    assert store.read()["status"] == "ROLLED_BACK"
+    committed = store.path.read_bytes()
+    events = list(host.events)
+    with pytest.raises(UpdaterV2Error, match="committed_transaction_rollback_forbidden"):
+        updater.rollback(confirmation="T1_CORE_UPDATER_ROLLBACK")
+    assert host.bindings == {**OLD, "manager": NEW["manager"]}
+    assert host.events == events
+    assert store.path.read_bytes() == committed
 
-
-@pytest.mark.parametrize("component", ["manager", "homeassistant", "broker"])
+@pytest.mark.parametrize("component", ["manager"])
 def test_target_activation_failure_rolls_back_all_components(
     tmp_path: Path,
     monkeypatch,
@@ -767,7 +1006,7 @@ def test_target_activation_failure_rolls_back_all_components(
     assert store.read()["apply_error_code"] == "injected_activate_failure"
 
 
-def test_peer_hard_drift_fails_closed_after_target_restore(
+def test_peer_hard_drift_stops_automatic_recovery_before_touching_peer(
     tmp_path: Path,
     monkeypatch,
 ):
@@ -780,24 +1019,20 @@ def test_peer_hard_drift_fails_closed_after_target_restore(
     store = V2StateStore(tmp_path / "state")
     updater = core.MultiComponentCoreUpdater(host, store, FakePolicy())
 
-    with pytest.raises(
-        UpdaterV2Error,
-        match="automatic_rollback_failed",
-    ):
-        updater.apply(
-            target("manager", archive_sha),
-            baseline(),
-            archive,
-            authorization_id="N3W_T1_CORE_UPDATER_MANAGER_PEER_DRIFT_01",
-            confirmation=APPLY_CONFIRMATION_V2,
-        )
+    result = updater.apply(
+        target("manager", archive_sha),
+        baseline(),
+        archive,
+        authorization_id="N3W_T1_CORE_UPDATER_MANAGER_PEER_DRIFT_01",
+        confirmation=APPLY_CONFIRMATION_V2,
+    )
 
-    assert host.bindings["manager"] == OLD["manager"]
-    assert store.read()["status"] == "FAILED_EMERGENCY"
+    assert result["status"] == "RECOVERY_NEEDS_REVIEW"
+    assert result["predecessor_health"]["verdict"] == "PROVEN_FAIL"
+    assert result["recovery_required"]
+    assert host.bindings["manager"] == NEW["manager"]
+    assert host.events.count("rewrite:manager") == 1
     assert store.read()["apply_error_code"].startswith("peer_runtime_drift:")
-    assert store.read()["rollback_error_code"].startswith("peer_runtime_drift:")
-    assert store.read()["last_runtime_class"] == "UNRESOLVED"
-    assert store.read()["last_health_state"] == "FAILED"
 
 
 def test_rolling_back_transaction_is_reentrant(tmp_path: Path, monkeypatch):
@@ -818,6 +1053,7 @@ def test_rolling_back_transaction_is_reentrant(tmp_path: Path, monkeypatch):
     tx = store.read()
     tx["status"] = "ROLLING_BACK"
     tx["phase"] = "ROLLBACK_AUTHORIZED"
+    tx["manager_data"].pop("target_acceptance")
     store.write(tx)
 
     result = updater.rollback(
@@ -850,6 +1086,9 @@ def test_nonterminal_predecessor_healthy_closes_without_mutation(
     host.bindings["manager"] = OLD["manager"]
     tx["status"] = "APPLYING"
     tx["phase"] = "QUIESCING"
+    tx["manager_data"]["target_writes_possible"] = False
+    tx["manager_data"].pop("backups")
+    tx["manager_data"].pop("target_acceptance")
     store.write(tx)
     host.events.clear()
 
@@ -921,6 +1160,8 @@ def test_recovery_waits_for_predecessor_convergence_without_restart(
     host.bindings["manager"] = OLD["manager"]
     tx["status"] = "FAILED_EMERGENCY"
     tx["phase"] = "FAILED_EMERGENCY"
+    # Historical Generic V2 recovery records predate the protected snapshot.
+    tx.pop("manager_data")
     store.write(tx)
     host.events.clear()
 
@@ -1181,7 +1422,7 @@ def test_runtime_rejects_unsupported_image_platform(monkeypatch):
         host._runtime("manager")
 
 
-def test_legacy_static_homeassistant_is_transaction_upgradeable(monkeypatch):
+def test_legacy_static_homeassistant_and_broker_are_transaction_upgradeable(monkeypatch):
     host = hostmod.LocalHost()
     monkeypatch.setattr(
         host,
@@ -1195,11 +1436,22 @@ def test_legacy_static_homeassistant_is_transaction_upgradeable(monkeypatch):
 
     host.assert_component_upgradeable("manager")
     host.assert_component_upgradeable("homeassistant")
+    host.assert_component_upgradeable("broker")
+
+    monkeypatch.setattr(
+        host,
+        "image_binding_modes_v2",
+        lambda: {
+            "manager": "legacy_static",
+            "homeassistant": "dynamic",
+            "broker": "dynamic",
+        },
+    )
     with pytest.raises(
         Exception,
-        match="broker_runtime_template_convergence_required",
+        match="manager_runtime_template_convergence_required",
     ):
-        host.assert_component_upgradeable("broker")
+        host.assert_component_upgradeable("manager")
 
 
 def test_broker_certificate_lifecycle_lock_is_exclusive(
@@ -1257,7 +1509,7 @@ def test_broker_adapter_preserves_owner_order(monkeypatch):
     monkeypatch.setattr(
         host,
         "start_services",
-        lambda: events.append("start-application"),
+        lambda **kwargs: events.append("start-application"),
     )
 
     host.quiesce_component("broker")
@@ -1471,3 +1723,44 @@ def test_image_only_postcheck_rejects_ha_storage_minor_migration(
         match="a1_ha_storage_minor_version_drift:entities",
     ):
         policy.validate_post("homeassistant", before, after)
+
+
+@pytest.mark.parametrize("fault", ["commit_write_before_publish", "commit_write_after_publish", "display"])
+def test_v2_apply_obeys_the_durable_commit_boundary(tmp_path, monkeypatch, fault):
+    monkeypatch.setattr(core.os, "geteuid", lambda: 0)
+    host = FakeHost()
+    store = V2StateStore(tmp_path / "state")
+    updater = core.MultiComponentCoreUpdater(host, store, FakePolicy())
+    archive = tmp_path / "manager.tar"
+    archive.write_bytes(b"fixture-commit")
+    original = store.write
+
+    def write(document):
+        if document["status"] == "COMMITTED":
+            if fault == "commit_write_before_publish":
+                raise OSError("publication interrupted")
+            original(document)
+            if fault == "commit_write_after_publish":
+                raise OSError("publication interrupted")
+        else:
+            original(document)
+
+    monkeypatch.setattr(store, "write", write)
+    if fault == "display":
+        def fail_display(_):
+            raise OSError("publication interrupted")
+
+        monkeypatch.setattr(updater, "_public_snapshot", fail_display)
+    with pytest.raises(OSError, match="publication interrupted"):
+        updater.apply(
+            target("manager", hashlib.sha256(archive.read_bytes()).hexdigest()), baseline(), archive,
+            authorization_id="N3W_T1_CORE_UPDATER_MANAGER_COMMIT_TEST", confirmation=APPLY_CONFIRMATION_V2,
+        )
+    if fault == "commit_write_before_publish":
+        assert store.read()["status"] == "ROLLED_BACK"
+        assert host.bindings == OLD
+        assert host.events.count("quiesce:manager") == 2
+    else:
+        assert store.read()["status"] == "COMMITTED"
+        assert host.bindings == {**OLD, "manager": NEW["manager"]}
+        assert host.events.count("quiesce:manager") == 1

@@ -1,0 +1,26 @@
+{
+  "source_head": "c79e0b9bf3f0e4a08bd9121bdc9e6003fb7a587f",
+  "source_tree": "dd1a10921b98aea4930c1d0bca6d5cff9f61bd77",
+  "manager": {
+    "archive_bytes": 209010176,
+    "archive_sha256": "ea899108015053d80617de8001e9168895c4e4d8b5d4cb9a8fe2ad1b30a81320",
+    "base_image": "python:3.11-slim@sha256:db20d8506e2f15b6db39b40b6015ca46bae855dec6dd326d462cfe79ae972893",
+    "config_id": "sha256:f925711782b5aa88f144c22dc9777bf394537283ddb8cb3a52939222c41a8252",
+    "manager_image": "local/greenhouse-manager:fresh-c79e0b9bf3f0",
+    "manager_subtree": "e9e4ab3809f505653ab4672fe0f9bc2f2217801b",
+    "platform": "linux/arm64",
+    "purpose": "R9-03 isolated source candidate",
+    "source_head": "c79e0b9bf3f0e4a08bd9121bdc9e6003fb7a587f",
+    "source_tree": "dd1a10921b98aea4930c1d0bca6d5cff9f61bd77",
+    "github_artifact_id": 15931799235,
+    "transport_sha256": "8de5e641fd4b708350ff63c37a47431fc3037952285025ed615cc346c8cb497d"
+  },
+  "host_status": {
+    "github_artifact_id": 15932247644,
+    "version": "0.1.0+gitc79e0b9bf3f0",
+    "transport_sha256": "3b93f9b106a8d9cf04fe6f71a358c5879746d7475d7d26b4925fcd7341340c8e",
+    "deb_sha256": "ac6e87c1d2c5d948d10f53c70311ab75d5f800e2cb9f13d9007d922066231eb0"
+  },
+  "github_build_run": 47519471505,
+  "formal_candidate_frozen": false
+}

@@ -24,6 +24,7 @@
 | `architecture/` | 系统和仓库层面的架构说明。 |
 | `decisions/` | 阶段进入、实现边界和专项决策记录。 |
 | `development/` | 当前研发状态入口及大量阶段性开发档案。 |
+| `test-evidence/` | 仓内结构化测试与实机证据台账（`index.jsonl` 及按需短取证页），替代 PR 评论作为主记录。 |
 | `acceptance/` | 验收结果、manifest、测试证据和归档。 |
 | `status/` | 阶段状态和历史状态记录。 |
 | `integration/` | 集成阶段记录；其中部分内容属于历史冻结证据。 |

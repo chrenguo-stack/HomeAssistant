@@ -2,6 +2,7 @@ name: Public repository safety CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, edited]
   push:
     branches:
       - main
@@ -26,3 +27,17 @@ jobs:
 
       - name: Scan tracked files without echoing matches
         run: python tools/check_public_repository_safety.py
+
+      - name: Validate structured test evidence ledger
+        run: python tools/validate_test_evidence.py
+
+      - name: Enforce PR test evidence gate (Ready PRs)
+        if: github.event_name == 'pull_request'
+        env:
+          PR_IS_DRAFT: ${{ github.event.pull_request.draft }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$PR_BASE_SHA"
+          python tools/check_pr_test_evidence_gate.py --base-sha "$PR_BASE_SHA" --head-sha HEAD
+

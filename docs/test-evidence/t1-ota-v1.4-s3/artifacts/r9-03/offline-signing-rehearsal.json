@@ -1,0 +1,48 @@
+{
+  "business": {
+    "broker": {
+      "archive_sha256": "e20fd5e3abbc9715d82a8f5d3821e746d71ef1b530e3b146053423e8bb133a8c",
+      "archive_size_bytes": 27893760,
+      "component": "broker",
+      "manifest_sha256": "ae80f3d640dfe13a1e12b5ff1f462bfac69272ed423f2cf9175ff67ab08ce807",
+      "release_id": "eb4e0928ca65de0a2e1e9182bda6b1d1d7b090877a7e991fd16fef3289ce7373",
+      "status": "CACHED_COMPONENT_RELEASE_VERIFIED"
+    },
+    "homeassistant": {
+      "archive_sha256": "3c9105d222a280a50fbbf99901e4383e593cb91ed3b9dd67aa39f0e7268a8782",
+      "archive_size_bytes": 832049626,
+      "component": "homeassistant",
+      "manifest_sha256": "ef4bd1d359b2a92bfd7778b49678c9108ccf44fc1ab6c66feff2cbecb2d821df",
+      "release_id": "a0f8d57f8dc23ac45b0449825a9fe3579ab6b1b839d0bcf56f2012cb384efa49",
+      "status": "CACHED_COMPONENT_RELEASE_VERIFIED"
+    },
+    "manager": {
+      "archive_sha256": "ea899108015053d80617de8001e9168895c4e4d8b5d4cb9a8fe2ad1b30a81320",
+      "archive_size_bytes": 209010176,
+      "component": "manager",
+      "manifest_sha256": "c2f73ca428690af70ef25ca179b72e14ed86db491520ca7d88847bd7a6befedd",
+      "release_id": "2c06782b3f6ffaddb0035c533a9d809b301908cf081a1c558382d4d657bc14ef",
+      "status": "CACHED_COMPONENT_RELEASE_VERIFIED"
+    }
+  },
+  "formal_candidate_frozen": false,
+  "negative_cases": {
+    "already_accepted_updater_version": "updater_release_replay_or_downgrade",
+    "invalid_business_signature": "signed_release_signature_invalid",
+    "lower_index_sequence": "signed_release_index_sequence_too_old",
+    "modified_archive": "signed_release_archive_digest_mismatch",
+    "shared_business_and_updater_key": "updater_release_shared_business_key"
+  },
+  "scope": "offline_rehearsal_with_disposable_keys",
+  "status_package_sha256": "ac6e87c1d2c5d948d10f53c70311ab75d5f800e2cb9f13d9007d922066231eb0",
+  "updater": {
+    "artifact_digest_sha256": "a68b2f6a572b8287a07318e18fb69a3633ed70e66528c40bc5d6975aa2820f1b",
+    "artifact_id": 15860198124,
+    "checker_version": "0.1.0",
+    "manifest_sha256": "8e11f3ca011f73062404603991099f766e3eae958fb3274239cafd29f5021c9c",
+    "source_head": "80e45af247bf260c2bd54e51acb7689a93d7bdeb",
+    "status": "PASS",
+    "updater_pyz_sha256": "3f3d275d7e2839fe29d06ce4b69603d2a60339ad0768fce4357cb32d3db8fa05",
+    "updater_version": "0.2.0"
+  }
+}

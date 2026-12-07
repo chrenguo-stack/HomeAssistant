@@ -1,13 +1,1085 @@
+## Current T1 Core Stack OTA authority index — V1.4.1 / S4 (2026-12-07)
+
+R10-02 已完成洁净发布合并分支 `release/n3w-t1-ota-v1-4-1-r10-02-20261207` 整理（剥离 124 个备用机专属文件，修复 2 条 404 PR CI 与 84 workflow 计数，保留状态页为 opt-in），等价 CI 与门禁全绿，待用户在本地 Mac 推分支向正式主仓开 PR。 [R10-02 洁净分支报告](../test-evidence/t1-ota-v1.4-s4/20261207-R10-02-clean-release-branch-prep.md) · [R10-01 审查报告](../test-evidence/t1-ota-v1.4-s4/20261207-R10-01-full-chain-evidence-and-security-audit.md)
+
+R10-01 完成全链证据（337 条 0 错）、安全扫描、2542 项产品回归与确定性双构建审查，检出 5 项合并前 CI/切片/复核债务，停在 `R10-02` 合并授权前。 [R10-01 审查报告](../test-evidence/t1-ota-v1.4-s4/20261207-R10-01-full-chain-evidence-and-security-audit.md) · [R9-06 收口与发布范围](../test-evidence/t1-ota-v1.4-s3/20261207-R9-06-stage-closure-and-release-scope.md)
+
+R9-06 完成 S3 限定范围产品验收收口，交接 S4 / `R10-01`。备用 T1 新底座（修复版固定启动器 + Updater `0.2.0`）已实机完成真实 HA 一键升级 Manager `0.0.6 → 0.0.7`（`R9_05_COMMITTED_HEALTHY`）；单笔事务状态隔离修复（`c4d1ba1`，`KF-175`）已完成源码与 1712 项回归，待 R10 新镜像实机复核；新底座真机断电/回滚/重复点击按方案 A 作为明确边界带入 R10 评审。 [R9-06 收口与发布范围](../test-evidence/t1-ota-v1.4-s3/20261207-R9-06-stage-closure-and-release-scope.md) · [R9-05 验收记录](../test-evidence/t1-ota-v1.4-s3/20261206-R9-05-spare-manager-normal-trial.md)
+
+R9-03 本轮交付范围经用户批准调整。用户在升级前通过 HA 现有入口了解维护影响和操作要求，宿主独立执行并自动恢复，HA 恢复可用后由「系统更新状态」展示真实终态和运行版本。独立「OTA 进程状态页」保留隔离原型记录。本轮冻结门禁以更新后的清单为准。 [R9-03 冻结清单](N3W_T1_OTA_V1_4_1_R9_03_FREEZE_CHECKLIST_20261205.md)
+
+上一批 R9-03 工件已通过离线签名和独立回验，五项错误输入均被拒绝。冻结 Updater 拒绝直接使用仓库参考发布中的历史 Compose 路径和未匹配的运行绑定。正式签名继续以获准的目标机前代、单组件范围、S1 下载通道和受控签名入口为准。 [签名前审计与回验](../test-evidence/t1-ota-v1.4-s3/20261206-R9-03-signing-input-audit.md)
+
+R9-03 早期工作归档了独立状态页宿主包和同轮 Manager 的 ARM64 构建、隔离 TLS 与 systemd 恢复验收。采用维护提示和恢复结果的新 Manager 工件 `15944516210` 已经原生构建。真实 HA 隔离测试在重启后读回同一笔回滚结果及原运行版本。 [维护结果验收](../test-evidence/t1-ota-v1.4-s3/20261206-R9-03-maintenance-journey.md) [原型包验收](../test-evidence/t1-ota-v1.4-s3/20261205-R9-03-status-product-delivery.md)
+
+R9-02 在已确认的重建 Manager A 隔离基线上收口。真实 HA 控件完成原生 A→B，再发起 HA 准备与安装。冻结宿主在隔离夹具内完成故障回退，两个状态入口一致，Manager B 的已接纳发布记录、账本和登记均保留。停在 R9-03 候选冻结前。 [R9-02 收口](../test-evidence/t1-ota-v1.4-s3/20261205-R9-02-confirmed-baseline-host-rollback.md)
+
+R9-02 已按历史源码重建隔离 Manager 前代 A。原生 ARM64 从真实 HA 控件将 A 升级到冻结的 B。随后注入 HA 启动故障并由隔离夹具恢复前代，Manager 的提交账本和新旧登记均保留。历史 A 的工件身份仍缺失，R9-03 候选冻结暂停。 [R9-02 重建补验](../test-evidence/t1-ota-v1.4-s3/20261205-R9-02-rebuilt-manager-predecessor.md)
+
+R9-02 补验取回 Manager 目标 ZIP 原件，并确认 HA ARM64 镜像内容可用。真实 HA 已复验两项输入的准入，原生 ARM64 夹具完成 HA 镜像切换及前代恢复。当时的 Manager A 工件未取回。 [R9-02 补验](../test-evidence/t1-ota-v1.4-s3/20261205-R9-02-exact-input-recovery.md)
+
+R9-02 首轮验证了真实 HA 设备页到 MQTT、Manager、冻结 Updater IPC 和隔离账本的链路，并补齐 HA 恢复标志与原盘提示的回归。 [R9-02 验收与阻塞](../test-evidence/t1-ota-v1.4-s3/20261205-R9-02-isolated-ha-product-acceptance.md)
+
+R9-01 已完成本地源码和协议入口验收。HA 系统更新状态补齐三组件终态、使用原盘恢复和过期快照处理。独立浏览器状态入口通过与冻结 Updater 的真实 HTTP → Unix IPC 联调。产品网络访问与持久运行绑定列入 R9-03。 [R9-01 本地验收](../test-evidence/t1-ota-v1.4-s3/20261205-R9-01-product-entry-and-local-status.md)
+
+UOTA-07 完成 S2 限定范围收口，交接 S3 / R9-01。备用 T1 的首次迁移及冻结 Updater `0.2.0` 签名试运行均已提交，实装与水位一致，业务基线和 IPC 回读均匹配。回退与中断由精确隔离证据覆盖。实机断电、强制回退及生产放行仍待各自验收。 [UOTA-07 收口](../test-evidence/t1-ota-v1.4-s2/20261205-UOTA-07-stage-closure-and-s3-handoff.md) · [备用 T1 签名试运行](../test-evidence/t1-ota-v1.4-s2/20261205-UOTA-06-spare-signed-trial-accepted.md)
+
+UOTA-05 已完成精确候选构建、源码复核、工件回验及适用组件回归。原 Manager 上游 ZIP 缺失，冻结 Pre-U1 已用复算通过的 S1 Manager 切片补验。UOTA-06 先完成 R2 至兼容前代的首次迁移，再验收冻结候选。 [UOTA-05 验收](../test-evidence/t1-ota-v1.4-s2/20261205-UOTA-05-exact-candidate-review.md)
+
+S1-08 完成源码与限定实验室验收。最终候选 `a8fb3516e555` 的冻结 Pre-U1、HA 目标绑定、恢复 ZIP 独立复算、三服务隔离、全新安装载荷和原生 ARM64 三镜像均通过。新恢复包实机、实际断电、现场签名和部署继续各自验收。 [S1 收口](../test-evidence/t1-ota-v1.4-s1/20261204-S1-08-closure-and-S2-handoff.md)
+
+S1-07 已完成当时的独立复核、精确构建、隔离回归和四份 Actions 原始 ZIP 的逐字节复算，验收范围见原件归档。 [候选与证据绑定](../test-evidence/t1-ota-v1.4-s1/20261204-S1-07-exact-candidate-and-lab.md)
+
+S1-06（2026-12-04 出口通过）备用 T1 从真实可信 HTTPS 渠道自动下载、验签并准备 Manager `fresh-051ee767a901`，HA 一次升级后到达 `COMMITTED_HEALTHY`。三组件源码复核、适用 CI 和 HA 绑定 USB 的宿主安全弹出、页面提示、实物拔除均已归档。[真实 HTTPS 与一键终态](../test-evidence/t1-ota-v1.4-s1/20261204-S1-06-manager-https-channel-verification.md) · [三组件复核与 USB 验收](../test-evidence/t1-ota-v1.4-s1/20261203-S1-06-three-component-and-usb-review.md)
+
+- Current accepted stack authority: [t1-core-stack-current.json](../../infra/n3w-t1/production/t1-core-stack-current.json), blob 07ceb3b352f21d925127caa71304cc3b29827fdb; product source 5b32e1ae82104a42f9e4e6907fe44d9172e87615; Manager local/greenhouse-manager:fresh-5b32e1ae8210; Home Assistant local/n3w-homeassistant:2026.10.0-0c73235a; Broker local/n3w-mosquitto:2.1.2-3184566d; live state APPLIED_ACCEPTED (Live upgrade accepted), HEALTHY, COMMITTED. Production authority is unchanged and not aligned to V1.4.1.
+- Historical clean reference: source 24382caae4a1f5d459297f86e8d18f10a848ca64; Manager local/greenhouse-manager:fresh-24382caae4a1; immutable history.
+- Product design authority: [T1 Core Stack OTA V1.4.1](N3W_T1_CORE_STACK_OTA_PRODUCT_ARCHITECTURE_V1.4.1_20261130.md), commit efd9865e34d16a748b079d99735e72054912a9e0, blob 88d1443ca95384d5277a8491c5c7d81af6e94e34. V1.4.1 supersedes V1.4 and V1.2; not merged to main.
+- Archived S2 task-chain authority is S2 plan v1.2, blob `962b4853f5f60d167abc129d8454763ea206ce7b`. [S2 Updater Signed Self-Update Stage Execution Plan](N3W_T1_UPDATER_SIGNED_SELF_UPDATE_S2_STAGE_EXECUTION_PLAN_20261204.md)
+- UOTA-01 design freeze `EV-20261204-047`. The archived S1 v1.44 header is historical. The current S3 sequence follows the roadmap under V1.4.1 §§8 and 9.2.
+- Closed S1 task-chain authority: [S1 Single-Component OTA Stage Execution Plan](N3W_T1_SINGLE_COMPONENT_OTA_V1_4_S1_STAGE_EXECUTION_PLAN_20261130.md), content version 1.44, exact blob fb565e7626a59b7e51f361fdd79d04eed58eae89.
+- UOTA-03 trial arming and three prerequisite checks verified. [Evidence EV-20261204-052](../test-evidence/t1-ota-v1.4-s2/20261204-UOTA-03-trial-arming-constraints.md)
+- UOTA-03 predecessor selection and admission verified. [Evidence EV-20261204-048 and EV-20261204-049](../test-evidence/t1-ota-v1.4-s2/20261204-UOTA-03-independent-predecessor-selection.md)
+- S2 已在 UOTA-07 收口，随后启动 S3 / R9-01。证据分支为 `exec/n3w-t1-uota06-spare-trial-20261205`，集成分支交接指针为 `9c7b5a649469f5f406af9691e1490723db81edbb`。 [S2 收口](../test-evidence/t1-ota-v1.4-s2/20261205-UOTA-07-stage-closure-and-s3-handoff.md)
+- UOTA-04 interruption and compatibility simulation passed. [Evidence EV-20261205-003](../test-evidence/t1-ota-v1.4-s2/20261205-UOTA-04-interruption-and-compatibility.md)
+- UOTA-03 candidate handoff and verified rollback passed. [Evidence EV-20261204-054](../test-evidence/t1-ota-v1.4-s2/20261204-UOTA-03-activation-and-recovery.md)
+- UOTA-02 signed package and local trust passed. [Evidence EV-20261204-046](../test-evidence/t1-ota-v1.4-s2/20261204-UOTA-02-signed-package-and-local-trust.md)
+- UOTA-01 completed the source and lab baseline. [Evidence EV-20261204-044 and EV-20261204-045](../test-evidence/t1-ota-v1.4-s2/20261204-UOTA-01-entry-and-baseline.md)
+- Latest completed S1 task: N3W_T1_CORE_STACK_OTA_V1_4_S1_SINGLE_COMPONENT_CONVERGENCE / S1-08 (scoped source and lab acceptance). S1-01 baseline convergence is complete; S1-02 D1 and D2 are complete. D3 shared contract is committed and has passed local and targeted CI tests. All three product install paths passed local simulated admission checks. S1-02 source-level exit is complete. S1-03 D4, D5 and shared transaction checks passed local simulation and exact Manager and HA target-binding CI. Manager boot and timer recovery and continuous predecessor health checks passed local regression and exact package CI. The S1-04 source exit is complete. During S1-05, Broker distinguishes a rejected PREPARE from failure after INSTALL acceptance. Local regression and exact package CI passed. Broker durable three-value acceptance and offline combination revalidation passed local regression and exact Manager and HA target-binding CI. Broker predecessor health rechecks after rollback passed local regression and exact Manager and HA target-binding CI. Broker passive formal monitoring passed source tests, isolated three-service delivery and probe non-interference, and exact package CI. HA offline INSTALL revalidation and continuous predecessor verification passed local regression and exact package CI. The three S1-05 source exit findings were repaired and passed local regression, exact package CI, and isolated MQTT verification. The [Broker B4 repair and re-review](../test-evidence/t1-ota-v1.4-s1/20261202-S1-05-broker-b4-recovery.md) closed the predecessor and peer image ID verification finding. S1-01 through S1-05 have passed source-level review. S1-06 one-click entry and status display passed isolated checks. The [entry baseline](../test-evidence/t1-ota-v1.4-s1/20261202-S1-06-entry-baseline.md) passed 63 control and 38 host recovery tests. The [host read-only status](N3W_T1_OTA_V1_4_1_S1_06_READ_ONLY_STATUS_CONTRACT.md) now exposes a sanitized three-component view over the existing Unix IPC and an independent host command, with local and exact CI evidence. [Manager and HA Update](../test-evidence/t1-ota-v1.4-s1/20261202-S1-06-manager-ha-read-only-status.md) publish the three-component snapshot with a UTC timestamp on the existing attributes topic. The [archived terminal projection](../test-evidence/t1-ota-v1.4-s1/20261202-S1-06-archived-terminal-status.md) presents independently validated results with status protocol /2. The [bound media presence projection](../test-evidence/t1-ota-v1.4-s1/20261202-S1-06-bound-media-presence.md) reports a timestamped inventory observation with status protocol /3. The [scoped recovery unmount](../test-evidence/t1-ota-v1.4-s1/20261202-S1-06-scoped-recovery-unmount.md) verifies its own mount removal under the transaction lock. The [visible mount observation](../test-evidence/t1-ota-v1.4-s1/20261202-S1-06-bound-media-visible-mounts.md) samples the bound disk and its listed descendants across visible process namespaces. The [HA executor media lock](../test-evidence/t1-ota-v1.4-s1/20261202-S1-06-ha-executor-media-lock.md) rechecks the transaction before install preflight, capacity retry and acceptance retry touch the original media. The [unified host maintenance entry](../test-evidence/t1-ota-v1.4-s1/20261202-S1-06-product-maintenance-entry.md) supports one component per request, and HA exposes a read-only system update sensor. The [S1-06 software exit](../test-evidence/t1-ota-v1.4-s1/20261202-S1-06-software-exit.md) verifies restricted Manager and Broker updates through the existing Host IPC and timer, plus a separately verified whole-device release receipt. See the latest S1-06 status above for live acceptance. See the S1-07 status above. Original S1-01～S1-08 numbering is preserved.
+- S1-06 one-click entry passed isolated verification before exact release binding and live acceptance. [Evidence EV-20261203-002 and EV-20261203-003](../test-evidence/t1-ota-v1.4-s1/20261203-S1-06-one-click-entry.md).
+- S2 implementation branch: `integrate/n3w-t1-updater-self-update-s2-20261204`. Source baseline `a8fb3516e555db58ec5069eae4cac3ad481461e3`, tree `ed02b7e41c34b71d94b53659dcb932226d1bed42`.
+- S1 implementation branch: integrate/n3w-t1-ota-v1-4-s1-clean-successor-20261130, PR #12 OPEN/DRAFT. Final validated head `a8fb3516e555db58ec5069eae4cac3ad481461e3`, tree `ed02b7e41c34b71d94b53659dcb932226d1bed42`. Closure evidence `EV-20261204-041`, `EV-20261204-042` and `EV-20261204-043`. Branch name retains its historical V1.4 label; current architecture and task content are V1.4.1.
+- Validated S1-01 candidate head: 8e6690c5cb55a866925dcc9c0297e7da1d8e9883 / tree 9dc22f2d2f30e53a5175258a4517a8d5a7166eeb. Final archive verification base head: b0a2c17ea914053f30ef87ae5e75a49f0a4be997 / tree 92e5467f99b3dc3b77605cdafbf09567d6f0562f. S1-02 opened from historical source a93987d29254470770949f13c435382611190f48 / tree 7eafb4196b783b1aed9aae6db2707230f00e4560. D3 started at d5a13706937c2afdfb9d3fefbe19ff1e88950b46 / tree b176bda5caf4e767afd327f528cb3856a640d6f5 and its product source is 5075008387c19ab52b0dc4b066800e3906ce4666 / tree 58d1501aacc1cf92d692ea47206a4dc3927df779.
+- Historical source/evidence: HA R8 archive 676985216d6b653ff790d9f1109d0bc48ef15bf2, product source 8bf8a94c071a0db2f6f9f2c12d2f5100b3dadd85; Broker BOTA-09.2 archive bf98149da1c4d7cf997c87525fb76e7859825b15, product source dc64425087557fa3d6c3d9e099aa6ba9b8fa980b; MOTA history f553c174a43f032bed00396e113a0598dc572cc8 is STOPPED_HISTORICAL_ONLY.
+- PR #12 old head a93987d: last recorded CI 23 success, 4 pending, 4 skipped, 0 failure at 2026-11-30T09:01:27Z. Three-check limit reached; do not poll the same SHA again.
+- S1-01 validated candidate head CI: Manager A-to-B 46459920379 PASS; HA target binding 46459920621 PASS with exact-binding job PASS; HA exact-artifact workflow 46459920563 ended success but its exact-artifact job was SKIPPED and is not counted as PASS; Current Authority 46459920443 PASS; Public Repository Safety 46459920556 PASS; Fast Source/Exact Closure 46459920425 PASS; T1 deployment gate 46459920517 PASS.
+- Final archive verification base head b0a2c17: Manager A-to-B 46536225842 PASS; HA target-binding 46536226257 PASS with exact-binding job PASS; HA exact-artifact workflow 46536225908 success but exact-artifact job SKIPPED; Current Authority 46536226090 PASS; Public Repository Safety 46536226045 and later 46536669980 PASS; Fast Source/Exact Closure 46536225986 PASS; T1 deployment gate 46536226265 PASS. Exact job attribution and scope are recorded in EV-20261201-001.
+- Evidence index includes EV-20261126-001, EV-20261130-001～005 and EV-20261201-001. EV-003/004 record the two repaired State Index regressions; EV-005 records the 8e6690c5 candidate-head evidence; EV-20261201-001 corrects the HA exact-artifact job attribution and records S1-01 archive CI. Failed package artifacts from EV-002 remain invalid and must not be reused.
+- S1-02 D1/D2 CI: EV-20261201-002 records the final passes and the skipped HA exact-artifact job. EV-20261201-003 and EV-20261201-004 record intermediate failures.
+- D3 [signed release contract](N3W_T1_OTA_V1_4_1_S1_02_SIGNED_RELEASE_CONTRACT.md) and local verification are recorded by EV-20261201-007 and EV-20261201-008. Manager A-to-B and HA exact-binding passed at CI head 3370116c148cafe7ea844c1670531db00f86af56; see EV-20261201-009.
+- S1-02 product admission source bf590cb1d54bbcaa45862de82c8f9b49267d9c5b / tree 6259c66b190b78bfb638b3b38dbb4c6e5f63108d. EV-20261201-014 records the three offline application paths and fail-closed tests. Exact Manager and HA target-binding CI passed on 9b3abb54aa19ad44a674b9d687d084d10b4d3386; see EV-20261201-015.
+- S1-03 D4 source b2b858ecc7dd33464b4a8b9792aa56d08362526f / tree c5c8cca2a771df2df36c8631f661c3465c5b42f1, local evidence EV-20261201-016.
+- S1-03 D5 Broker live startup permit is recorded in EV-20261201-017.
+- S1-03 unified transaction source 9a89256acc8f22d71868c609b155501255ce1162 / tree dd4df9b64a13e135abd07c176af7b233b1e7e45e; EV-20261201-020 records the local regression. EV-20261201-018 and EV-20261201-019 record intermediate fixture failures.
+- S1-03 exact CI at 7f8071bb30ee5a5753f2ff07cebcb2509b686827 passed Manager A-to-B 46603214342 and HA target-binding 46603214359; see EV-20261201-021.
+- S1-04 Manager data scope source 573e71ac688093520fd000fa7b209e92ab304ddd / tree 0811b704ab474dfebfa73fa41c92be73f125bf2d; EV-20261201-022 records local checks. EV-20261201-024 binds exact package CI to ffe7c71dc7c089c7ddf54028fae9157f2df386a9.
+- EV-20261201-023 records the synthetic round trip using the existing backup transport. Manager quiesced backup and restore source 949e41267c9423bb58c298d14b28ad3d3ddad42f / tree f8c8ff08de6f8997f6732ac932a06c4afbe19873. EV-20261201-025 records the intermediate HA simulation compatibility failure. EV-20261201-026 records the local checkpoint. EV-20261201-027 binds exact package CI to 76960bed8a1d1bbf7597b108cffa941ca3d931da.
+- S1-04 boot and timer recovery source 62436b85edf59444712b4a4e73381a99fc2c7bd2 / tree 5ebdcb690cc6137d5f682a42f6ae35564c9dc2af; EV-20261201-028 records local verification. EV-20261201-029 binds exact package CI to 4c1067203b68437db5e3180f5f717647ae007b4c.
+- S1-05 Broker PREPARE source f09f8e1aec251f1f91208f83f1796dd5acc3864f / tree f346b55bb66cb53dede92cf3cd33c96780f1f85b; EV-20261201-030 records local verification. EV-20261201-031 binds exact package CI to 983583df1d5933c1803f612c2cb7ec2f7ecc63c1.
+- S1-05 Broker acceptance and combination source 7a90a046b2260e81ec3140f42c37d9cbcec3f747 / tree 5566b5f339ad1ecd0710ab596e009c7581f64eb9; EV-20261201-032 records local verification. EV-20261201-033 binds exact package CI to 98128090b65c8c838cebae25a85bb6ddee713936.
+- S1-05 Broker predecessor verification source dadbeedb10f4cc32ae0a689dbef624dce20036b9 / tree f9864248924f2c2ab1999b16f740014660dbd7ec; EV-20261201-034 records local verification. EV-20261201-035 binds exact package CI to faec745e2d587c007030197121d347b652d9db8c.
+- S1-05 Broker formal MQTT source 58c91a92476499850a75c9194774ddb699faf76d / tree 52766f6c1467b5bfd31758375235c65cabd0b3c6; EV-20261201-036 and EV-20261201-037 record local outcomes. EV-20261201-038 binds isolated runtime and package CI to a581c530810d34c48d016ad385a31782e34c0b8d.
+- S1-05 HA offline INSTALL and predecessor verification source 4e03b72598009ba2646306fea5698c19133ba6c6 / tree 18dbbba7d77f96cd5fe10444ff6ab5f96cb7b4c3; EV-20261201-039 records local verification. EV-20261201-040 binds exact package CI to 9e2dd5abb51ec8e2f15a4c833d461f2f73aca26e.
+- The initial S1-05 exit review recorded three findings at 5b43ef02871a884fc7b945d0eb9bbf2b84ac6091 in EV-20261201-041.
+- Remediation source 7b5ed80b5ec7017610de840bdeeccf68bd8c8515 / tree 46b32eeda0a60a5b6ccc0fc03a433a71cf843ba1; EV-20261202-001 records local verification. EV-20261202-002 binds exact package and isolated MQTT CI to 00524d56062bef4f71ba217a29676849913712d9.
+- EV-20261202-003 records the prior scoped S1-05 source exit PASS. The [resume review](../test-evidence/t1-ota-v1.4-s1/20261202-S1-01-to-S1-05-resume-review.md) adds EV-20261202-004 through EV-20261202-008. The [Broker B4 repair](../test-evidence/t1-ota-v1.4-s1/20261202-S1-05-broker-b4-recovery.md) closed EV-20261202-008. EV-20261202-009, EV-20261202-010, and EV-20261202-011 record source regression, exact CI, and the passing S1-05 re-review.
+- [S1-06 entry baseline](../test-evidence/t1-ota-v1.4-s1/20261202-S1-06-entry-baseline.md) is EV-20261202-012, bound to the historical S1-05 closure head f953cf4.
+- [S1-06 host read-only status](../test-evidence/t1-ota-v1.4-s1/20261202-S1-06-host-read-only-status.md) is bound to source 1e7d65daf and CI 0c438ec50 by EV-20261202-015 and EV-20261202-016.
+- [S1-06 Manager and HA Update read-only status](../test-evidence/t1-ota-v1.4-s1/20261202-S1-06-manager-ha-read-only-status.md) is bound to source b584ccf6f and CI 6cb7cd97e by EV-20261202-017 and EV-20261202-018.
+- [S1-06 archived terminal status](../test-evidence/t1-ota-v1.4-s1/20261202-S1-06-archived-terminal-status.md) is bound to source c007284f9 and CI 1bb67fb72 by EV-20261202-019 and EV-20261202-020.
+- [S1-06 bound media presence](../test-evidence/t1-ota-v1.4-s1/20261202-S1-06-bound-media-presence.md) is bound to source e0ed40a9a and CI 99dfcc6d3 by EV-20261202-021 and EV-20261202-022.
+- [S1-06 scoped recovery unmount and safe-eject stop](../test-evidence/t1-ota-v1.4-s1/20261202-S1-06-scoped-recovery-unmount.md) is bound to source c690d3237 and CI cd6746e37 by EV-20261202-023 through EV-20261202-025.
+- [S1-06 visible mounts of bound media](../test-evidence/t1-ota-v1.4-s1/20261202-S1-06-bound-media-visible-mounts.md) is bound to source 63049cc94 and CI e0e8e79f7 by EV-20261202-026 and EV-20261202-027.
+- [S1-06 HA executor media lock](../test-evidence/t1-ota-v1.4-s1/20261202-S1-06-ha-executor-media-lock.md) is bound to source 5169ab487 and CI 7aeb196fd by EV-20261202-028 and EV-20261202-029.
+- [S1-06 product maintenance and software exit review](../test-evidence/t1-ota-v1.4-s1/20261202-S1-06-product-maintenance-entry.md) is bound to source 849bb16f7 and CI a22459219 by EV-20261202-030 through EV-20261202-032.
+- [S1-06 software exit](../test-evidence/t1-ota-v1.4-s1/20261202-S1-06-software-exit.md) is bound to source and CI `b5b9c7672` by EV-20261202-033 through EV-20261202-035. This record covers the earlier software exit.
+- Historical D3 resume snapshot: [N3W_T1_OTA_V1_4_1_S1_02_D3_MINI_HANDOFF_20261201.md](N3W_T1_OTA_V1_4_1_S1_02_D3_MINI_HANDOFF_20261201.md), blob 38c9703d1b7778eefec2c5405aa037c3a0e6fb1b.
+- Historical S1-01 handoff: [N3W_T1_OTA_V1_4_1_S1_01_MINI_HANDOFF_20261130.md](N3W_T1_OTA_V1_4_1_S1_01_MINI_HANDOFF_20261130.md), blob 9019f0c9ead86cefa0ee894cda130320e32ac0b3.
+- [V1.4.1 component gap audit](https://github.com/chrenguo-stack/HomeAssistant_Anti/blob/dacd9adad33a1f150b0caa2816af1e07a204d509/docs/development/N3W_T1_V1_4_1_COMPONENT_IMPLEMENTATION_GAP_AUDIT_20261130.md) and [independent review/task plan](https://github.com/chrenguo-stack/HomeAssistant_Anti/blob/1c872e0794f7af65420d79477da090c7af61271c/docs/development/N3W_T1_V1_4_1_COMPONENT_AUDIT_REVIEW_AND_TASK_PLAN_20261130.md) remain fixed review inputs.
+- PR #8/#10/#13 remain OPEN/DRAFT historical or superseded pointers. PR #14 is explicitly SUPERSEDED / HISTORICAL ONLY by PR #12 V1.4.1 S1; it remains OPEN/DRAFT only for traceability and is not an active task entry. PR #12 is the only active implementation branch. No merge authority is implied.
+- GitHub is the durable engineering workspace. A local Mac clone is not a prerequisite for remote Git review or GitHub Actions CI. No T1/board/USB/runtime/deployment access occurred.
+
+## Historical Broker branch records preserved verbatim except active-state labeling
+
+### Historical snapshot 2026-11-29 — BOTA-09.2 scoped lab acceptance CLOSED_PASS; exact startup recovery PASS
+
+At Broker archive head this was the active follow-up; it is retained as historical evidence under the V1.4 S1 authority above. BOTA-08 physical evidence remains valid for its tested source and scenarios; BOTA-09.1 lightweight revalidation found a startup dispatch gap. No production authority has changed.
+
+```text
+CURRENT_STATE=BOTA092_CLOSED_PASS_SCOPED_LAB
+ACTIVE_STAGE_ID=N3W_T1_CORE_STACK_OTA_V1_3_BROKER_OTA
+STAGE_STATUS=FOLLOWUP_CLOSED_PASS_SCOPED_LAB
+CURRENT_TASK_ID=BOTA-09.2
+CURRENT_SUBTASK=S7_CLOSED_PASS_SCOPED_LAB
+NEXT_TASK_ID=STOP_BEFORE_SEPARATELY_AUTHORIZED_DOWNSTREAM
+NEXT_TASK_BLOCKED=true
+TARGET_REPOSITORY=chrenguo-stack/HomeAssistant_Anti
+BRANCH=feat/t1-broker-ota-v1-3-20261127
+MASTER_TASK_DOCUMENT=docs/development/N3W_T1_BROKER_OTA_V1_3_STAGE_EXECUTION_PLAN_20261127.md
+BOTA091_LIVE_REVERIFY=COMPLETED_WITH_OPEN_FINDING
+BOTA091_ARCHIVE_HEAD=01a3191ef1b2ba5f461fadbf5cb13b8ca986677a
+BOTA092_RED_HEAD=f860da6821398647670a7fc928044c61a0086bcb
+BOTA092_PRODUCT_SOURCE_HEAD=dc64425087557fa3d6c3d9e099aa6ba9b8fa980b
+BOTA092_BOOT_HEALTH_RED_HEAD=055105d7cfee7d455e144bd059260eb85b17cbfd
+BOTA092_BOOT_HEALTH_LOCAL_VALIDATION=PASS_OPERATOR_REPORTED
+BOTA092_SOURCE_REPAIR=COMMITTED
+BOTA092_PREVIOUS_REGRESSION_TESTS=PASS_459_2_SKIP_1_DESELECTED
+BOTA092_REGRESSION_TESTS=PASS_471_2_SKIP_1_DESELECTED
+BOTA092_LOCAL_CI=PASS_APPLICABLE_SCOPE
+BOTA092_EXACT_CANDIDATE=PASS
+BOTA092_CANDIDATE_PYZ_SHA256=b314e96c91742e3524ed5fe322722bab0014ef0fdbbc691fb1287c81ecd42733
+BOTA092_CANDIDATE_PYZ_SIZE=631412
+BOTA092_CANDIDATE_MANIFEST_SHA256=5617fdc1cf4a9ee7d14968b07a82a0a86da8dce686e16398e2120407d5d99801
+BOTA092_PREVIOUS_PYZ_SHA256=b04760b7e4b876d12d52180e23e89077eddeb74542ede80303e150c1feb19333
+BOTA092_PREVIOUS_PYZ_SIZE=630958
+BOTA092_PREVIOUS_MANIFEST_SHA256=7592e71a884d2b408b8d497c57aa5fcb064c0c8194efa4f4cd8f5a99dedbebe6
+BOTA092_FULL_ACCEPTANCE=CLOSED_PASS_SCOPED_LAB
+PRODUCTION_RELEASE_ACCEPTANCE=NOT_ESTABLISHED
+SPARE_T1_LAST_OBSERVED_HEALTH=APPLICATION_STACK_HEALTH_PASS_STARTUP_DIRECT_RECOVERY
+SPARE_T1_OS_WIDE_HEALTH=NOT_REMEASURED
+SPARE_T1_LIVE_SOURCE_HEAD=dc64425087557fa3d6c3d9e099aa6ba9b8fa980b
+SPARE_T1_LIVE_PYZ_SHA256=b314e96c91742e3524ed5fe322722bab0014ef0fdbbc691fb1287c81ecd42733
+SPARE_T1_LAST_RECORDED_BOOT_ID=e0c7eff4-345f-4576-b520-071138b9c330
+SPARE_T1_BROKER_TERMINAL_SHA256=886e8e72691eb47af1fd9d1d1c125613a92076c0b46f43da7944355a8060fb14
+SPARE_T1_HA_LEDGER_RESTORED=true
+LOCAL_ENV=MACPORTS_COLIMA_UBUNTU_24_04_AMD64_PYTHON_3_12_3
+LOCAL_NATIVE_DEPENDENCIES=OPERATOR_REPORTED_PASS
+DOCKER_HUB_PULL=BLOCKED_NETWORK
+NATIVE_VALIDATION_ENTRY=EXECUTED_WITH_ENVIRONMENT_CORRECTION_PASS
+GITHUB_WORKFLOW_STATUS=DEFERRED_NOT_PASS
+S5_VALIDATION_ROUTE=LOCAL_EQUIVALENT_SCOPED_LAB
+NEXT_ACTION=STOP_FOLLOWUP_CLOSED_SEPARATE_AUTH_REQUIRED_FOR_DOWNSTREAM
+S5_READONLY_AUTHORIZED_AND_COMPLETED=true
+S5_READONLY_BASELINE=PASS_COLLECTED_SCOPE
+S5_PREDECESSOR_MANIFEST_MATCH=PASS_13_OF_13
+S5_CANDIDATE_CHANGED_PAYLOAD_COUNT=1
+S5_DEPLOYMENT_AUTHORIZED_AND_COMPLETED=true
+S5_DEPLOYMENT=PASS_OPERATOR_REPORTED_SCOPED
+S5_ATTEMPT01=STOP_BEFORE_REPLACE
+S5_ATTEMPT02=PASS
+S5_T1_MUTATION=true
+S6_ATTEMPT01_AUTHORIZED_AND_EXECUTED=true
+S6_ATTEMPT01=NOT_PASS_STARTUP_FAILED_RETRY_PASS
+S5_SUPPLEMENTAL_REDEPLOY_AUTHORIZED_AND_COMPLETED=true
+S5_SUPPLEMENTAL_REDEPLOY=PASS
+S6_ATTEMPT02_AUTHORIZED_AND_COMPLETED=true
+S6_ATTEMPT02=PASS_STARTUP_DIRECT_RECOVERY
+S7=CLOSED_PASS_SCOPED_LAB
+S6_FURTHER_LIVE_AUTHORIZED=false
+T1_ACCESS_AUTHORIZED=false
+S4_EVIDENCE_CLOSURE=PASS_OPERATOR_REPORTED_LOG_BINDINGS
+FURTHER_T1_MUTATION_AUTHORIZED=false
+MERGE=false
+RELEASE=false
+PRODUCTION_ROLLOUT=false
+```
+
+- Progress: `docs/development/N3W_T1_BROKER_OTA_V1_3_BOTA092_STARTUP_DISPATCH_REPAIR_PROGRESS_20261129.md`
+- Native local execution entry: `docs/development/N3W_T1_BOTA092_NATIVE_LINUX_VALIDATION_ENTRY_20261129.md`
+- S4 result and evidence: `docs/development/N3W_T1_BOTA092_NATIVE_LINUX_VALIDATION_PASS_CANDIDATE_BINDING_20261129.md` (459 pytest passes, 9 unittest passes, 0 failures; 2 skips and 1 deselection recorded). GitHub CI and skipped checks remain unverified and deferred per scoped lab admission; S5 exact candidate now deployed.
+- Next: BOTA-09.2 follow-up closed; stop before separately authorized downstream work. Current user boundary requires explicit authorization before any T1 access; writes and reboot need separate bounded authorization.
+- Current local Mac is Intel, upgraded to macOS 15; Homebrew installer rejected Intel, MacPorts and Colima are installed. Docker daemon works, but remote Docker Hub downloads timed out or TLS failed. Use existing native Colima Python environment and native Linux filesystem, not a Python container. A skipped/external-env test is not a pass; full CI/Docker integration remains separate.
+- S5 read-only evidence: `docs/development/N3W_T1_BOTA092_S5_READONLY_BASELINE_EVIDENCE_20261129.md`. Live 13/13 predecessor payloads match; candidate differs only in PYZ. No T1 mutation, fresh authenticated MQTT/guard tests not performed. Historical read-only baseline, followed by separately authorized S5 deployment PASS under local route; remote CI deferred, not passed. No product source modification in this alignment.
+
+- User-approved local route restoration: `docs/development/N3W_T1_BOTA092_LOCAL_VALIDATION_ROUTE_RESTORATION_20261129.md`. Three external-input tests reviewed and deferred, not passed. PR #7 remains draft; remote migration and merge conflict debt retained before merge/release. S5.4–S5.5 completed with explicit write/rollback authorization; S6 separate.
+
+- S5 deployment closure: `docs/development/N3W_T1_BOTA092_S5_DEPLOYMENT_CLOSURE_20261129.md`. Attempt 02 exact digest, three guards before/after, both existing authenticated MQTT session log checks, unchanged 12 payloads/terminal ledgers/DynSec/containers and OTA control restoration PASS. Private predecessor backup retained. No fresh CONNECT, no separately printed new boot ID or HTTP status; active recovery remains unproven. No further T1 access authorized.
+
+- S6 attempt 01: actual B7 SIGKILL and reboot, startup dispatch and guarded activation PASS, startup completion FAIL; first retry also failed, second retry completed B10B at boot monotonic 207.686 s; application HEALTHY, DynSec and HA/Manager ledgers intact. See `docs/development/N3W_T1_BOTA092_S6_BOOT_HEALTH_GATE_FINDING_20261129.md`. Both failures preceded global boot completion; structural boot-state gate defect identified, exact historical error code not proven. New test-only head 055105d7cfee7d455e144bd059260eb85b17cbfd; new repair source dc64425087557fa3d6c3d9e099aa6ba9b8fa980b scopes systemd starting allowance to Broker recovery dispatch; preserves all component checks and strict normal admission. The original repair-pending state is superseded by the local validation closure below. Old S4/S5 evidence is historical and valid for deployed bd16b73e only. No new live write/reboot authorized; S7 blocked.
+
+- Boot-health repair native validation and exact binding: `docs/development/N3W_T1_BOTA092_BOOT_HEALTH_LOCAL_VALIDATION_PASS_20261129.md`. RED expected 6 failures, 6 passes; focused 26 passed; full applicable 471 passed, 2 skipped, 1 deselected, zero failures; tools unittest 9 passed; safety and deterministic 13-file bundle verified, only PYZ changes. Candidate SHA256 b314e96c91742e3524ed5fe322722bab0014ef0fdbbc691fb1287c81ecd42733 (631412 bytes), manifest 5617fdc1cf4a9ee7d14968b07a82a0a86da8dce686e16398e2120407d5d99801. Operator reported evidence. Local scope PASS; prior deferred tests and remote CI debt remain. Deployment/reboot require new bounded authorization, S7 blocked.
+
+- Final scoped S6/S7 closure: `docs/development/N3W_T1_BOTA092_S6_ATTEMPT02_AND_S7_FINAL_CLOSURE_20261129.md`. User authorized exact redeployment and B7 reboot. Redeploy PASS; only PYZ changed to b314e96c91742e3524ed5fe322722bab0014ef0fdbbc691fb1287c81ecd42733. Changed boot e0c7eff4-345f-4576-b520-071138b9c330, tx ddec1ccc42d53c42f38867c43c513a6d96925885309108ec4a53f2d8baf9997e; startup ConditionResult=yes, exit 0/success, BROKER_ROLLED_BACK, retry status empty. Terminal SHA 886e8e72691eb47af1fd9d1d1c125613a92076c0b46f43da7944355a8060fb14; Broker data/stack health/guards/HA restoration/terminal immutability PASS. Operator-reported final collection; no raw attempt02 prepare stdout, no new OS-wide health observation. S7 scoped lab acceptance closed; remote CI and external-input checks remain deferred, HA hardening physical follow-up and cross-lineage packaging remain open before affected release/merge. No downstream authorization.
+
+## Current pointer
+
+Repository production authority remains distinct from the spare-T1 R8 validation runtime.
+
+```text
+PRODUCTION_AUTHORITY=infra/n3w-t1/production/t1-core-stack-current.json
+CURRENT_REPOSITORY_PRODUCT_SOURCE_HEAD=5b32e1ae82104a42f9e4e6907fe44d9172e87615
+CURRENT_REPOSITORY_MANAGER=local/greenhouse-manager:fresh-5b32e1ae8210
+CURRENT_REPOSITORY_HOMEASSISTANT=local/n3w-homeassistant:2026.10.0-0c73235a
+CURRENT_REPOSITORY_BROKER=local/n3w-mosquitto:2.1.2-3184566d
+LIVE_DEPLOYMENT_STATE=APPLIED_ACCEPTED
+HISTORICAL_CLEAN_REFERENCE_SOURCE_HEAD=24382caae4a1f5d459297f86e8d18f10a848ca64
+HISTORICAL_CLEAN_REFERENCE_MANAGER=local/greenhouse-manager:fresh-24382caae4a1
+```
+
+Live upgrade accepted for the production authority above; this is not the spare-T1 R8 runtime.
+
+### 2026-11-27 — R8V13-13 & R8V13-14 CLOSED_PASS: All 5 interruption/reboot boundaries PASS, KF-159 GUARDED, and R8 V1.3 physical acceptance CLOSED (PASS)
+
+```text
+CURRENT_STATE=R8V13_13_AND_14_CLOSED_PASS_STAGE_CLOSED
+TARGET_REPOSITORY=chrenguo-stack/HomeAssistant_Anti
+BRANCH=fix/r8v13-07-u11-pending-acceptance-reentry-20261126
+MASTER_TASK_DOCUMENT=docs/development/templates/STAGE_EXECUTION_PLAN_TEMPLATE.md
+MASTER_TASK_DOCUMENT_SHA=8b2efd66205e453a06bc365182777671c5579d48
+ACTIVE_STAGE_ID=N3W_T1_CORE_STACK_OTA_V1_3_R8_PHYSICAL_ACCEPTANCE
+STAGE_STATUS=CLOSED
+CURRENT_TASK_ID=STAGE_CLOSED
+NEXT_TASK_ID=STAGE_CLOSED_OR_R9_PRODUCT_ACCEPTANCE
+NEXT_TASK_BLOCKED=false
+
+R8V13_13_STATUS=PASS
+R8V13_13_CLOSURE_DOC=docs/development/N3W_T1_OTA_V1_3_R8V13_13_INTERRUPTION_AND_REBOOT_CLOSURE_20261127.md
+R8V13_14_STATUS=PASS
+R8V13_14_CLOSURE_DOC=docs/development/N3W_T1_OTA_V1_3_R8V13_14_FINAL_ACCEPTANCE_CLOSURE_20261127.md
+FINAL_ACCEPTANCE_VERDICT=PASS
+STAGE_EXIT_CRITERIA_MET=8/8
+KF_159_SOURCE_REPAIR_HEAD=8bf8a94c071a0db2f6f9f2c12d2f5100b3dadd85
+KF_159_STATUS=GUARDED
+LIVE_RECOVERY_PYZ_SHA256=a9339b217b72d537d5895cc90c06fe0a8fe6f40476abf790ae5e174cbe1c8e15
+TX_E1_TERMINAL_FILE_SHA256=a08806386e09687c7d81fb3130d84b0221aae63f3e347a52878ae772beffe046
+TX_E2_TERMINAL_FILE_SHA256=b7737f51bcd5ac6adb044a39384a14e3413f0f2a2e8b4eb0edb854072a10049e
+TX_E3_TERMINAL_FILE_SHA256=c7554758f11088e39c0d019faaf36eb5c263e0226d324d6b35836daacfb31fa1
+TX_E4_ID=6d0f36d1dfa8584477f2046bad5cb3ccf5458fea75b27da34a49c71e3758f102
+TX_E4_TERMINAL_FILE_SHA256=f99faf6ddf1858649ed52cb5b9a940a691001487fe4b56681cd5b02daa2ba2ba
+TX_E4_INODE_CHAIN=pre:92|pub:32|final:32
+HA_RUNNING_REF=local/n3w-homeassistant:2026.10.4-5881590f
+TARGET_2026_10_0_STATUS=NOT_FOUND
+NEW_LIVE_LAUNCH_SHA256=fde7b0a0fa8e67eb263c371752276f507328b00b817fbe151217cf693346afb0
+PROTECTED_DATA_COMPARE=PASS
+FINAL_SELF_TEST_SHA256=7f9037be027e1665f81487deb0fad64d1466183c22369b8033ae507b93881984
+BOOT_GUARD_CHECK=PASS
+USB_AVAILABLE_BYTES_AFTER=5194285056
+ROOT_AVAILABLE_BYTES_AFTER=4671590400
+UNARCHIVED_CRITICAL_RESULT_COUNT=0
+GITHUB_STATE_ALIGNED=true
+NEXT_ACTION=STOP_R8_CLOSED_SEPARATE_AUTH_REQUIRED_FOR_CI_ARTIFACT_R9_BROKER_MERGE_RELEASE_PRODUCTION
+```
+
+`R8V13-13` and `R8V13-14` are both **CLOSED_PASS** (`KF-155`–`KF-159` all `GUARDED`, stage `N3W_T1_CORE_STACK_OTA_V1_3_R8_PHYSICAL_ACCEPTANCE` **CLOSED / PASS 8/8**). Spare T1 is healthy on exact `2026.10.4-5881590f` (`ha-recovery.pyz=a9339b21...`, `INODE=32`, `SELF_TEST=7f9037be...`, `4.84 GiB` USB free, `4.35 GiB` `/` free).
+
+### 2026-11-27 — R8V13-11 & R8V13-12 CLOSED_PASS: Recovery/fault-injection (Tx D1 + Tx D2) & full destructive-boundary U13B rollback PASS; stop before R8V13-13
+
+```text
+CURRENT_STATE=R8V13_11_AND_12_CLOSED_PASS_STOP_BEFORE_R8V13_13_AUTHORIZATION
+TARGET_REPOSITORY=chrenguo-stack/HomeAssistant_Anti
+BRANCH=fix/r8v13-07-u11-pending-acceptance-reentry-20261126
+MASTER_TASK_DOCUMENT=docs/development/templates/STAGE_EXECUTION_PLAN_TEMPLATE.md
+MASTER_TASK_DOCUMENT_SHA=bfc2f02a47dc2294c891d834cc7e4e6c36f5a1d7
+ACTIVE_STAGE_ID=N3W_T1_CORE_STACK_OTA_V1_3_R8_PHYSICAL_ACCEPTANCE
+CURRENT_TASK_ID=R8V13-13
+NEXT_TASK_ID=R8V13-14
+NEXT_TASK_BLOCKED=false
+
+R8V13_11_STATUS=PASS
+R8V13_11_CLOSURE_DOC=docs/development/N3W_T1_OTA_V1_3_R8V13_11_FAULT_INJECTION_AND_RECOVERY_CLOSURE_20261126.md
+R8V13_12_STATUS=PASS
+R8V13_12_CLOSURE_DOC=docs/development/N3W_T1_OTA_V1_3_R8V13_12_FULL_U13B_ROLLBACK_CLOSURE_20261126.md
+LIVE_RECOVERY_PYZ_SHA256=26afb32ebc02d929818f2263d7b624f294c892692913f2de8cf732980911d3dd
+TX_D1_ID=43dac75536acb22e482129766b777119f25e7a1a33523dde64360864f6692f72
+TX_D1_TERMINAL_FILE_SHA256=ba333090033152052fc6d723ccf3bd99b1e7f9bf6436310087f9cdf49b17ac1c
+TX_D2_ID=ce8133db68c57058166e84983dca53b21cd7842f5b5f8fc380bacfd5349106e2
+TX_D2_TERMINAL_FILE_SHA256=f78fdb0c59b019657ce7c54fd4f6cdfb03a76ec63e3e789f9ae0a7b7e3c96ec2
+TX_D2_STATUS=ROLLED_BACK
+TX_D2_PHASE=U13B_ROLLED_BACK
+TX_D2_FAILURE_CODE=ha_usb_target_acceptance_evidence_unavailable
+TX_D2_INODE_EXCHANGE=orig:73|staged:92|live:92
+HA_RUNNING_REF=local/n3w-homeassistant:2026.10.0-0c73235a
+TARGET_2026_10_4_STATUS=NOT_FOUND
+NORMALIZED_LAUNCH_SHA256=6df314ff886a9960c1ee9c52928391d4d36cc288242425bccb16ad1c00c8209d
+NEW_LIVE_LAUNCH_SHA256=fd2122b06198ddefb4641b07fac7e06289a46bed9fc24f2aaf0419395ba6958c
+CANARY_ABSENT=true
+PROTECTED_DATA_COMPARE=PASS
+FINAL_SELF_TEST_SHA256=8dab783df5871289819680021daade4a72994df4771187f395dd3762479d84e4
+IPC_FINAL_PHASE=ROLLED_BACK
+IPC_SOCKET_STATE=active
+BOOT_GUARD_CHECK=PASS
+USB_AVAILABLE_BYTES_AFTER=13376274432
+ROOT_AVAILABLE_BYTES_AFTER=4677107712
+UNARCHIVED_CRITICAL_RESULT_COUNT=0
+GITHUB_STATE_ALIGNED=true
+R8V13_13_AUTO_ADVANCE=false
+NEXT_ACTION=STOP_BEFORE_R8V13_13_INTERRUPTION_RESUME_DESIGN_AND_AUTHORIZATION
+```
+
+`R8V13-11` and `R8V13-12` are both **CLOSED_PASS** (`Tx D1` `ba333090...` + `Tx D2` `f78fdb0c...`, zero product code changes, HA healthy on exact `2026.10.0-0c73235a`, new post-exchange live `launch_sha256=fd2122b0...`, `2026.10.4 NOT_FOUND`, `CANARY_ABSENT=true`, `PROTECTED_DATA_COMPARE=PASS`, `12.46 GiB` USB free, `4.36 GiB` `/` free). Execution stops before `R8V13-13`.
+
+### 2026-11-26 — R8V13-10 CLOSED_PASS: All 6 V1.3 dynamic capacity fault-injection scenarios PASS & KF-158 GUARDED; stop before R8V13-11
+
+```text
+CURRENT_STATE=R8V13_10_CLOSED_PASS_STOP_BEFORE_R8V13_11_AUTHORIZATION
+TARGET_REPOSITORY=chrenguo-stack/HomeAssistant_Anti
+BRANCH=fix/r8v13-07-u11-pending-acceptance-reentry-20261126
+MASTER_TASK_DOCUMENT=docs/development/templates/STAGE_EXECUTION_PLAN_TEMPLATE.md
+MASTER_TASK_DOCUMENT_SHA=71793bd425d2f37304a1053cb3ab7a1eef9f7164
+ACTIVE_STAGE_ID=N3W_T1_CORE_STACK_OTA_V1_3_R8_PHYSICAL_ACCEPTANCE
+CURRENT_TASK_ID=R8V13-11
+NEXT_TASK_ID=R8V13-12
+NEXT_TASK_BLOCKED=false
+
+R8V13_10_STATUS=PASS
+R8V13_10_CLOSURE_DOC=docs/development/N3W_T1_OTA_V1_3_R8V13_10_DYNAMIC_CAPACITY_FAULT_INJECTION_CLOSURE_20261126.md
+LIVE_RECOVERY_PYZ_SHA256=26afb32ebc02d929818f2263d7b624f294c892692913f2de8cf732980911d3dd
+TX_C3_TERMINAL_FILE_SHA256=97d484b88d5c5c44f10b6f0e894daf444aef1d5b148d12bbcffc39342305ab45
+TX_C4_ID=e32c73efe2d8cba2f4339b552eedbfa1a3d0592a0eb21a8e1a4565b139598a86
+TX_C4_TERMINAL_FILE_SHA256=49bad2b25fea9368feb47ced862156916adb326d401de37ddbe5cc644f4c855d
+TX_C4_STATUS=ROLLED_BACK
+TX_C4_FAILURE_CODE=ha_usb_install_materials_unavailable
+TX_C4_PRE_CUTOVER_RESTORED=true
+HA_RUNNING_REF=local/n3w-homeassistant:2026.10.0-0c73235a
+FINAL_LAUNCH_SHA256=6df314ff886a9960c1ee9c52928391d4d36cc288242425bccb16ad1c00c8209d
+FINAL_SELF_TEST_SHA256=a33018658ec00b45b22beb93a802acad1d70f21700ba7552c150548cc440343d
+BOOT_GUARD_CHECK=PASS
+BALLOONS_ABSENT=true
+USB_AVAILABLE_BYTES_AFTER=297136128
+ROOT_AVAILABLE_BYTES_AFTER=4681990144
+KF_158_STATUS=GUARDED
+UNARCHIVED_CRITICAL_RESULT_COUNT=0
+GITHUB_STATE_ALIGNED=true
+R8V13_11_AUTO_ADVANCE=false
+NEXT_ACTION=STOP_BEFORE_R8V13_11_FAULT_INJECTION_AND_USB_SPACE_DECISION
+```
+
+`R8V13-10` is **CLOSED_PASS** and `KF-158` is **`GUARDED`** (`ha-recovery.pyz=26afb32e...`, HA healthy on exact `2026.10.0-0c73235a`, all balloons removed, 8 historical USB dirs intact, `283 MiB` USB free, `4.36 GiB` `/` free). Execution stops before `R8V13-11`.
+
+### 2026-11-26 — R8V13-09 CLOSED_PASS: Transaction B Attempt 02 reached U13A_COMMITTED (1470s, KF-156/157 GUARDED); stop before R8V13-10
+
+```text
+CURRENT_STATE=R8V13_09_CLOSED_PASS_STOP_BEFORE_R8V13_10_AUTHORIZATION
+TARGET_REPOSITORY=chrenguo-stack/HomeAssistant_Anti
+BRANCH=fix/r8v13-07-u11-pending-acceptance-reentry-20261126
+MASTER_TASK_DOCUMENT=docs/development/templates/STAGE_EXECUTION_PLAN_TEMPLATE.md
+MASTER_TASK_DOCUMENT_SHA=f9a1bf1fe3c0351dff952df119e0323fae820d86
+ACTIVE_STAGE_ID=N3W_T1_CORE_STACK_OTA_V1_3_R8_PHYSICAL_ACCEPTANCE
+CURRENT_TASK_ID=R8V13-10
+NEXT_TASK_ID=R8V13-11
+NEXT_TASK_BLOCKED=false
+
+R8V13_09_STATUS=PASS
+R8V13_09_CLOSURE_DOC=docs/development/N3W_T1_OTA_V1_3_R8V13_09_TX_B_U13A_COMMITTED_CLOSURE_20261126.md
+LIVE_RECOVERY_PYZ_SHA256=0357cdd27139aad8fbb768d59e69ae5b6ec45cacc2a0b7603ff0c7a3140c28c3
+TRANSACTION_B2_ID=f16cc8ee83c01671b95a7e8b8a6d15de2b24a804a103ed0a9d2d04f476c6805d
+TRANSACTION_B2_TERMINAL_FILE_SHA256=24008b661dcf55dd02bab09ae898b1de1da02d397c8dff9e67e1590a73250f55
+TRANSACTION_B2_STATUS=COMMITTED
+TRANSACTION_B2_PHASE=U13A_COMMITTED
+TRANSACTION_B2_TERMINAL_NO_REPLAY=true
+PREPARE_TO_U4_ELAPSED_SECONDS=1061
+INSTALL_TO_TERMINAL_ELAPSED_SECONDS=1470
+ACCEPTANCE_ATTEMPTS=3
+USB_CAPACITY_EVENT_OPERATIONS=["target_archive", "predecessor_archive", "protected_data_backup"]
+HA_RUNNING_REF=local/n3w-homeassistant:2026.10.4-5881590f
+HA_PORTABLE_IDENTITY_VERDICT=VERIFIED
+OLD_2026_10_0_IMAGE_PRESENT=false
+POST_COMMIT_LAUNCH_SHA256=987189ccd61c0784db089b08e51a9ad3ff317372ad8a952dcda7a03a6d844c70
+PROTECTED_DATA_BASELINE_COMPARE=PASS
+MANAGER_BROKER_HA_SELF_TEST=PASS
+BOOT_GUARD_CHECK_APPLICATION_START=PASS
+USB_AVAILABLE_BYTES_AFTER=11764826112
+ROOT_AVAILABLE_BYTES_AFTER=4681273344
+KF_156_STATUS=GUARDED
+KF_157_STATUS=GUARDED
+UNARCHIVED_CRITICAL_RESULT_COUNT=0
+GITHUB_STATE_ALIGNED=true
+R8V13_10_AUTO_ADVANCE=false
+NEXT_ACTION=STOP_BEFORE_R8V13_10_DYNAMIC_CAPACITY_FAULT_INJECTION_AUTHORIZATION
+```
+
+`R8V13-09` is **CLOSED_PASS** (`U13A_COMMITTED` in `1470s`, all 3 `usb_capacity_events` preserved, `KF-156=GUARDED`, `KF-157=GUARDED`, HA healthy on exact `2026.10.4-5881590f`). Execution stops before `R8V13-10` pending explicit design confirmation and authorization.
+
+### 2026-11-26 — R8V13-09 fresh transaction B Attempt 02 reached U4 (1061s); stop before INSTALL authorization
+
+```text
+CURRENT_STATE=R8V13_09_TX_B_ATTEMPT02_U4_READY_TO_INSTALL_STOP_BEFORE_INSTALL_AUTHORIZATION
+TARGET_REPOSITORY=chrenguo-stack/HomeAssistant_Anti
+BRANCH=fix/r8v13-07-u11-pending-acceptance-reentry-20261126
+MASTER_TASK_DOCUMENT=docs/development/templates/STAGE_EXECUTION_PLAN_TEMPLATE.md
+MASTER_TASK_DOCUMENT_SHA=f1c5a3dc5803e3cb4ecac2bd1df4d6673cb9b967
+ACTIVE_STAGE_ID=N3W_T1_CORE_STACK_OTA_V1_3_R8_PHYSICAL_ACCEPTANCE
+CURRENT_TASK_ID=R8V13-09
+NEXT_TASK_ID=R8V13-10
+NEXT_TASK_BLOCKED=true
+
+LIVE_RECOVERY_PYZ_SHA256=0357cdd27139aad8fbb768d59e69ae5b6ec45cacc2a0b7603ff0c7a3140c28c3
+TRANSACTION_B2_ID=f16cc8ee83c01671b95a7e8b8a6d15de2b24a804a103ed0a9d2d04f476c6805d
+TRANSACTION_B2_FILE_SHA256=a33fe5928ee0132251d3c5b85e022c71388abcbf6a1ccd92b1ffd7c0544a1142
+TRANSACTION_B2_STATUS=ACTIVE
+TRANSACTION_B2_PHASE=U4_READY_TO_INSTALL
+TRANSACTION_B2_INSTALL_BINDING_SHA256=8d27222b12c48279a709ed41b590272f296675e03229c4ca6b517f73f94e53e5
+PREPARE_TO_U4_ELAPSED_SECONDS=1061
+USB_AVAILABLE_BYTES_AFTER=11766927360
+ROOT_AVAILABLE_BYTES_AFTER=4677898240
+FINAL_LAUNCH_SHA256=6df314ff886a9960c1ee9c52928391d4d36cc288242425bccb16ad1c00c8209d
+FINAL_SELF_TEST_SHA256=b584880cb6c8dca1b9795312ca1ca77568c0456ede1761dd932ef6eb9b06584f
+UNARCHIVED_CRITICAL_RESULT_COUNT=0
+GITHUB_STATE_ALIGNED=true
+INSTALL_INTENT=false
+HA_INSTALL_OR_CUTOVER=false
+NEXT_ACTION=STOP_BEFORE_TX_B2_INSTALL_AUTHORIZATION
+```
+
+Fresh Transaction B Attempt 02 (`f16cc8ee...`) is ACTIVE at `U4_READY_TO_INSTALL` (1061s total PREPARE on repaired pyz `0357cdd2...`). Separate explicit approval is required before launching U5+ INSTALL/cutover via `n3w-t1-ha-recovery-retry.service`.
+
+### 2026-11-26 — R8V13-09 KF-156/KF-157 live pyz replacement PASS; ready for fresh Tx B Attempt 02 PREPARE
+
+```text
+CURRENT_STATE=R8V13_09_KF156_KF157_PYZ_DEPLOYED_READY_FOR_FRESH_TX_B_ATTEMPT02_PREPARE
+TARGET_REPOSITORY=chrenguo-stack/HomeAssistant_Anti
+BRANCH=fix/r8v13-07-u11-pending-acceptance-reentry-20261126
+MASTER_TASK_DOCUMENT=docs/development/templates/STAGE_EXECUTION_PLAN_TEMPLATE.md
+MASTER_TASK_DOCUMENT_SHA=7e6ee7e9927c380fe9a78683a747c79a7ae44e41
+ACTIVE_STAGE_ID=N3W_T1_CORE_STACK_OTA_V1_3_R8_PHYSICAL_ACCEPTANCE
+CURRENT_TASK_ID=R8V13-09
+NEXT_TASK_ID=R8V13-10
+NEXT_TASK_BLOCKED=true
+
+KF_156_KF_157_SOURCE_REPAIR_HEAD=b5dafbd4c28e3647a52e9af4b9f3142ea57cb6a5
+OLD_RECOVERY_PYZ_SHA256=507b23c92fcd853fa06340c713e247da28bcce5c572e466bae8ba3bcff029bd0
+LIVE_RECOVERY_PYZ_SHA256=0357cdd27139aad8fbb768d59e69ae5b6ec45cacc2a0b7603ff0c7a3140c28c3
+LIVE_RECOVERY_PYZ_SIZE=509236
+TEN_NON_PYZ_INSTALLED_EXACT=true
+PYZ_REPLACEMENT_RESULT=R8V13_09_KF156_KF157_PYZ_REPLACEMENT_PASS
+TERMINAL_TRANSACTION_B_ATTEMPT01_FILE_SHA256=ab3ae24fbc830676cd17df09795f7c1ba23eeced25ba1f73fea291290e7cbb5b
+CONTAINERS_UNTOUCHED=true
+TARGET_2026_10_4_PRESENT=false
+
+KF_156_STATUS=OPEN_DEPLOYED_PENDING_LIVE_ACCEPTANCE
+KF_157_STATUS=OPEN_DEPLOYED_PENDING_LIVE_ACCEPTANCE
+UNARCHIVED_CRITICAL_RESULT_COUNT=0
+GITHUB_STATE_ALIGNED=true
+NEXT_ACTION=FRESH_TX_B_ATTEMPT02_PREPARE_TO_U4_UNDER_EXPLICIT_AUTHORIZATION_STOP_AT_U4
+```
+
+Live `ha-recovery.pyz` on spare T1 has been atomically updated to `0357cdd2...` (`KF-156` + `KF-157` repair, 10/10 non-pyz exact, containers/tx untouched). Ready for explicit operator approval to run fresh Transaction B Attempt 02 PREPARE (`2026.10.0 -> 2026.10.4` to `U4_READY_TO_INSTALL`).
+
+### 2026-11-26 — R8V13-09 transaction B attempt 01 closed U13B_ROLLED_BACK (healthy 2026.10.0); KF-156 & KF-157 diagnosed
+
+```text
+CURRENT_STATE=R8V13_09_TX_B_ATTEMPT01_U13B_ROLLED_BACK_CLOSED_KF156_KF157_DIAGNOSED_PENDING_SOURCE_REPAIR
+TARGET_REPOSITORY=chrenguo-stack/HomeAssistant_Anti
+BRANCH=fix/r8v13-07-u11-pending-acceptance-reentry-20261126
+MASTER_TASK_DOCUMENT=docs/development/templates/STAGE_EXECUTION_PLAN_TEMPLATE.md
+MASTER_TASK_DOCUMENT_SHA=0de9b147780cb0e78481fe71840b14419189c338
+ACTIVE_STAGE_ID=N3W_T1_CORE_STACK_OTA_V1_3_R8_PHYSICAL_ACCEPTANCE
+CURRENT_TASK_ID=R8V13-09
+NEXT_TASK_ID=R8V13-10
+NEXT_TASK_BLOCKED=true
+
+TRANSACTION_B_ATTEMPT01_ID=c6f8f9a04f04215a894cb47f0c07f87e125c35e841394de006e3bbee56cc10fb
+TRANSACTION_B_ATTEMPT01_TERMINAL_FILE_SHA256=ab3ae24fbc830676cd17df09795f7c1ba23eeced25ba1f73fea291290e7cbb5b
+TRANSACTION_B_ATTEMPT01_STATUS=ROLLED_BACK
+TRANSACTION_B_ATTEMPT01_PHASE=U13B_ROLLED_BACK
+TRANSACTION_B_ATTEMPT01_FAILURE_CODE=null
+TRANSACTION_B_ATTEMPT01_RECOVERY_REQUIRED=false
+TRANSACTION_B_ATTEMPT01_TERMINAL_NO_REPLAY=true
+
+RECOVERED_HOMEASSISTANT=local/n3w-homeassistant:2026.10.0-0c73235a
+RECOVERED_HOMEASSISTANT_ID=sha256:c261fa53f30508951833492ba2a19af6cfbb6aa8f2806b531d8f5c6599265306
+TARGET_2026_10_4_PRESENT=false
+OOM_KILLER_EVENTS=0
+ROOT_AVAILABLE_BYTES_AFTER=4682297344
+USB_AVAILABLE_BYTES_AFTER=15050772480
+
+KF_156_STATUS=OPEN
+KF_157_STATUS=OPEN
+R8V13_09_U13B_CLOSURE_DOC=docs/development/N3W_T1_OTA_V1_3_R8V13_09_TX_B_U13B_ROLLED_BACK_AND_ROOT_CAUSE_20261126.md
+UNARCHIVED_CRITICAL_RESULT_COUNT=0
+GITHUB_STATE_ALIGNED=true
+NEXT_ACTION=HOST_SOURCE_REPAIR_AND_RED_TO_GREEN_TESTS_FOR_KF156_AND_KF157_BEFORE_ANY_T1_MUTATION
+```
+
+Transaction B attempt 01 (`c6f8f9a0...`) hit `timeout=2400`s mid-`U10` during `.tar.gz` verification (`KF-156`) and was automatically recovered by `n3w-t1-ha-recovery-retry.service` to terminal `U13B_ROLLED_BACK` (`ab3ae24f...`) on healthy `2026.10.0-0c73235a`. Forensics also confirmed `KF-157` (`protected_data_backup` capacity event clobbered by stale `stopped` snapshot in `install_recovery_point`). Do not replay terminal Transaction B; fix and test `KF-156` and `KF-157` on host before any T1 mutation.
+
+### 2026-11-26 — R8V13-09 fresh transaction B reached U4; stop before INSTALL authorization
+
+```text
+CURRENT_STATE=R8V13_09_TX_B_U4_READY_TO_INSTALL_STOP_BEFORE_INSTALL_AUTHORIZATION
+TARGET_REPOSITORY=chrenguo-stack/HomeAssistant_Anti
+BRANCH=fix/r8v13-07-u11-pending-acceptance-reentry-20261126
+MASTER_TASK_DOCUMENT=docs/development/templates/STAGE_EXECUTION_PLAN_TEMPLATE.md
+MASTER_TASK_DOCUMENT_SHA=f5a4e72679fb1ca6827f016539df075db4719aae
+ACTIVE_STAGE_ID=N3W_T1_CORE_STACK_OTA_V1_3_R8_PHYSICAL_ACCEPTANCE
+CURRENT_TASK_ID=R8V13-09
+NEXT_TASK_ID=R8V13-10
+NEXT_TASK_BLOCKED=true
+
+TRANSACTION_B_ID=c6f8f9a04f04215a894cb47f0c07f87e125c35e841394de006e3bbee56cc10fb
+TRANSACTION_B_FILE_SHA256=e9d24977dedff60bc99c8e5e6ee11abdc94f998da89cb99f1b77f9e239b1ec7d
+TRANSACTION_B_STATUS=ACTIVE
+TRANSACTION_B_PHASE=U4_READY_TO_INSTALL
+TRANSACTION_B_INSTALL_BINDING_SHA256=67d98da3413fffcc2bce8fc8de21aff372cf71361ea3548cc9bf5956fc0a6b55
+PREPARED_TARGET_SHA256=eba1da958fc9c759c30d1cb34445c364e895bcd8d5e6c0d8392ab6849ece9973
+PREPARED_TARGET_SIZE=835309535
+PREPARED_PREDECESSOR_SHA256=77f9019474c5256bfb249bb381743cbf0f18c4341236f0b61205a67139d64686
+PREPARED_PREDECESSOR_SIZE=2448522752
+USB_AVAILABLE_BYTES_AFTER=15052845056
+ROOT_AVAILABLE_BYTES_AFTER=4676354048
+FINAL_LAUNCH_SHA256=6df314ff886a9960c1ee9c52928391d4d36cc288242425bccb16ad1c00c8209d
+FINAL_SELF_TEST_SHA256=d9c38d0fc1a8e3bd1e1edc44e5ab919996de50504ac24e9b9b1664f0e7688019
+R8V13_09_U4_CLOSURE_DOC=docs/development/N3W_T1_OTA_V1_3_R8V13_09_TX_B_PREPARE_U4_CLOSURE_20261126.md
+INSTALL_INTENT=false
+HA_INSTALL_OR_CUTOVER=false
+NEXT_ACTION=STOP_BEFORE_TX_B_INSTALL_AUTHORIZATION
+```
+
+Fresh transaction B (`c6f8f9a0...`) is ACTIVE at `U4_READY_TO_INSTALL` with verified target (`2026.10.4-5881590f`) and predecessor (`2026.10.0-0c73235a`) archives on bound USB. Separate explicit authorization is required before entering U5+ INSTALL/cutover.
+
+### 2026-11-26 — R8V13-07 U13A_COMMITTED & R8V13-08 exact 2026.10.0 read-only baseline PASS; stop before R8V13-09
+
+```text
+CURRENT_STATE=R8V13_08_EXACT_2026_10_0_READONLY_BASELINE_PASS_STOP_BEFORE_R8V13_09
+TARGET_REPOSITORY=chrenguo-stack/HomeAssistant_Anti
+BRANCH=fix/r8v13-07-u11-pending-acceptance-reentry-20261126
+MASTER_TASK_DOCUMENT=docs/development/templates/STAGE_EXECUTION_PLAN_TEMPLATE.md
+MASTER_TASK_DOCUMENT_SHA=6c1e8194fce1562dd2ed88ac372fa8187ffce750
+ACTIVE_STAGE_ID=N3W_T1_CORE_STACK_OTA_V1_3_R8_PHYSICAL_ACCEPTANCE
+CURRENT_TASK_ID=R8V13-08
+NEXT_TASK_ID=R8V13-09
+NEXT_TASK_BLOCKED=false
+
+EXACT_TERMINAL_TRANSACTION_A=86b2fb28429672f6bd27269a62549d774e50814e1e428d6a79a8de531eb0cea0
+TRANSACTION_A_STATUS=COMMITTED
+TRANSACTION_A_PHASE=U13A_COMMITTED
+TRANSACTION_A_FILE_SHA256=7de77da1a77b68d2cebd2e4fb66cfd437af454daed6af8e7310307b9bffbb94c
+TRANSACTION_A_REPLAY=false
+
+LIVE_RECOVERY_PYZ_SHA256=507b23c92fcd853fa06340c713e247da28bcce5c572e466bae8ba3bcff029bd0
+LIVE_HOMEASSISTANT=local/n3w-homeassistant:2026.10.0-0c73235a
+LIVE_HOMEASSISTANT_ID=sha256:c261fa53f30508951833492ba2a19af6cfbb6aa8f2806b531d8f5c6599265306
+HA_PORTABLE_IDENTITY_VERDICT=VERIFIED
+OLD_2026_10_4_IMAGE_PRESENT=false
+LIVE_2026_10_0_LAUNCH_SHA256=6df314ff886a9960c1ee9c52928391d4d36cc288242425bccb16ad1c00c8209d
+PROTECTED_DATA_BASELINE_COMPARE=PASS
+MANAGER_BROKER_HA_SELF_TEST=PASS
+MANAGER_BROKER_HA_SELF_TEST_SHA256=c6e5fd6caac555cc5a416a1fc71ec9b65e42b55b9cac197605956d0d7b863073
+BOUND_USB_AVAILABLE_BYTES=18336690176
+ROOT_AVAILABLE_BYTES=4676640768
+
+R8V13_08_EXECUTOR_COMMIT=64560d004757beb578d218a4cacdf977cabfbf18
+R8V13_08_RESULT=R8V13_08_EXACT_2026_10_0_READONLY_BASELINE_PASS
+R8V13_08_CLOSURE_DOC=docs/development/N3W_T1_OTA_V1_3_R8V13_08_EXACT_2026_10_0_READONLY_BASELINE_CLOSURE_20261126.md
+MINI_HANDOFF=docs/development/N3W_T1_OTA_V1_3_R8V13_08_PASS_TO_R8V13_09_MINI_HANDOFF_20261126.md
+T1_MUTATION=false
+R8V13_09_AUTO_ADVANCE=false
+NEXT_ACTION=STOP_BEFORE_R8V13_09_FRESH_TX_B_AUTHORIZATION
+BROKER_OTA=DEFERRED
+MERGE=false
+RELEASE=false
+```
+
+`R8V13-07` (`U13A_COMMITTED`) and `R8V13-08` (read-only exact `2026.10.0` baseline confirmation) are both CLOSED_PASS and archived. Spare T1 is confirmed healthy on exact `2026.10.0-0c73235a` with zero mutations during R8V13-08. Execution stops before `R8V13-09` (fresh transaction B `2026.10.0 → 2026.10.4`), which requires fresh `2026.10.4` release authority and explicit user authorization.
+
+### 2026-11-25 — R8V13-07 new fresh transaction A reached U4; install boundary stop
+
+```text
+CURRENT_STATE=R8V13_07_NEW_FRESH_TRANSACTION_A_U4_READY_TO_INSTALL
+PR=824
+BRANCH=review/t1-ota-r8-existing-tx-predecessor-prep-20261123
+ACTIVE_STAGE_ID=N3W_T1_CORE_STACK_OTA_V1_3_R8_PHYSICAL_ACCEPTANCE
+CURRENT_TASK_ID=R8V13-07
+NEXT_TASK_ID=R8V13-08
+NEXT_TASK_BLOCKED=true
+
+EXECUTION_SOURCE_CI_AUTHORITY_HEAD=ac35c93d71b4b2e8221749617c7404582da77df2
+FRESH_PREPARE_V3_EXECUTOR_BLOB=12ece61775433425a602483f67da460d31e6abf0
+READONLY_DYNAMIC_CAPACITY_RECHECK=PASS
+USB_AVAILABLE_BYTES=23234400256
+FRESH_PREPARE_SEQUENTIAL_REQUIRED_BYTES=4895657984
+USB_CAPACITY_MARGIN_BYTES=18338742272
+
+EXACT_NEW_TRANSACTION=86b2fb28429672f6bd27269a62549d774e50814e1e428d6a79a8de531eb0cea0
+TRANSACTION_STATUS=ACTIVE
+TRANSACTION_PHASE=U4_READY_TO_INSTALL
+PREPARED_TARGET_SHA256=e52d12779f7562d3f37a265d622fbaf31e758deba5998e40cafb5a33a118b663
+PREPARED_TARGET_SIZE=2448553472
+PREPARED_PREDECESSOR_SHA256=6502b8cdbf706d746e32311fdaa39ffc5ca703d76f766806bbb21d3c71278d1f
+PREPARED_PREDECESSOR_SIZE=2447090176
+FINAL_LAUNCH_SHA256=987189ccd61c0784db089b08e51a9ad3ff317372ad8a952dcda7a03a6d844c70
+FINAL_SELF_TEST_SHA256=54d0b756d973f544f15216f60fbbe31ca6e544d26ffe4001e088c5fa5ee5bc0c
+TARGET_2026_10_0_PRESENT_AFTER_PREPARE=false
+
+CREATE_PREPARE_AUTHORIZATION=CONSUMED_AT_U4_BOUNDARY
+CREATE_PREPARE_AUTHORIZATION_REPLAY_ALLOWED=false
+INSTALL_CUTOVER_AUTHORIZED=false
+INSTALL_AUTHORITY_ISSUED_FOR_NEW_TRANSACTION=false
+HA_INSTALL_OR_CUTOVER=false
+OLD_TRANSACTION_REPLAY=false
+BROKER_OTA=DEFERRED
+HOST_REBOOT=false
+NEXT_ACTION=STOP_BEFORE_NEW_INSTALL_AUTHORIZATION
+R8V13_08_AUTO_ADVANCE=false
+MERGE=false
+RELEASE=false
+```
+
+The current pointer remains R8V13-07. The cleanup-following dynamic-capacity recheck passed and the authorized fresh transaction A create/prepare operation reached exactly `ACTIVE/U4_READY_TO_INSTALL`. Runtime health and prepared-material identities passed, while target 2026.10.0 remains unloaded from the live runtime and no new INSTALL authority exists. The prepare-only authorization is now exhausted at its U4 boundary. Do not enter U5+ without separate explicit install/cutover authorization, and do not enter R8V13-08 until R8V13-07 reaches healthy U13A exact 2026.10.0.
+
+### 2026-11-25 — R8V13-07 U11 repair deployed; USB cleanup PASS; fresh-prepare V3 CI PASS; readonly capacity recheck pending
+
+```text
+CURRENT_STATE=R8V13_07_POST_U11_REPAIR_USB_CLEANUP_PASS_PENDING_READONLY_CAPACITY_RECHECK
+PR=824
+BRANCH=review/t1-ota-r8-existing-tx-predecessor-prep-20261123
+MASTER_TASK_DOCUMENT=docs/development/templates/STAGE_EXECUTION_PLAN_TEMPLATE.md
+MASTER_TASK_DOCUMENT_SHA=434224b8491b7d4521ca7489c1e5a9ffd800af8a
+ACTIVE_STAGE_ID=N3W_T1_CORE_STACK_OTA_V1_3_R8_PHYSICAL_ACCEPTANCE
+CURRENT_TASK_ID=R8V13-07
+NEXT_TASK_ID=R8V13-08
+NEXT_TASK_BLOCKED=true
+
+EXACT_TERMINAL_TRANSACTION=f6eb053e9eb21b034e98f7651e179194b0b3eed61ce561df978c4743c796467a
+TRANSACTION_STATUS=ROLLED_BACK
+TRANSACTION_PHASE=U13B_ROLLED_BACK
+TRANSACTION_FILE_SHA256=4b1cc60e5557b9bc338d3d0469d30aa94c7974c34a0c26dffae5caf9fde4b105
+TRANSACTION_REPLAY=false
+
+RECOVERED_HOMEASSISTANT=local/n3w-homeassistant:2026.10.4-5881590f
+RECOVERED_HOMEASSISTANT_ID=sha256:31bc185bfa185ed3dddce2f5bab867eb7d4ae96302bfd8b7f839fb0a9d5b7365
+RECOVERED_MANAGER=local/greenhouse-manager:fresh-1cae18039eee
+RECOVERED_BROKER=local/n3w-mosquitto:2.1.2-3184566d
+TARGET_2026_10_0_PRESENT=false
+RECOVERED_RUNTIME_HEALTH=PASS
+LIVE_RECOVERY_PYZ_SHA256=807110108df6580328e9ecde2ea18321c199b07caab4fb1c087f81d8df1b7cd2
+
+POST_REPAIR_READONLY_REBIND=PASS
+RAW_BASELINE_LAUNCH_SHA256=987189ccd61c0784db089b08e51a9ad3ff317372ad8a952dcda7a03a6d844c70
+NORMALIZED_OLD_TERMINAL_LAUNCH_SHA256=67877cffd28b1c94de17f6b8eecabd1b579649f7e282fdfc65e4bcfcfd5fdc26
+MANAGER_BROKER_HA_SELF_TEST=PASS
+
+LAB_USB_CLEANUP=PASS
+LAB_USB_AVAILABLE_BYTES_AFTER=23234400256
+LAB_USB_PRESERVED_TRANSACTION=f6eb053e9eb21b034e98f7651e179194b0b3eed61ce561df978c4743c796467a
+LAB_USB_PRESERVED_TARGET_SHA256=e52d12779f7562d3f37a265d622fbaf31e758deba5998e40cafb5a33a118b663
+LAB_USB_PRESERVED_PREDECESSOR_SHA256=6502b8cdbf706d746e32311fdaa39ffc5ca703d76f766806bbb21d3c71278d1f
+
+FRESH_PREPARE_V3_EXECUTOR_BLOB=12ece61775433425a602483f67da460d31e6abf0
+FRESH_PREPARE_V3_CI_HEAD=ac35c93d71b4b2e8221749617c7404582da77df2
+FRESH_PREPARE_V3_FOCUSED_CI_RUN=45603026320
+FRESH_PREPARE_V3_FOCUSED_CI=SUCCESS
+FRESH_PREPARE_V3_PUBLIC_SAFETY_RUN=45603026025
+FRESH_PREPARE_V3_PUBLIC_SAFETY=SUCCESS
+
+NEXT_T1_ACTION=READONLY_DYNAMIC_CAPACITY_RECHECK
+FRESH_TX_A_CREATE_PREPARE_TO_U4_AUTHORIZATION=USER_EXPLICIT_CONDITIONAL_UNCLAIMED
+FRESH_TX_A_CREATE_PREPARE_TO_U4_AUTHORIZATION_CONDITION=FRESH_REBIND_PASS_AND_READONLY_CAPACITY_PASS
+FRESH_TX_A_CREATE_PREPARE_TO_U4_STOP_BOUNDARY=U4_READY_TO_INSTALL
+INSTALL_CUTOVER_AUTHORIZED=false
+
+MINI_HANDOFF=docs/development/N3W_T1_OTA_V1_3_R8V13_07_POST_U11_REPAIR_USB_CLEANUP_TO_FRESH_TX_A_U4_MINI_HANDOFF_20261125.md
+MINI_HANDOFF_COMMIT=fa6a1ffd9de600d9e35e5b8adae9d184b44c8a1f
+GITHUB_STATE_ALIGNED=true
+UNARCHIVED_CRITICAL_RESULT_COUNT=0
+IMPORTANT_CHAT_ONLY_ARTIFACT_COUNT=0
+
+NEXT_ACTION=NEW_CHAT_FRESH_REBIND_THEN_T1_READONLY_CAPACITY_RECHECK; IF PASS CREATE_NEW_FRESH_TRANSACTION_A_AND_PREPARE_TO_U4; STOP_AT_U4
+R8V13_08_AUTO_ADVANCE=false
+BROKER_OTA=DEFERRED
+MERGE=false
+RELEASE=false
+```
+
+The current pointer is R8V13-07, not R8V13-08. The U11 repair is deployed and healthy, the lab USB cleanup is complete, and fresh-prepare V3 is CI-sealed. The next conversation must first rebind and perform the cleanup-following readonly dynamic capacity recheck. Only after that gate passes may the already-authorized conditional fresh transaction A create/prepare operation run, and it must stop at U4 before any INSTALL/cutover.
+
+### 2026-11-25 — R8V13-07 second fresh transaction U13B closed; U11 durable acceptance repair package ready
+
+```text
+CURRENT_STATE=R8V13_07_SECOND_FRESH_TRANSACTION_U13B_CLOSED_U11_ACCEPTANCE_REPAIR_CI_PACKAGE_SEALED_PENDING_DEPLOY
+PR=824
+BRANCH=review/t1-ota-r8-existing-tx-predecessor-prep-20261123
+MASTER_TASK_DOCUMENT=docs/development/templates/STAGE_EXECUTION_PLAN_TEMPLATE.md
+MASTER_TASK_DOCUMENT_SHA=705adbf592fa26b092e71bf3d1e98aebb09e98bf
+ACTIVE_STAGE_ID=N3W_T1_CORE_STACK_OTA_V1_3_R8_PHYSICAL_ACCEPTANCE
+CURRENT_TASK_ID=R8V13-07
+NEXT_TASK_ID=R8V13-08
+NEXT_TASK_BLOCKED=true
+
+EXACT_TRANSACTION=f6eb053e9eb21b034e98f7651e179194b0b3eed61ce561df978c4743c796467a
+TRANSACTION_STATUS=ROLLED_BACK
+TRANSACTION_PHASE=U13B_ROLLED_BACK
+FAILURE_CODE=ha_usb_target_acceptance_evidence_unavailable
+TRANSACTION_FILE_SHA256=4b1cc60e5557b9bc338d3d0469d30aa94c7974c34a0c26dffae5caf9fde4b105
+RECOVERY_REQUIRED=false
+AUTHORIZATION_CLAIMED=true
+AUTHORIZATION_CONSUMED=true
+TRANSACTION_REPLAY=false
+
+RECOVERED_HOMEASSISTANT=local/n3w-homeassistant:2026.10.4-5881590f
+RECOVERED_HOMEASSISTANT_ID=sha256:31bc185bfa185ed3dddce2f5bab867eb7d4ae96302bfd8b7f839fb0a9d5b7365
+RECOVERED_MANAGER=local/greenhouse-manager:fresh-1cae18039eee
+RECOVERED_BROKER=local/n3w-mosquitto:2.1.2-3184566d
+TARGET_2026_10_0_PRESENT=false
+AUTOMATIC_ROLLBACK=PASS
+RECOVERED_RUNTIME_HEALTH=PASS
+LIVE_RECOVERY_PYZ_SHA256=9d69992a72c3b8dd60f33ebcf00ac7c8fcf88e255c7fadb8878d15aa86f10ffa
+
+TARGET_ACCEPTANCE_ATTEMPTS=3
+TARGET_ACCEPTANCE_MONITORING_METHOD=MAINTENANCE_SELF_TEST_V1
+TARGET_ACCEPTANCE_RECEIPT_PRESENT=false
+ROLLBACK_PROTECTED_DATA_PENDING_OBSERVED=true
+ROLLBACK_MONITORING_PENDING_OBSERVED=true
+
+U11_ACCEPTANCE_ROOT_CAUSE=THREE_SYNCHRONOUS_SHORT_INTERVAL_ACCEPTANCE_ATTEMPTS_AND_NO_TIMER_REENTRY
+U11_ACCEPTANCE_REPAIR_SOURCE_HEAD=29ce1eb341289d0275ab064996a035e5d55ae430
+U11_ACCEPTANCE_REPAIR_FOCUSED_CI_RUN=45560299329
+U11_ACCEPTANCE_REPAIR_FOCUSED_CI=SUCCESS
+U11_ACCEPTANCE_REPAIR_PUBLIC_SAFETY_RUN=45560299182
+U11_ACCEPTANCE_REPAIR_PUBLIC_SAFETY=SUCCESS
+U11_ACCEPTANCE_REPAIR_TARGET_BINDING_RUN=45560299281
+U11_ACCEPTANCE_REPAIR_TARGET_BINDING=SUCCESS
+
+NEXT_RECOVERY_ARTIFACT_ID=14997816032
+NEXT_RECOVERY_ARTIFACT_DIGEST_SHA256=0ed412bfc923755d13b9cbe3ab744f173d4281f9730c4ca1baa490272e96a517
+NEXT_RECOVERY_MANIFEST_SHA256=e28e6197c867da322528fbf144a1aa06d56a43b1a9ad91b5ba0ff6af51f96080
+NEXT_RECOVERY_PYZ_SHA256=807110108df6580328e9ecde2ea18321c199b07caab4fb1c087f81d8df1b7cd2
+NEXT_RECOVERY_ARTIFACT_DEPLOYED=false
+
+MINI_HANDOFF=docs/development/N3W_T1_OTA_V1_3_R8V13_07_U11_ACCEPTANCE_RETRY_REPAIR_CI_PASS_TO_DEPLOY_PREFLIGHT_MINI_HANDOFF_20261125.md
+MINI_HANDOFF_COMMIT=d176e01571112224c6e74817a8e89f2578f9fea0
+GITHUB_STATE_ALIGNED=true
+UNARCHIVED_CRITICAL_RESULT_COUNT=0
+IMPORTANT_CHAT_ONLY_ARTIFACT_COUNT=0
+
+NEXT_ACTION=NEW_CHAT_FRESH_REBIND_THEN_PREPARE_EXACT_U11_REPAIR_ARTIFACT_READONLY_DEPLOY_PREFLIGHT
+R8V13_08_AUTO_ADVANCE=false
+BROKER_OTA=DEFERRED
+HOST_REBOOT=false
+MERGE=false
+RELEASE=false
+```
+
+Transaction A is terminal U13B and healthy predecessor recovery is proven. The failure is not evidence that HA 2026.10.0 itself is bad; it exposed a U11 acceptance-window/re-entry implementation gap. The repair and exact recovery package are CI-sealed but not yet deployed. The next conversation must fresh-rebind and prepare an exact read-only deployment preflight before any updater mutation or new fresh transaction.
+
+### 2026-11-25 — R8V13-07 failed transaction recovery closed; fresh acceptance pending
+
+```text
+CURRENT_STATE=R8V13_07_FAILED_TRANSACTION_RECOVERY_CLOSED_PENDING_FRESH_REACCEPTANCE
+PR=824
+BRANCH=review/t1-ota-r8-existing-tx-predecessor-prep-20261123
+MASTER_TASK_DOCUMENT=docs/development/templates/STAGE_EXECUTION_PLAN_TEMPLATE.md
+MASTER_TASK_DOCUMENT_SHA=06c2f60b69874789a16fe7f14abf576b6832f356
+ACTIVE_STAGE_ID=N3W_T1_CORE_STACK_OTA_V1_3_R8_PHYSICAL_ACCEPTANCE
+CURRENT_TASK_ID=R8V13-07
+NEXT_TASK_ID=R8V13-08
+NEXT_TASK_BLOCKED=true
+
+EXACT_TRANSACTION=d86669e6d16bb9420191920bc2b02583e7f7207eff0b51ed3f9e6321f99389d4
+TRANSACTION_STATUS=ROLLED_BACK
+TRANSACTION_PHASE=U13B_ROLLED_BACK
+RECOVERY_REQUIRED=false
+AUTHORIZATION_CLAIMED=true
+AUTHORIZATION_CONSUMED=true
+INSTALL_REPLAY=false
+SECOND_TRANSACTION=false
+
+RECOVERED_HOMEASSISTANT=local/n3w-homeassistant:2026.10.4-5881590f
+RECOVERED_HOMEASSISTANT_ID=sha256:31bc185bfa185ed3dddce2f5bab867eb7d4ae96302bfd8b7f839fb0a9d5b7365
+TARGET_2026_10_0_PRESENT=false
+LIVE_RECOVERY_PYZ_SHA256=d7915bc3e42531a829ab22ecb74a7148878c3a2310313e4f1ac07acc8785185e
+
+TERMINAL_TRANSACTION_CHECK=PASS
+RECOVERED_ENV_CHECK=PASS
+RECOVERED_RUNTIME_HEALTH=PASS
+RETRY_TIMER_STATE=active
+FAILED_TRANSACTION_RECOVERY=CLOSED_PASS
+FRESH_R8V13_07_ACCEPTANCE=NOT_RUN_YET
+
+PROTECTED_DATA_PENDING_FIX_HEAD=fb722dcacffb255c0f34455b362748ae64d39072
+PROTECTED_DATA_PENDING_STATUS=RECOVERY_PROTECTED_DATA_EVIDENCE_PENDING
+FULL_HA_TARGET_BINDING_CI_RUN=45522904136
+FULL_HA_TARGET_BINDING_CI=SUCCESS
+HA_SOURCE_TESTS=330_PASSED_1_SKIPPED
+DOCKER_RELEASE_INTEGRATION=1_PASSED
+
+NEXT_RECOVERY_ARTIFACT_SOURCE_HEAD=07eefc1e6d87eff464133771191d155fa9ee9d3d
+NEXT_RECOVERY_ARTIFACT_ID=14980338287
+NEXT_RECOVERY_ARTIFACT_DIGEST_SHA256=d47d3fc4183805e63431c105682fbd93ed1cdc56b5fdc8681f41277afcd14ed1
+NEXT_RECOVERY_MANIFEST_SHA256=c3071a9dcc2a5e54ca6017cfb58d1afad8d715cc47ca0640ae22493472430838
+NEXT_RECOVERY_PYZ_SHA256=9d69992a72c3b8dd60f33ebcf00ac7c8fcf88e255c7fadb8878d15aa86f10ffa
+NEXT_RECOVERY_ARTIFACT_DEPLOYED=false
+
+RECOVERY_CLOSURE_DOC=docs/development/N3W_T1_OTA_V1_3_R8V13_07_U10_TERMINAL_RECOVERY_HEALTH_CLOSURE_20261125.md
+MINI_HANDOFF=docs/development/N3W_T1_OTA_V1_3_R8V13_07_TERMINAL_RECOVERY_CLOSED_TO_FRESH_REACCEPTANCE_MINI_HANDOFF_20261125.md
+MINI_HANDOFF_COMMIT=de72e3d70c6968ad80d694386235dfc94ea4af88
+NEXT_ACTION=NEW_CHAT_FRESH_REBIND_THEN_PREPARE_EXACT_RECOVERY_ARTIFACT_READONLY_DEPLOY_PREFLIGHT
+R8V13_08_AUTO_ADVANCE=false
+BROKER_OTA=DEFERRED
+HOST_REBOOT=false
+MERGE=false
+RELEASE=false
+```
+
+The failed transaction is terminally rolled back and the spare T1 is healthy on the exact predecessor. The protected-data pending classification repair has full HA CI and exact recovery-artifact binding PASS, but that new artifact is not yet deployed. A fresh R8V13-07 acceptance has not yet been run, and R8V13-08 remains blocked.
+
+### 2026-11-24 — R8V13-07 U10 recovery repair preflight ready
+
+```text
+CURRENT_STATE=R8V13_07_U10_LIVE_REPAIR_READONLY_PREFLIGHT_CI_SEALED_PENDING_NEW_CHAT_EXECUTION
+PR=824
+BRANCH=review/t1-ota-r8-existing-tx-predecessor-prep-20261123
+ACTIVE_STAGE_ID=N3W_T1_CORE_STACK_OTA_V1_3_R8_PHYSICAL_ACCEPTANCE
+CURRENT_TASK_ID=R8V13-07
+NEXT_TASK_ID=R8V13-08
+NEXT_TASK_BLOCKED=true
+
+EXACT_TRANSACTION=d86669e6d16bb9420191920bc2b02583e7f7207eff0b51ed3f9e6321f99389d4
+TRANSACTION_STATUS=ACTIVE
+TRANSACTION_PHASE=U10_INTERNAL_PREDECESSOR_CAPACITY_RELEASED
+RECOVERY_REQUIRED=true
+AUTHORIZATION_CLAIMED=true
+AUTHORIZATION_CONSUMED=true
+INSTALL_REPLAY_ALLOWED=false
+TARGET_ACTIVATION=BINDING
+TARGET_LOADED_IMAGE_ID=sha256:c261fa53f30508951833492ba2a19af6cfbb6aa8f2806b531d8f5c6599265306
+RECOVERY_BLOCKER=ha_usb_predecessor_launch_binding_drift
+
+PRODUCT_RECOVERY_FIX_SOURCE_HEAD=a9b76d77c2a930a21089af7fe0cc814f4db60a9a
+EXECUTION_SOURCE_HEAD=f13dc97dfaec03e0aa27447115357a7da90baf00
+RECOVERY_ARTIFACT_ID=14939405227
+RECOVERY_ARTIFACT_SHA256=9843b55453ba0025cbedae228c20e10da6b45b8284e559d2c8035876d98d42e5
+RECOVERY_MANIFEST_SHA256=489aa375fda2b0fba76ee4e9bd30ab168ce9ee00feff05ee074af5b656d1eca8
+RECOVERY_SUCCESSOR_PYZ_SHA256=d7915bc3e42531a829ab22ecb74a7148878c3a2310313e4f1ac07acc8785185e
+LIVE_RECOVERY_PYZ_SHA256=5208dadc14c2cf0024c0711de60ce0f70f5a19ea27de4e74f290d4c3c8bcfe0a
+
+U10_PREFLIGHT=tools/execution_packages/n3w/t1_ota_r8v13_07/N3W_T1_R8V13_07_U10_LIVE_REPAIR_READONLY_PREFLIGHT_20261124_01.sh
+U10_PREFLIGHT_BLOB=87a564592f0204199be061d6c823b45e0936b889
+U10_PREFLIGHT_SHA256=c1a117208aad4ccc613885f233cc32efb4b609b86f1f2cf7530fc3d36a297886
+U10_PREFLIGHT_FOCUSED_CI_RUN=45431604551
+U10_PREFLIGHT_FOCUSED_CI=SUCCESS
+U10_PREFLIGHT_FOCUSED_TESTS=59_PASSED
+U10_PREFLIGHT_PRODUCT_RECOVERY_TESTS=25_PASSED_73_DESELECTED
+U10_PREFLIGHT_PUBLIC_SAFETY=SUCCESS
+U10_PREFLIGHT_MUTATION=false
+
+NEXT_ACTION=NEW_CHAT_RUN_EXACT_U10_READONLY_PREFLIGHT_THEN_BIND_LIVE_REPAIR
+R8V13_08_AUTO_ADVANCE=false
+BROKER_OTA=DEFERRED
+HOST_REBOOT=false
+MERGE=false
+RELEASE=false
+```
+
+Authority details and failure/recovery evidence are in `docs/development/N3W_CURRENT_STATE.md`. The next conversation must fresh-rebind PR #824 and run only the exact read-only U10 preflight before preparing any live recovery mutation.
+
+```text
+CURRENT_STATE=R8V13_07_THIN_REENTRY_EXECUTOR_CI_SEALED_PENDING_NEW_CHAT_REVIEW
+MASTER_TASK_DOCUMENT=docs/development/templates/STAGE_EXECUTION_PLAN_TEMPLATE.md
+MASTER_TASK_DOCUMENT_SHA=7772f929fdaf70cfbf0a5115cf815823986635a4
+CURRENT_STATE_DOC=docs/development/N3W_CURRENT_STATE.md
+MASTER_TASK_DOCUMENT=docs/development/templates/STAGE_EXECUTION_PLAN_TEMPLATE.md
+ACTIVE_STAGE_ID=N3W_T1_CORE_STACK_OTA_V1_3_R8_PHYSICAL_ACCEPTANCE
+CURRENT_TASK_ID=R8V13-07
+NEXT_TASK_ID=R8V13-08
+NEXT_TASK_BLOCKED=true
+TASK_CHAIN_STATUS=ALIGNED
+
+PR=824
+BRANCH=review/t1-ota-r8-existing-tx-predecessor-prep-20261123
+KF152_STATUS=GUARDED
+KF153_STATUS=GUARDED
+KF154_STATUS=GUARDED
+KF154_ROOT_CAUSE=STALE_AUTHORITY_CLASSES_COLLAPSED_INTO_SINGLE_EXPIRY_ORACLE
+KF154_V1_RESULT=STOP_FALSE_BLOCKER
+KF154_V1_ACTIVE_PREPARE_AUTHORITY_TRANSACTION_ID=afbfeeb85c3ab579b62d86d347f76b7f6ee7f203b068eac028be1d18761950c3
+KF154_V2_EXECUTOR=tools/execution_packages/n3w/t1_ota_r8v13_07/N3W_T1_R8V13_07_FRESH_REACCEPTANCE_READONLY_REBIND_20261124_05.sh
+KF154_V2_EXECUTOR_IMPLEMENTATION_HEAD=a27a049ca473dd69f46e857999d090104c4c1fb4
+KF154_V2_TEST_HEAD=2221fa3e36e87d10a0d990bc5bc9b11ed436a216
+KF154_V2_CI_WIRING_HEAD=4051569c15b71f413926bd5b6d47d0fd0b1ade19
+KF154_V2_FOCUSED_CI_RUN=45387271563
+KF154_V2_FOCUSED_TESTS=28_PASSED
+KF154_V2_EXECUTOR_SHA256=474d99dbd64f0e80db9dadf7e6ab352f2abe4a73b3897003170c802145017c6c
+KF154_V2_EXECUTOR_BLOB=9c53d2a704b02de801ef646ebf2b651949517ec5
+KF154_V2_REAL_T1_RESULT=PASS
+KF154_V2_SELF_TEST_SHA256=a01012f6c91d023cdf580d4bc9216d698f15c1e5f30ae0fe75ad6dd5d199b9e6
+KF154_V2_PREPARE_AUTHORITY_STATE=ACTIVE_OLD_TERMINAL_SAFE_REPLACEABLE
+KF154_V2_INSTALL_AUTHORITY_STATE=ACTIVE_OLD_TERMINAL_SAFE_REPLACEABLE
+KF154_V2_RELEASE_AUTHORITY_STATE=ACTIVE_VALID_FOR_FRESH_PREPARE
+KF154_V2_USB_AVAILABLE_BYTES=13441150976
+KF154_V2_ROOT_AVAILABLE_BYTES=4686303232
+KF154_V2_PERSISTENT_CONFIGURATION_MUTATION=false
+R8V13_07_FRESH_TX_A_PREPARE_GATE=N3W_T1_R8V13_07_NEW_FRESH_TRANSACTION_A_PREPARE_TO_U4_20261124_01
+R8V13_07_FRESH_TX_A_PREPARE_AUTHORIZATION=APPROVED_CONSUMED_PASS
+R8V13_07_FRESH_TX_A_EXECUTOR=tools/execution_packages/n3w/t1_ota_r8v13_07/N3W_T1_R8V13_07_NEW_FRESH_TRANSACTION_A_PREPARE_TO_U4_20261124_01.sh
+R8V13_07_FRESH_TX_A_EXECUTOR_IMPLEMENTATION_HEAD=fe10f4c48269e8e90809cbdefd078066cbce98bd
+R8V13_07_FRESH_TX_A_TEST_HEAD=87ca44ce23206d8fbcce197c9146969ddaff6926
+R8V13_07_FRESH_TX_A_CI_WIRING_HEAD=ebeeb5b9bfc14e251715473afd1b3c31de16cf36
+R8V13_07_FRESH_TX_A_FOCUSED_CI_RUN=45390981353
+R8V13_07_FRESH_TX_A_FOCUSED_CI=SUCCESS
+R8V13_07_FRESH_TX_A_FOCUSED_TESTS=34_PASSED
+R8V13_07_FRESH_TX_A_EXECUTOR_BLOB=4c82a79328a4e72dd6485cdb66cab99869299027
+R8V13_07_FRESH_TX_A_EXECUTOR_DRIFT=false
+R8V13_07_FRESH_TX_A_EXECUTOR_SHA256=77c891cbbbd207a5eaa12ef91584017b5348678063990543e48f43c2cc9b5c45
+R8V13_07_FRESH_TX_A_REAL_T1_RESULT=PASS
+R8V13_07_FRESH_TX_A_TRANSACTION_ID=d86669e6d16bb9420191920bc2b02583e7f7207eff0b51ed3f9e6321f99389d4
+R8V13_07_FRESH_TX_A_TRANSACTION_STATUS=ACTIVE
+R8V13_07_FRESH_TX_A_TRANSACTION_PHASE=U4_READY_TO_INSTALL
+R8V13_07_FRESH_TX_A_ROOT_AVAILABLE_BYTES=4686041088
+R8V13_07_FRESH_TX_A_INTERNAL_CANDIDATE_REQUIRED_BYTES=2448560128
+R8V13_07_FRESH_TX_A_PREPARED_TARGET_SHA256=e52d12779f7562d3f37a265d622fbaf31e758deba5998e40cafb5a33a118b663
+R8V13_07_FRESH_TX_A_PREPARED_TARGET_SIZE=2448553472
+R8V13_07_FRESH_TX_A_PREPARED_PREDECESSOR_SHA256=6502b8cdbf706d746e32311fdaa39ffc5ca703d76f766806bbb21d3c71278d1f
+R8V13_07_FRESH_TX_A_PREPARED_PREDECESSOR_SIZE=2447090176
+R8V13_07_FRESH_TX_A_FINAL_SELF_TEST_SHA256=fd23789ae3cf611fa1b7c379ab95be5fd7d6f4bb21a36b2459674a7d8e609eda
+R8V13_07_FRESH_TX_A_TARGET_10_0_PRESENT=false
+R8V13_07_FRESH_TX_A_INSTALL_INTENT=false
+R8V13_07_FRESH_TX_A_INSTALL_AUTHORITY_ISSUED=false
+R8V13_07_FRESH_TX_A_INSTALL_AUTHORIZATION=APPROVED
+R8V13_07_FRESH_TX_A_INSTALL_GATE=N3W_T1_R8V13_07_FRESH_TRANSACTION_A_INSTALL_CUTOVER_TO_TERMINAL_20261124_01
+R8V13_07_FRESH_TX_A_INSTALL_EXECUTOR=tools/execution_packages/n3w/t1_ota_r8v13_07/N3W_T1_R8V13_07_FRESH_TRANSACTION_A_INSTALL_TO_TERMINAL_20261124_01.sh
+R8V13_07_FRESH_TX_A_INSTALL_CI_VALIDATED_HEAD=43a0d51b581f1c1636d88befd62b07ac40cf15ee
+R8V13_07_FRESH_TX_A_INSTALL_FOCUSED_CI_RUN=45400063543
+R8V13_07_FRESH_TX_A_INSTALL_FOCUSED_CI=SUCCESS
+R8V13_07_FRESH_TX_A_INSTALL_FOCUSED_TESTS=41_PASSED
+R8V13_07_FRESH_TX_A_INSTALL_EXECUTOR_BLOB=807af97000fb93d3a64a2bac6266c5a102bf56af
+R8V13_07_FRESH_TX_A_INSTALL_EXECUTOR_SHA256=33950b9162cfd32d89010a6d57d34d08e105c3b110f43eb14a9b65114fac768e
+R8V13_07_FRESH_TX_A_INSTALL_EXECUTOR_DRIFT=false
+R8V13_07_FRESH_TX_A_INSTALL_ATTEMPT01_RESULT=STOP_PREMUTATION
+R8V13_07_FRESH_TX_A_INSTALL_ATTEMPT01_ROOT_CAUSE=EXECUTOR_PYTHON_ARGUMENT_WIRING_DEFECT
+R8V13_07_FRESH_TX_A_INSTALL_ATTEMPT01_MUTATION_STARTED=false
+R8V13_07_FRESH_TX_A_INSTALL_ATTEMPT01_INSTALL_INTENT=false
+R8V13_07_FRESH_TX_A_INSTALL_ATTEMPT01_INSTALL_AUTHORITY=false
+R8V13_07_FRESH_TX_A_INSTALL_ATTEMPT01_TRANSACTION=ACTIVE_U4_READY_TO_INSTALL
+R8V13_07_FRESH_TX_A_INSTALL_AUTHORIZATION_CONSUMED=false
+R8V13_07_FRESH_TX_A_INSTALL_REPAIR_HEAD=fc8be3d7f80ef1d87589eea9add9ee311a5a5fb0
+R8V13_07_FRESH_TX_A_INSTALL_REPAIR_TEST_HEAD=3e8eebfb2cbe52e14cc7dba62be0e50a9ba08a1e
+R8V13_07_FRESH_TX_A_INSTALL_REPAIR_EXECUTOR_BLOB=400a69dc0d245dcf191313744cf404ee45927d47
+R8V13_07_FRESH_TX_A_INSTALL_REPAIR_FOCUSED_CI_RUN=45402688836
+R8V13_07_FRESH_TX_A_INSTALL_REPAIR_FOCUSED_CI_STATUS=SUCCESS
+R8V13_07_FRESH_TX_A_INSTALL_REPAIR_ACTIVE_POLLING_STOPPED=true
+R8V13_07_FRESH_TX_A_INSTALL_FINAL_SEMANTICS_HEAD=b277039df94fddefe7e3678b6f98d77a5ca99f9b
+R8V13_07_FRESH_TX_A_INSTALL_FINAL_FOCUSED_CI_RUN=45403458372
+R8V13_07_FRESH_TX_A_INSTALL_FINAL_FOCUSED_CI=SUCCESS
+R8V13_07_FRESH_TX_A_INSTALL_FINAL_FOCUSED_TESTS=43_PASSED
+R8V13_07_FRESH_TX_A_INSTALL_FINAL_EXECUTOR_BLOB=d2b1e4db2f1ca0a35fa9ff62808677dcf29e13ee
+R8V13_07_FRESH_TX_A_INSTALL_FINAL_EXECUTOR_SHA256=12dc4aa842854318e3e58fab60f79709bea07d8a687a11f2251006d4b6d326d3
+R8V13_07_FRESH_TX_A_INSTALL_RETRY_AUTHORIZATION=ORIGINAL_APPROVAL_STILL_VALID
+R8V13_07_FRESH_TX_A_INSTALL_ATTEMPT02_RESULT=STOP_PREMUTATION
+R8V13_07_FRESH_TX_A_INSTALL_ATTEMPT02_ROOT_CAUSE=EXECUTOR_FIXED_TMP_WORKDIR_STALE_COLLISION
+R8V13_07_FRESH_TX_A_INSTALL_ATTEMPT02_MUTATION_STARTED=false
+R8V13_07_FRESH_TX_A_INSTALL_ATTEMPT02_INSTALL_INTENT=false
+R8V13_07_FRESH_TX_A_INSTALL_ATTEMPT02_INSTALL_AUTHORITY=false
+R8V13_07_FRESH_TX_A_INSTALL_ATTEMPT02_TRANSACTION=ACTIVE_U4_READY_TO_INSTALL
+R8V13_07_FRESH_TX_A_INSTALL_ATTEMPT02_AUTHORIZATION_CONSUMED=false
+R8V13_07_FRESH_TX_A_INSTALL_TMP_REPAIR_HEAD=07037e42b1984d7bdfb124e302accd897cf47e6e
+R8V13_07_FRESH_TX_A_INSTALL_TMP_REPAIR_TEST_HEAD=2103624b1c36572f6ed6b15d7b36d74b7463c1d7
+R8V13_07_FRESH_TX_A_INSTALL_TMP_REPAIR_EXECUTOR_BLOB=4de7dbc81d91df6230605c3e6a7420c3031a441e
+R8V13_07_FRESH_TX_A_INSTALL_TMP_REPAIR_FOCUSED_CI_RUN=45405965744
+R8V13_07_FRESH_TX_A_INSTALL_TMP_REPAIR_FOCUSED_CI_STATUS=PENDING_AFTER_3_CHECKS
+R8V13_07_FRESH_TX_A_INSTALL_TMP_REPAIR_ACTIVE_POLLING_STOPPED=true
+KF154_V2_CI_VALIDATED_HEAD=2221fa3e36e87d10a0d990bc5bc9b11ed436a216
+KF154_V2_FOCUSED_CI_STATUS=SUCCESS
+TASK_CHAIN_STATUS=ALIGNED
+EXECUTION_METHOD_CORRECTION=REDUCE_FALSE_GATES_AND_TEXT_LEVEL_TEST_BINDING
+KF154_T1_MUTATION=false
+KF153_SOURCE_REPAIR_HEAD=90ce32ce4b6c329fd38c2771e352d129d6d00a86
+KF153_SOURCE_REGRESSION=327_PASSED_1_SKIPPED
+KF153_REAL_DOCKER_RELEASE_INTEGRATION=1_PASSED
+KF153_RECOVERY_ARTIFACT_RUN=45357836296
+KF153_RECOVERY_ARTIFACT_ID=14902399722
+KF153_RECOVERY_ARTIFACT_DIGEST_SHA256=c19280ac1fcbca7ef0de10ba2a24c0e1993898b0de988693ae14cff2c8e63a66
+KF153_RECOVERY_INSTALL_MANIFEST_SHA256=90e83d4c4ce2a25e6c9fbce0245344b8c3ba247a4b5ecc58d4e93c4ceb169877
+KF153_RECOVERY_PYZ_SHA256=5208dadc14c2cf0024c0711de60ce0f70f5a19ea27de4e74f290d4c3c8bcfe0a
+KF153_READONLY_PREFLIGHT_EXECUTOR=tools/execution_packages/n3w/t1_ota_kf153/N3W_T1_V1_3_KF153_LIVE_REPAIR_READONLY_PREFLIGHT_20261124_01.sh
+KF153_READONLY_PREFLIGHT_EXECUTOR_SHA256=9cbab3061376009338bed9dd28505c21266bcef6a9b78ac63f41125122a3305c
+KF153_READONLY_PREFLIGHT_MUTATION=false
+KF153_READONLY_PREFLIGHT_RESULT=PASS
+KF153_LIVE_PATCH_EXECUTOR=tools/execution_packages/n3w/t1_ota_kf153/N3W_T1_V1_3_KF153_LIVE_REPAIR_20261124_01.sh
+KF153_LIVE_PATCH_EXECUTOR_SHA256=1e6184ffae961bf8dbbb00361a1b90f4a6a56401a67a70f34b150e867000e6e9
+KF153_LIVE_PATCH_FOCUSED_CI_RUN=45361435421
+KF153_LIVE_PATCH_FOCUSED_CI=SUCCESS
+KF153_LIVE_PATCH_FOCUSED_TESTS=23_PASSED
+KF153_LIVE_REPAIR_AUTHORIZATION_GATE=N3W_T1_V1_3_KF153_LIVE_REPAIR_20261124_01
+KF153_LIVE_REPAIR_AUTHORIZATION_STATUS=APPROVED
+KF153_LIVE_MUTATION_AUTHORIZATION_GRANTED=true
+KF153_LIVE_REPAIR_RESULT=PASS
+KF153_LIVE_REVALIDATION=PASS
+KF153_POST_PATCH_PREDECESSOR_BINDING=PASS
+KF153_DURABLE_TRANSACTION_UNCHANGED=PASS
+KF153_APPLICATION_RUNTIME_UNCHANGED=PASS
+R8V13_07_READONLY_REBIND_EXECUTOR=tools/execution_packages/n3w/t1_ota_r8v13_07/N3W_T1_R8V13_07_FRESH_REACCEPTANCE_READONLY_REBIND_20261124_04.sh
+R8V13_07_READONLY_REBIND_EXECUTOR_SOURCE_HEAD=6b9536803d42a167fe5954bb15aa73366e2f0fdc
+R8V13_07_READONLY_REBIND_TEST_REPAIR_HEAD=194b2f655c506f456b0b0c7636a263362c9058ca
+R8V13_07_READONLY_REBIND_EXECUTOR_BLOB=df6880b684dcb845fac347243d403393465e7920
+R8V13_07_READONLY_REBIND_EXECUTOR_SHA256=eff7da9d507439e5c60ce0e864908316cedeaa41e5c656fca00db59582bede07
+R8V13_07_READONLY_REBIND_CI_VALIDATED_HEAD=194b2f655c506f456b0b0c7636a263362c9058ca
+R8V13_07_READONLY_REBIND_FOCUSED_TESTS=28_PASSED
+R8V13_07_READONLY_REBIND_EXECUTOR_CHANGED_BY_TEST_REPAIR=false
+R8V13_07_READONLY_REBIND_PRIOR_REPAIR_HEAD=fd4321ece2d27675da073978e5f15bac6b4085fb
+R8V13_07_READONLY_REBIND_PRIOR_REPAIR_EFFECTIVE=false
+R8V13_07_READONLY_REBIND_FOCUSED_CI_RUN=45384273617
+R8V13_07_READONLY_REBIND_FOCUSED_CI_STATUS=SUCCESS
+KF153_LIVE_REPAIRED_PACKAGE_DEPLOYED=true
+KF153_ROOT_CAUSE=COMPOSE_REPLACE_LABEL_MISUSED_AS_CONTAINER_OWNERSHIP_DRIFT_ORACLE
+
+FAILED_TRANSACTION_ID=afbfeeb85c3ab579b62d86d347f76b7f6ee7f203b068eac028be1d18761950c3
+FAILED_TRANSACTION_STATUS=ROLLED_BACK
+FAILED_TRANSACTION_PHASE=U8_RECOVERY_ADMISSION_COMPLETE
+FAILED_TRANSACTION_CODE=ha_usb_release_predecessor_container_drift
+RECOVERY_REQUIRED=false
+PRE_CUTOVER_PREDECESSOR_RESTORED=true
+AUTHORIZATION_CLAIMED=false
+AUTHORIZATION_CONSUMED=false
+OLD_TRANSACTION_REPLAY=false
+OLD_CONTINUATION_REPLAY=false
+
+SPARE_T1_PREDECESSOR_BINDING=PASS
+SPARE_T1_HOMEASSISTANT=local/n3w-homeassistant:2026.10.4-5881590f
+SPARE_T1_MANAGER=local/greenhouse-manager:fresh-1cae18039eee
+SPARE_T1_BROKER=local/n3w-mosquitto:2.1.2-3184566d
+SPARE_T1_TARGET_10_0_PRESENT=false
+R8V13_07_RESULT=NOT_PASS
+R8V13_08_AUTO_ADVANCE=false
+BROKER_OTA=DEFERRED
+
+CURRENT_PROGRESS=docs/development/N3W_T1_OTA_V1_3_R8V13_07_FRESH_TX_A_U4_PHYSICAL_PASS_20261124.md
+NEXT_ACTION=NEW_CHAT_INDEPENDENT_REVIEW_THIN_EXECUTOR_CONVERGENCE_THEN_RESUME_R8V13_07_IF_PASS
+UNARCHIVED_CRITICAL_RESULT_COUNT=0
+IMPORTANT_CHAT_ONLY_ARTIFACT_COUNT=0
+GITHUB_STATE_ALIGNED=true
+```
+
+- The spare T1 automatically recovered the exact 10.4 predecessor before any predecessor release or target import.
+- R8V13-07 remains NOT_PASS; R8V13-08 stays blocked.
+- KF-153 is a distinct false-drift product defect from KF-152. Source repair is under CI; no live patch, fresh transaction, Broker OTA, reboot, merge or release is authorized by this pointer.
+
 ## Current T1 Core Stack authority index
 
-### 2026-11-20 — T1 Core Stack OTA V1.2 architecture authority
+### 2026-11-23 — KF-144 live repair pre-execution ready
 
-- Product architecture: [T1 Core Stack OTA V1.2](N3W_T1_CORE_STACK_OTA_PRODUCT_ARCHITECTURE_V1.2_20261119.md). Implementation and live alignment are pending.
-- Exact design source: [fixed architecture document](https://github.com/chrenguo-stack/HomeAssistant/blob/480afb109de59477b11f6d1cdf794f656eb39805/docs/development/N3W_T1_CORE_STACK_OTA_PRODUCT_ARCHITECTURE_V1.2_20261119.md),
-  blob `82479d9723aace8555df0f24550c738b1074c977`.
-- Transition evidence: [fixed handoff](https://github.com/chrenguo-stack/HomeAssistant/blob/b63f391ae6e087a648be17d3fac7dcaafcf6442c/docs/development/N3W_T1_CORE_STACK_OTA_V1_2_ARCHITECTURE_AUTHORITY_TO_MAIN_MERGE_NEW_CHAT_HANDOFF_V1.0_20261120.md).
-- PRs #807, #809, #810 and #811 are open drafts. Their classification belongs to
-  `N3W_T1_OTA_V1_2_PRE_ALIGNMENT_REPOSITORY_CONVERGENCE`, which starts separately.
+- Fresh spare-T1 read-only preflight returned a raw `STOP_DRIFT` only because the helper required `ha-prepare-authority.json` to be absent.
+- The observed prepare authority SHA256 `113ee964...` is the exact archived U3→U4 authority and is expired; source retirement does not consult it. Reclassified as `SAFE_EQUIVALENT_PASS`, not product/runtime drift.
+- U4 transaction remains exact: ACTIVE `U4_READY_TO_INSTALL`, file SHA256 `a22a4260...`, failure `ha_usb_predecessor_acceptance_baseline_unavailable`, authorization unclaimed/unconsumed, target 10.0 absent.
+- HA/Manager/Broker images and restart counts are exact; USB ext4/N3W-UPDATE transaction binding is exact; live updater remains `0ec63d65...`.
+- Repaired HA artifact `14818806074`: ZIP digest `46bc0cc8...`, manifest `ef8e040f...`, new pyz `eee49d52...`.
+- Historical deployed artifact `14808549839` and repaired artifact `14818806074` have byte-identical ten non-pyz payloads; only `ha-recovery.pyz` differs.
+- Manager successor artifact remains `14819845760`.
+- Pre-execution authority: `docs/development/N3W_T1_OTA_V1_3_KF144_LIVE_REPAIR_PREEXECUTION_PACKAGE_20261123.md`.
+- Current stop: no new live authorization; stop before updater control-plane quiesce / pyz replacement.
+
+
+### 2026-11-23 — KF-144 source / CI / package closure; live repair pending
+
+- PR #824 executable source head: `1fbe674e25edb4c6fb1a3740042778adc55def68`.
+- Exact-head CI: 22/22 workflows SUCCESS, 0 FAILURE, 0 RUNNING/PENDING.
+- KF-144 root cause: live HA predecessor did not activate `n3w_ota_monitoring`; legacy Manager lacked self-test; latest natural replay telemetry was stale, so predecessor acceptance baseline was structurally unreachable.
+- Last verified live transaction: ACTIVE `U4_READY_TO_INSTALL`, file SHA256 `a22a4260...`, failure `ha_usb_predecessor_acceptance_baseline_unavailable`; authorization unclaimed/unconsumed, target 10.0 unloaded, HA/Manager/Broker healthy.
+- Live Generic V2 baseline SHA256: `78404869cda4b6fe14226b514623880b76045cd9a58a149f063d61edf57dd199`.
+- Manager successor target: `local/greenhouse-manager:fresh-1cae18039eee`, image ID `sha256:9547078268e5...`, tar SHA256 `bbce0ee5c399...`.
+- KF-144 Manager-only package: run `45175810919`, artifact `14819845760`, artifact digest `sha256:362c300922816730d4209d450b376769c19319a34d594d2c3a90ea2e31ab143a`, Generic V2 updater pyz SHA256 `d43036f333872e2e25272b26552809c8d40cd822efc8f0d414e71878594bf2bc`.
+- Repaired HA recovery package: run `45175810759`, artifact `14818806074`, artifact digest `sha256:46bc0cc890b791de8219cabb12eb162136027c2ad7d6ef1c4fb4d3c21a2f009d`, install manifest SHA256 `ef8e040fabe2fa1619d1ee28fce1785a535ef85edd15f8f4d416ed780e08fe07`.
+- KF-144 status: `SOURCE_CI_CLOSED_LIVE_REPAIR_PENDING`; not yet GUARDED.
+- Next live order: fresh rebind → updater-only patch → retire proven no-mutation U4 failure → Generic V2 Manager successor → candidate monitoring activation/self-test → fresh HA PREPARE.
+- Broker OTA remains deferred.
+- Closure: [KF-144 source / CI / package closure](N3W_T1_OTA_V1_3_KF144_SOURCE_CI_PACKAGE_CLOSURE_20261123.md).
+- Current continuation handoff: [KF-144 source closed → live repair](N3W_T1_OTA_V1_3_KF144_SOURCE_CLOSED_TO_LIVE_REPAIR_NEW_CHAT_HANDOFF_V1.0_20261123.md), formal V1.4 because mini handoff is fail-closed for pending live mutation.
+
+
+### 2026-11-23 — T1 Core Stack OTA V1.3 architecture authority
+
+- Product architecture: [T1 Core Stack OTA V1.3](N3W_T1_CORE_STACK_OTA_PRODUCT_ARCHITECTURE_V1.3_20261123.md), blob `4f2a2a269ca492f5787b25a869a5a38889ae6aaa`.
+- V1.3 supersedes V1.2 for future implementation and acceptance; V1.2 remains historical evidence.
+- Product USB minimum is 16GB or larger; 14 GiB measured usable capacity is the machine-verifiable media floor, while each variable payload still performs per-operation dynamic free-space admission.
+- Current executable repair head is `a758239642f7cd54296548ae8b07a0d8cdc5f479`; exact source/test head is `c702dda43780892d477bc1a10141d98abc0d8229`.
+- Exact CI for `c702dda4...`: 19 applicable SUCCESS, 0 FAILURE, 0 CANCELLED, 0 RUNNING and 2 expected path-gated SKIPPED.
+- Current exact recovery artifact: HA target-binding run `45124757720`, artifact `14795440698`, ZIP SHA256 `3bd2f94d2bd64fc35106f299fef08559d0a55c42852ce736d1e5a931cd09459e`, manifest SHA256 `6fdaa8a5c8b8c2a2f388bd536e276238edd0ae05f0a7ad23948409953ee16dd4`, pyz SHA256 `ae7c74a260f6023e19a0d63f2542f7c1bbc2693c032763270047771e435d3e5c`.
+- Live spare T1 updater-only patch `N3W_T1_V1_3_U4_IDENTITY_PATCH_20261123_01` is PASS: source/test head `c702dda43780892d477bc1a10141d98abc0d8229`, artifact `14795440698`, pyz SHA256 `ae7c74a260f6023e19a0d63f2542f7c1bbc2693c032763270047771e435d3e5c`.
+- Fresh schema-v2 live acceptance `N3W_T1_V1_3_SCHEMA_V2_PREPARE_U3_TO_U4_20261123_02` is PASS. The same transaction is ACTIVE `U4_READY_TO_INSTALL` with file SHA256 `bb46f3ba6f27b2c03194e79af3cb62a4d1302d17586e1a366169b6a61af84aa1`.
+- U4 prepared materials are exact: target portable identity `bb482735...`, predecessor portable identity `959df8e3...`; target 10.0 remains unloaded and no install authority exists.
+- HA/Manager/Broker remained healthy, updater socket/timer remained armed, and remote staging cleanup PASS.
+- KF-143 live acceptance is PASS and the known failure is now GUARDED.
+- U4→U5 Attempt 01 stopped before mutation because the manually materialized release pin was expired. Read-only diagnosis proved schema/mode/manifest/release/predecessor bindings exact.
+- Successor `N3W_T1_V1_3_U4_TO_U5_PIN_REFRESH_INSTALL_INTENT_20261123_02` refreshed only pin expiry and PASSed.
+- The same transaction is now ACTIVE `U5_INSTALL_REQUESTED_REVALIDATING` with file SHA256 `a9cda0e38b4db74b284a1c327923c4d24bedc9a19ebce0605c686fee7129549e`.
+- Transaction authorization remains unclaimed/unconsumed, install authority is absent, target 10.0 remains unloaded, HA/Manager/Broker are healthy, and updater socket/timer remain armed.
+- Current stop boundary is U5 before install-authority issuance. The next separate gate is the exact U5 install authority and full 10.4→10.0 transaction.
+- U4→U5 closure: [V1.3 U4→U5 install-intent closure](N3W_T1_OTA_V1_3_U4_TO_U5_INSTALL_INTENT_CLOSURE_20261123.md).
+- U3→U4 closure: [V1.3 schema-v2 U3→U4 live acceptance closure](N3W_T1_OTA_V1_3_SCHEMA_V2_U3_TO_U4_LIVE_ACCEPTANCE_CLOSURE_20261123.md).
+- Prior patch closure: [V1.3 U4 identity patch execution closure](N3W_T1_OTA_V1_3_U4_IDENTITY_PATCH_EXECUTION_CLOSURE_20261123.md).
+- Historical execution handoff: [V1.3 U4 identity patch execution handoff](N3W_T1_OTA_V1_3_U4_IDENTITY_PATCH_EXECUTION_NEW_CHAT_HANDOFF_V1.0_20261123.md).
+- Historical handoff [V1.3 source closure → R8 reacceptance](N3W_T1_OTA_V1_3_SOURCE_CLOSURE_TO_R8_REACCEPTANCE_NEW_CHAT_HANDOFF_V1.0_20261123.md) is superseded for live-state continuation but retained as history.
+- Source alignment: [V1.3 dynamic USB capacity source alignment](N3W_T1_OTA_V1_3_DYNAMIC_USB_CAPACITY_SOURCE_ALIGNMENT_20261123.md).
 
 ### 2026-11-06 — PR #788 clean successor: mandatory-USB HA OTA R4 source converged
 
@@ -25,15 +1097,18 @@
 - No T1 access, USB formatting, Docker mutation, service restart, live apply, credential mutation or board access occurs.
 - Next gate remains `N3W_T1_HOMEASSISTANT_USB_MANDATORY_OTA_P5_R5_REAL_T1_READONLY_PREFLIGHT_20261106_01`, requiring separate explicit authorization.
 
-## Task-navigation framework
+## 2026-11-23 — R8 predecessor preparation held at U1 for V1.3
 
-- Governance authority: [STAGE_EXECUTION_PLAN_STANDARD.md](STAGE_EXECUTION_PLAN_STANDARD.md).
-- Blank plan source: [STAGE_EXECUTION_PLAN_TEMPLATE.md](templates/STAGE_EXECUTION_PLAN_TEMPLATE.md).
-- Current binding status: `ACTIVE_STAGE_EXECUTION_PLAN=UNBOUND`;
-  `TASK_CHAIN_STATUS=FRAMEWORK_READY_TASKS_PENDING`.
-- A future active stage plan will become the task-chain authority; this index and
-  `N3W_CURRENT_STATE.md` will only point to the current coordinate on that chain.
-- Existing technical authorities and `NEXT_ONE_GATE` records below are not changed by this scaffold.
+- The fresh HA transaction remains exact `U1_PREPARE_REQUESTED`; it is valid and must not be recreated.
+- Live Home Assistant remains exact `local/n3w-homeassistant:2026.10.4-5881590f`; Manager and Broker remain unchanged and healthy.
+- Exact 2026.10.0 candidate remains materialized internally; the target image is not loaded and no new USB transaction directory has been created.
+- Existing ext4 USB remains the bound preparation media; it is not reformatted.
+- The previously proposed static-reserve U1→U4 command is retired and must not run.
+- The live T1 updater is not V1.3. No V1.3 updater deployment occurred during design/source/test work.
+- Exact V1.3 CI/package closure is complete. Next gate is a fresh read-only live rebind, followed by a new explicit authorization bound to source `51bd2ce8...` and recovery artifact `14789063554`; only then may the updater be deployed without advancing the HA transaction.
+- The existing U1 is retained as V1.3 compatibility/takeover evidence. R5-R7 are not fully rerun; only affected targeted checks are required. Final R8 acceptance requires a separate fresh V1.3 product-path 10.0 -> 10.4 transaction.
+- Live U1 evidence: PR #824 comment `7090376245`.
+- V1.3 source alignment: [dynamic USB capacity source alignment](N3W_T1_OTA_V1_3_DYNAMIC_USB_CAPACITY_SOURCE_ALIGNMENT_20261123.md).
 
 ## 2026-11-06 — Home Assistant mandatory-USB OTA R4 host integration CLOSED_PASS
 
@@ -5415,3 +6490,56 @@ The next gate is repository-only PR #437 merge-readiness review. It must verify 
 - KF-129 remains OPEN pending exact-image and real T1/live acceptance.
 - No T1 access, Board access, production deployment or merge is part of this source closure.
 - Boundary: source repair CLOSED_PASS; stop before exact production artifact deployment, T1 recovery, Board D pairing or merge.
+
+
+R8V13_07_SOURCE_AUDIT_DOCUMENT=docs/development/N3W_T1_OTA_V1_3_R8V13_07_SOURCE_LEVEL_END_TO_END_AUDIT_20261124.md
+R8V13_07_LIVE_PYZ_SOURCE_AUTHORITY=90ce32ce4b6c329fd38c2771e352d129d6d00a86
+R8V13_07_CORE_SOURCE_DRIFT=false
+R8V13_07_CORE_STATE_MACHINE_REOPEN_REQUIRED=false
+R8V13_07_OUTER_EXECUTOR_VALIDATION=FAIL
+R8V13_07_EXECUTOR_DIRECT_SSH_RESUME_PENDING=REMOVE
+R8V13_07_EXECUTOR_U5_U6_REENTRY=REQUIRED
+R8V13_07_EXECUTOR_DURABLE_STATE_CLASSIFICATION=REQUIRED
+R8V13_07_EXECUTOR_SYSTEMD_WORKER_OWNERSHIP=REQUIRED
+R8V13_07_EXECUTOR_OLD_AUTHORITY_BINDING_GATE=REMOVE
+R8V13_07_EXECUTOR_OUTER_MONITORING_SELF_TEST=REMOVE
+R8V13_07_EXECUTION_PATH_CI=REQUIRED
+R8V13_07_LIVE_T1_EXECUTION=BLOCKED_PENDING_NEW_CHAT_INDEPENDENT_EXECUTOR_REVIEW
+R8V13_08_BLOCKED=true
+NEXT_ACTION=DESIGN_AND_IMPLEMENT_THIN_REENTRY_AWARE_R8V13_07_EXECUTOR_AFTER_EXPLICIT_SCOPE_APPROVAL
+
+
+R8V13_07_THIN_EXECUTOR=tools/execution_packages/n3w/t1_ota_r8v13_07/N3W_T1_R8V13_07_THIN_REENTRY_AWARE_INSTALL_TO_TERMINAL_20261124_01.py
+R8V13_07_RETIRED_EXECUTOR=tools/execution_packages/n3w/t1_ota_r8v13_07/N3W_T1_R8V13_07_FRESH_TRANSACTION_A_INSTALL_TO_TERMINAL_20261124_01.sh
+R8V13_07_RETIRED_EXECUTOR_EXECUTABLE=false
+R8V13_07_THIN_EXECUTOR_U4_ENTRY=true
+R8V13_07_THIN_EXECUTOR_U5_REENTRY=true
+R8V13_07_THIN_EXECUTOR_U6_PREDESTRUCTIVE_REENTRY=true
+R8V13_07_THIN_EXECUTOR_PRODUCT_RECOVERY_HANDOFF=true
+R8V13_07_THIN_EXECUTOR_SYSTEMD_WORKER=n3w-t1-ha-recovery-retry.service
+R8V13_07_THIN_EXECUTOR_DIRECT_RESUME_PENDING=false
+R8V13_07_THIN_EXECUTOR_LOCAL_MUTATION_FLAGS=false
+R8V13_07_THIN_EXECUTOR_HARDCODED_OLD_AUTHORITY_BINDING=false
+R8V13_07_THIN_EXECUTOR_PRECUTOVER_ROLLBACK_TERMINAL_SUPPORTED=true
+R8V13_07_THIN_EXECUTION_PATH_TEST=tests/tools/test_n3w_t1_ota_r8v13_07_thin_reentry_executor.py
+R8V13_07_THIN_EXECUTOR_AUTHORIZATION=APPROVED
+
+
+R8V13_07_THIN_EXECUTOR_CONVERGENCE_DOC=docs/development/N3W_T1_OTA_V1_3_R8V13_07_THIN_REENTRY_EXECUTOR_CONVERGENCE_20261124.md
+R8V13_07_THIN_EXECUTOR_CI_CANDIDATE_HEAD=80f2befd4636ba6b1f17b1d2b9f1c7701377ed06
+R8V13_07_THIN_EXECUTOR_BLOB=9e8d48ae49fef6917be0b511caaf6b228e3d0e76
+R8V13_07_THIN_EXECUTOR_ORCHESTRATION_TEST_COUNT=21
+R8V13_07_THIN_EXECUTOR_FOCUSED_CI_RUN=45412793881
+R8V13_07_THIN_EXECUTOR_FOCUSED_CI_STATUS=SUCCESS
+R8V13_07_THIN_EXECUTOR_ACTIVE_POLLING_STOPPED=true
+R8V13_07_THIN_EXECUTOR_SOURCE_REVIEW=PASS
+R8V13_07_THIN_EXECUTOR_PHYSICAL_EXECUTION_READY=false_PENDING_NEW_CHAT_REVIEW
+
+R8V13_07_THIN_EXECUTOR_CI_EXECUTED_HEAD=dca5658b653a2c16e40912ff8fff2abd8c0ff3a5
+R8V13_07_THIN_EXECUTOR_FINAL_EXECUTOR_BLOB=9e8d48ae49fef6917be0b511caaf6b228e3d0e76
+R8V13_07_THIN_EXECUTOR_FINAL_EXECUTOR_SHA256=70b648fb03231723efcbea568fe373fdd57db5dc49aa7048c04392edaa3d691c
+R8V13_07_THIN_EXECUTOR_FOCUSED_SUITE=56_PASSED
+R8V13_07_THIN_EXECUTOR_PRODUCT_RECOVERY_SUITE=25_PASSED_71_DESELECTED
+R8V13_07_THIN_EXECUTOR_CI_SEALING=PASS
+R8V13_07_THIN_EXECUTOR_SUPERSEDED_CANCELLED_RUN=45412479065
+R8V13_07_THIN_EXECUTOR_NEXT_REVIEW=NEW_CHAT_INDEPENDENT_SOURCE_AND_CI_REVIEW

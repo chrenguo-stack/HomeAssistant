@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 
 import n3w_t1_core_updater_v2 as core
+from n3w_t1_core_updater_release_contract import ReleasePin
 from n3w_t1_core_updater_v2_common import (
     APPLY_CONFIRMATION_V2,
     ROLLBACK_CONFIRMATION_V2,
@@ -21,6 +22,7 @@ from n3w_t1_core_updater_v2_common import (
     sha256_file,
 )
 from n3w_t1_core_updater_v2_state import V2StateStore
+from test_n3w_t1_core_updater_a2 import SimulatedManagerDataRecovery
 
 TARGET_PATH = ROOT / "infra/n3w-t1/upgrades/manager-5b32e1ae8210.json"
 BASELINE_PATH = ROOT / "infra/n3w-t1/clean-reference/u0-upgrade-baseline-a-20261104.json"
@@ -149,6 +151,18 @@ class ReferenceV2Host:
         assert component == "manager"
         assert self.modes[component] == "dynamic"
 
+    def require_manager_recovery_guard(self):
+        pass
+
+    def manager_recovery_boot_identity(self) -> str:
+        return "b" * 64
+
+    def assert_manager_data_quiesced(self):
+        pass
+
+    def manager_data_recovery(self, state_root):
+        return SimulatedManagerDataRecovery()
+
     def release_component_guard(self) -> None:
         self.events.append("release-guard")
 
@@ -258,6 +272,10 @@ def test_u1_v2_exact_package_against_frozen_pre_u1_reference(
     assert planned["rollback_available"] is True
 
     monkeypatch.setattr(core.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(
+        updater, "_recheck_install_admission",
+        lambda *args, **kwargs: ("a" * 64, ReleasePin(1, "b" * 64, "c" * 64, "d" * 64)),
+    )
     applied = updater.apply(
         target,
         baseline,
@@ -266,6 +284,11 @@ def test_u1_v2_exact_package_against_frozen_pre_u1_reference(
         confirmation=APPLY_CONFIRMATION_V2,
     )
     assert applied["transaction_status"] == "COMMITTED"
+    acceptance = store.read()["manager_data"]["target_acceptance"]
+    assert acceptance == applied["target_acceptance"]
+    assert acceptance["boot"] == host.manager_recovery_boot_identity()
+    assert acceptance["attempts"] == 1
+    assert acceptance["verdict"] == "PASS"
     assert host.bindings["manager"] == target.target_image_ref
     assert host.bindings["homeassistant"] == baseline.stack_images["homeassistant"]
     assert host.bindings["broker"] == baseline.stack_images["broker"]
@@ -275,8 +298,10 @@ def test_u1_v2_exact_package_against_frozen_pre_u1_reference(
     assert status_after["transaction"]["status"] == "COMMITTED"
     assert status_after["transaction"]["target"]["schema"] == "gh.n3w-t1-core-updater-target/2"
 
-    rolled_back = updater.rollback(confirmation=ROLLBACK_CONFIRMATION_V2)
-    assert rolled_back["transaction_status"] == "ROLLED_BACK"
-    assert host.bindings["manager"] == manager_a
+    committed = store.path.read_bytes()
+    with pytest.raises(UpdaterV2Error, match="committed_transaction_rollback_forbidden"):
+        updater.rollback(confirmation=ROLLBACK_CONFIRMATION_V2)
+    assert store.path.read_bytes() == committed
+    assert host.bindings["manager"] == target.target_image_ref
     assert host.bindings["homeassistant"] == baseline.stack_images["homeassistant"]
     assert host.bindings["broker"] == baseline.stack_images["broker"]

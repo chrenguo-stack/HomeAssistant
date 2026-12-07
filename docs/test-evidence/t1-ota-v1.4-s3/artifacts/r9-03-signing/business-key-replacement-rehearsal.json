@@ -1,0 +1,32 @@
+{
+  "run_id": 47605090837,
+  "job_id": 145941770384,
+  "artifact_id": 15968895705,
+  "artifact_zip_sha256": "75b34dee1c407c4a47b1c58e1c93c87b3f6c016cf24e6d68b204d9224914e201",
+  "actions": {
+    "broker": "KEEP",
+    "homeassistant": "KEEP",
+    "manager": "UPGRADE"
+  },
+  "archive_bytes": 209013760,
+  "archive_sha256": "2a13b87995924a8d2f105dfe67042ce6bf47eee3f0fad26b0a939361bb586976",
+  "blocked_wrong_signer_and_old_index_drift": true,
+  "compatibility_sha256": "585ceda6ee894419c8a945afe1bc3e927c46d0162b0d645e4c90a740434a7c99",
+  "plan_id": "75d00597fc94b2d4bddc9c75da4fbdebf7e7552f3989a7b47a5067ccd94afd10",
+  "predecessor_release_id": "9368976c0ff9692e63859f365d2bde3782c29700e03f1b295bbda6b6aff2e29d",
+  "predecessor_runtime_sha256": "c02ebafb652a7d8ba57810bfd545dcffcd96bf64d2a4380da7e7ac53d7d0aaf7",
+  "receipt_sha256": "e00920e8163eee66ce5caa95225686903e42b48fdf99a734bf56268cc4929557",
+  "rehearsal": "PASS",
+  "replacement_rehearsal": {
+    "new_release_verified_with_replacement_key": true,
+    "old_key_cannot_verify_new_index": true,
+    "older_sequence_rejected": true,
+    "previous_index_verified_with_old_key": true,
+    "result": "PASS",
+    "wrong_previous_key_and_changed_approval_rejected": true
+  },
+  "runtime_contract_action": "KEEP",
+  "scope": "temporary_ed25519_key_and_previous_index_fixture",
+  "sequence": 6,
+  "target_release_id": "14e9aef6b781c7545bafec9b4e5db720da2d0c34fb834a9e7fdab05b48baae72"
+}

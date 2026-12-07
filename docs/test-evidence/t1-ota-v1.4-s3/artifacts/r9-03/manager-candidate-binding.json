@@ -1,0 +1,12 @@
+{
+  "archive_bytes": 208995328,
+  "archive_sha256": "dd1ca761054bb8c772ad332a4b08c0276a35ec6317d396e1ace2f18eae3ea1db",
+  "base_image": "python:3.11-slim@sha256:db20d8506e2f15b6db39b40b6015ca46bae855dec6dd326d462cfe79ae972893",
+  "config_id": "sha256:82db3d3b54ad8fb6d9942e006e823bd6bed89329b49701c27afb6b81889b1d53",
+  "manager_image": "local/greenhouse-manager:fresh-323baf0a0916",
+  "manager_subtree": "e31a66f3fdf6439c9c226cbd520393bf18f97ba3",
+  "platform": "linux/arm64",
+  "purpose": "R9-03 isolated source candidate",
+  "source_head": "323baf0a0916d5f3fe72af2b566ce7ba792bd6b4",
+  "source_tree": "f568a9e070c2cd411e81e6b2604e74fdc5dd6c89"
+}

@@ -41,8 +41,12 @@ from n3w_t1_core_updater_v2_common import (
     COMPONENTS,
     IMAGE_BINDINGS,
     IMAGE_PREFIXES,
+    converge_broker_compose,
+    converge_broker_env,
     converge_homeassistant_compose,
     converge_homeassistant_env,
+    restore_broker_compose,
+    restore_broker_env,
     restore_homeassistant_compose,
     restore_homeassistant_env,
     rewrite_component_env,
@@ -83,11 +87,61 @@ MQTT_IDENTITY_FILES = {
         "/opt/greenhouse-secrets/mqtt/homeassistant/mqtt-bootstrap.json"
     ),
 }
+MANAGER_DATA_BINDS = {
+    "/var/lib/greenhouse-manager/manager": Path("/var/lib/greenhouse-manager/manager"),
+    "/var/lib/greenhouse-manager/n3w": Path("/var/lib/greenhouse-manager/n3w"),
+}
+MANAGER_DATA_PATHS = {
+    "GH_PAIRING_DB_PATH": "/var/lib/greenhouse-manager/manager/manager-state.sqlite3",
+    "GH_HISTORY_DB_PATH": "/var/lib/greenhouse-manager/manager/manager-state.sqlite3",
+    "GH_N3W_REPLAY_DB_PATH": "/var/lib/greenhouse-manager/n3w/replay.sqlite3",
+    "GH_N3W_RELAY_AUTHORIZATION_DB_PATH": "/var/lib/greenhouse-manager/n3w/relay-authorization.sqlite3",
+    "GH_N3W_RELAY_KEY_DIR": "/var/lib/greenhouse-manager/n3w/relay-keys",
+    "GH_N3W_PEER_TRUST_DB_PATH": "/var/lib/greenhouse-manager/n3w/system-peer-trust.sqlite3",
+    "GH_N3W_CREDENTIAL_LIFECYCLE_DB_PATH": "/var/lib/greenhouse-manager/n3w/credential-lifecycle.sqlite3",
+}
+MANAGER_DEFAULT_DATA_PATHS = {"GH_N3W_PEER_TRUST_DB_PATH", "GH_N3W_CREDENTIAL_LIFECYCLE_DB_PATH"}
+MANAGER_EPHEMERAL_MOUNTS = {"/tmp", "/run/greenhouse-manager"}
+
+
+def _overlaps_directory(path: Path, directory: Path) -> bool:
+    return path.is_relative_to(directory) or directory.is_relative_to(path)
+
+
+def _validate_manager_data_mounts(mounts: list[dict[str, Any]], *, runtime: bool) -> None:
+    bound = set()
+    for mount in mounts:
+        if runtime:
+            kind, source, target, writable = (mount.get(key) for key in ("Type", "Source", "Destination", "RW"))
+        else:
+            kind, source, target = (mount.get(key) for key in ("type", "source", "target"))
+            read_only = mount.get("read_only", False)
+            writable = not read_only if type(read_only) is bool else None
+        if not isinstance(target, str) or not Path(target).is_absolute() or ".." in Path(target).parts or type(writable) is not bool:
+            raise UpdaterError("manager_data_mount_invalid")
+        if target in MANAGER_DATA_BINDS:
+            if kind != "bind" or source != str(MANAGER_DATA_BINDS[target]) or not writable or target in bound:
+                raise UpdaterError("manager_data_mount_drift")
+            bound.add(target)
+        elif any(_overlaps_directory(Path(target), Path(root)) for root in MANAGER_DATA_BINDS):
+            raise UpdaterError("manager_data_mount_shadowed")
+        elif writable and not (kind == "tmpfs" and target in MANAGER_EPHEMERAL_MOUNTS):
+            raise UpdaterError("manager_data_writable_mount_unscoped")
+    if bound != MANAGER_DATA_BINDS.keys():
+        raise UpdaterError("manager_data_mount_missing")
+
+
+def _validate_manager_data_paths(environment: dict[str, Any]) -> None:
+    for key, expected in MANAGER_DATA_PATHS.items():
+        default = expected if key in MANAGER_DEFAULT_DATA_PATHS else None
+        if environment.get(key, default) != expected:
+            raise UpdaterError("manager_data_setting_drift")
 
 
 class LocalHost:
-    def __init__(self) -> None:
+    def __init__(self, *, allow_boot_starting: bool = False) -> None:
         self._component_guard_fd: int | None = None
+        self._allow_boot_starting = allow_boot_starting
 
     def _run(
         self,
@@ -327,10 +381,12 @@ class LocalHost:
             check=False,
         )
         state = state_result.stdout.decode().strip()
-        if state_result.returncode not in {0, 1} or state not in {
-            "running",
-            "degraded",
-        }:
+        acceptable_states = {"running", "degraded"}
+        if self._allow_boot_starting:
+            # Recovery may itself be part of systemd's boot transaction.
+            # All component-specific health gates below remain mandatory.
+            acceptable_states.add("starting")
+        if state_result.returncode not in {0, 1} or state not in acceptable_states:
             raise UpdaterError("system_state_not_acceptable")
 
         failed_result = self._run(
@@ -612,7 +668,7 @@ class LocalHost:
         mode = self.image_binding_modes_v2()[component]
         if mode == "dynamic":
             return
-        if component == "homeassistant" and mode == "legacy_static":
+        if component in {"homeassistant", "broker"} and mode == "legacy_static":
             return
         raise UpdaterError(
             f"{component}_runtime_template_convergence_required"
@@ -756,7 +812,7 @@ class LocalHost:
         if snapshot.get("homeassistant_http_status") not in {200, 401}:
             raise UpdaterError("homeassistant_http_not_ready")
 
-    def observe_v2(self) -> dict[str, Any]:
+    def _observe_runtime_bindings_v2(self) -> dict[str, Any]:
         snapshot = self._observe_running_base_v2()
         rendered = snapshot["compose_render"]
         bindings, binding_modes = self._image_binding_authority_v2(rendered)
@@ -774,22 +830,79 @@ class LocalHost:
                 raise UpdaterError(f"{component}_runtime_missing")
             if runtime.get("image_ref") != bindings[component]:
                 raise UpdaterError(f"{component}_runtime_image_drift")
-        authenticated = {
-            service: self._mqtt_authenticated(service)
-            for service in ("manager", "homeassistant")
-        }
         return {
             **snapshot,
             "image_bindings": bindings,
             "image_binding_modes": binding_modes,
-            "mqtt_authenticated": authenticated,
+        }
+
+    def observe_v2(self) -> dict[str, Any]:
+        return {
+            **self._observe_runtime_bindings_v2(),
+            "mqtt_authenticated": {
+                service: self._mqtt_authenticated(service)
+                for service in ("manager", "homeassistant")
+            },
             "homeassistant_http_status": self._homeassistant_http_status(
                 allow_unavailable=True
             ),
         }
 
+    def _read_ha_receipts(self, container_id: str) -> bytes:
+        from n3w_t1_core_updater_ha_monitoring_evidence import READ_HA_RECEIPTS
+
+        return self._run(
+            ("docker", "exec", container_id, "python3", "-I", "-c", READ_HA_RECEIPTS), timeout=5,
+        ).stdout
+
+    def _request_ha_monitoring_self_test(self, container_id: str, challenge: str, started_ns: int) -> None:
+        from n3w_t1_core_updater_ha_monitoring_evidence import REQUEST_MANAGER_SELF_TEST
+
+        self._run((
+            "docker", "exec", container_id, "python3", "-I", "-c", REQUEST_MANAGER_SELF_TEST,
+            challenge, str(started_ns),
+        ), timeout=5)
+
+    def observe_broker_monitoring(self, snapshot: dict[str, Any], *, self_test: bool = False) -> str | None:
+        """Return a fresh receipt from the exact sampled services."""
+        from n3w_t1_core_updater_ha_monitoring_evidence import LocalHaMonitoringEvidence
+
+        service = snapshot["compose_render"]["services"]["manager"]
+        environment = service.get("environment", {})
+        system_id = environment.get("GH_SYSTEM_ID")
+        replay_path = MANAGER_DATA_PATHS["GH_N3W_REPLAY_DB_PATH"]
+        mounts = service.get("volumes")
+        if (
+            not isinstance(system_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{3,64}", system_id)
+            or environment.get("GH_N3W_REPLAY_DB_PATH") != replay_path
+            or not isinstance(mounts, list) or not all(isinstance(item, dict) for item in mounts)
+        ):
+            return None
+        _validate_manager_data_mounts(mounts, runtime=False)
+        replay_root = MANAGER_DATA_BINDS[str(Path(replay_path).parent)]
+
+        def bound_runtime(component: str) -> dict[str, Any]:
+            runtime = self._runtime(component)
+            if runtime != snapshot["runtime"][component]:
+                raise UpdaterError("broker_monitoring_runtime_changed")
+            return runtime
+
+        observer = LocalHaMonitoringEvidence(
+            system_id, replay_root / Path(replay_path).name, bound_runtime, self._read_ha_receipts,
+            self._request_ha_monitoring_self_test if self_test else None,
+        )
+        evidence = observer.run_self_test() if self_test else observer.observe({}, fallback=False)
+        return evidence.sha256 if evidence.verdict == "PASS" else None
+
     def observe_state_v2(self) -> dict[str, Any]:
+        return self._observe_state_v2(self.observe_v2)
+
+    def observe_manager_recovery_state(self) -> dict[str, Any]:
+        return self._observe_state_v2(self._observe_runtime_bindings_v2)
+
+    def _observe_state_v2(self, observe_running) -> dict[str, Any]:
         owner_state = self._systemctl("is-active", SERVICES_UNIT)
+        broker_owner_state = self._systemctl("is-active", BROKER_UNIT)
         counts = {
             name: self._running_count(name)
             for name in ("manager", "homeassistant", "broker")
@@ -797,6 +910,7 @@ class LocalHost:
         bindings, binding_modes = self._image_binding_authority_v2()
         base = {
             "services_owner_state": owner_state,
+            "broker_owner_state": broker_owner_state,
             "running_counts": counts,
             "image_bindings": bindings,
             "image_binding_modes": binding_modes,
@@ -815,10 +929,21 @@ class LocalHost:
                 "health_state": "NOT_RUNNING",
             }
         if (
+            owner_state in {"inactive", "failed"}
+            and broker_owner_state in {"inactive", "failed"}
+            and counts == {"manager": 0, "homeassistant": 0, "broker": 0}
+        ):
+            return {
+                **base,
+                "application_state": "broker_and_services_stopped",
+                "snapshot": None,
+                "health_state": "NOT_RUNNING",
+            }
+        if (
             owner_state == "active"
             and counts == {"manager": 1, "homeassistant": 1, "broker": 1}
         ):
-            snapshot = self.observe_v2()
+            snapshot = observe_running()
             return {
                 **base,
                 "application_state": "running",
@@ -836,16 +961,219 @@ class LocalHost:
             "health_state": "FAILED",
         }
 
+    def docker_volume_names(self) -> tuple[str, ...]:
+        raw = self._run(
+            ("docker", "volume", "ls", "--format", "{{.Name}}"),
+            timeout=30,
+        ).stdout.decode()
+        return tuple(sorted(line.strip() for line in raw.splitlines() if line.strip()))
+
+    def root_available_bytes(self, path: Path = Path("/var/lib")) -> int:
+        stats = os.statvfs(path)
+        return int(stats.f_bavail * stats.f_frsize)
+
+    def image_storage_available_bytes(self) -> int:
+        raw = self._run(("docker", "info", "--format", "{{.DockerRootDir}}")).stdout.decode().strip()
+        path = Path(raw)
+        if not path.is_absolute():
+            raise UpdaterError("image_storage_path_invalid")
+        return self.root_available_bytes(path)
+
+    def broker_listener_endpoints(self, port: int) -> tuple[str, ...]:
+        raw = self._run(
+            ("ss", "-H", "-ltn", "sport", "=", f":{port}"),
+            timeout=15,
+        ).stdout.decode()
+        endpoints: list[str] = []
+        for line in raw.splitlines():
+            parts = line.split()
+            if len(parts) >= 4:
+                endpoints.append(parts[3])
+        return tuple(sorted(endpoints))
+
+    def broker_ingress_guard_active(self) -> bool:
+        return self._systemctl("is-active", BROKER_INGRESS_GUARD_UNIT) == "active"
+
+    def broker_cert_lifecycle_active(self) -> bool:
+        return self._systemctl("is-active", CERT_LIFECYCLE_UNIT) == "active"
+
     def inspect_v2(self) -> dict[str, Any]:
         snapshot = self.observe_v2()
         self._validate_converged_health_v2(snapshot)
         return snapshot
+
+    def _assert_manager_data_authority(self) -> None:
+        manager = self.render_compose().get("services", {}).get("manager")
+        if not isinstance(manager, dict) or manager.get("read_only") is not True or manager.get("restart", "no") != "no":
+            raise UpdaterError("manager_data_compose_start_contract_invalid")
+        mounts = manager.get("volumes")
+        environment = manager.get("environment")
+        tmpfs = manager.get("tmpfs", [])
+        if (
+            not isinstance(mounts, list) or not all(isinstance(mount, dict) for mount in mounts)
+            or not isinstance(environment, dict) or not isinstance(tmpfs, list)
+            or any(not isinstance(item, str) or item.split(":", 1)[0] not in MANAGER_EPHEMERAL_MOUNTS for item in tmpfs)
+        ):
+            raise UpdaterError("manager_data_compose_invalid")
+        _validate_manager_data_mounts(mounts, runtime=False)
+        _validate_manager_data_paths(environment)
+        for source in MANAGER_DATA_BINDS.values():
+            if not source.is_dir() or source.resolve(strict=True) != source:
+                raise UpdaterError("manager_data_host_directory_invalid")
+
+        manager_id = self._container_id("manager")
+        containers = self._manager_writer_inventory()
+        managers = [container for container in containers if container["Id"].startswith(manager_id)]
+        if len(managers) != 1:
+            raise UpdaterError("manager_data_writer_inventory_unavailable")
+        self._assert_manager_runtime_data_authority(managers[0], managers[0]["Mounts"])
+        self._assert_no_other_manager_writer(containers, manager=managers[0])
+
+    def _manager_writer_inventory(self) -> list[dict[str, Any]]:
+        ids = self._run(("docker", "ps", "--quiet", "--no-trunc"), check=False)
+        container_ids = ids.stdout.decode().splitlines()
+        if ids.returncode or any(re.fullmatch(r"[a-f0-9]{64}", item) is None for item in container_ids):
+            raise UpdaterError("manager_data_writer_inventory_unavailable")
+        if not container_ids:
+            return []
+        result = self._run(("docker", "inspect", "--type", "container", *container_ids), check=False)
+        if result.returncode:
+            raise UpdaterError("manager_data_writer_inventory_unavailable")
+        try:
+            containers = json.loads(result.stdout)
+        except (ValueError, UnicodeError) as error:
+            raise UpdaterError("manager_data_writer_inventory_unavailable") from error
+        if (
+            not isinstance(containers, list) or len(containers) != len(container_ids)
+            or not all(isinstance(container, dict) and isinstance(container.get("Id"), str) for container in containers)
+            or sorted(container.get("Id", "") for container in containers) != sorted(container_ids)
+        ):
+            raise UpdaterError("manager_data_writer_inventory_unavailable")
+        for container in containers:
+            runtime_mounts = container.get("Mounts")
+            if not isinstance(runtime_mounts, list) or not all(isinstance(item, dict) for item in runtime_mounts):
+                raise UpdaterError("manager_data_writer_inventory_unavailable")
+        return containers
+
+    @staticmethod
+    def _assert_no_other_manager_writer(containers: list[dict[str, Any]], *, manager=None) -> None:
+        for container in containers:
+            if container is manager:
+                continue
+            for mount in container["Mounts"]:
+                if mount.get("RW") is False or mount.get("Type") == "tmpfs":
+                    continue
+                source = mount.get("Source")
+                if not isinstance(source, str) or not Path(source).is_absolute() or mount.get("RW") is not True:
+                    raise UpdaterError("manager_data_writer_inventory_unavailable")
+                real_source = Path(source).resolve()
+                if any(_overlaps_directory(real_source, root) for root in MANAGER_DATA_BINDS.values()):
+                    raise UpdaterError("manager_data_additional_container_writer")
+
+    def assert_manager_data_quiesced(self) -> None:
+        if self._systemctl("is-active", SERVICES_UNIT) not in {"inactive", "failed"}:
+            raise UpdaterError("manager_data_services_not_quiesced")
+        if self._running_count("manager") or self._running_count("homeassistant"):
+            raise UpdaterError("manager_data_services_not_quiesced")
+        self._assert_no_other_manager_writer(self._manager_writer_inventory())
+
+    def manager_data_recovery(self, state_root: Path):
+        from n3w_t1_core_updater_manager_data import ManagerDataRecovery
+
+        roots = {Path(target).name: source for target, source in MANAGER_DATA_BINDS.items()}
+        return ManagerDataRecovery(state_root, roots)
+
+    def require_manager_recovery_guard(self) -> None:
+        from n3w_t1_core_updater_manager_data import MANAGER_TARGET_ACCEPTANCE_CAPABILITY
+
+        archive = "/opt/n3w-t1-core-updater/ha-recovery.pyz"
+        condition = f"/usr/bin/python3 -I {archive} --check-application-start"
+        loaded = self._run(("systemctl", "show", "--property=ExecCondition", "--value", SERVICES_UNIT))
+        current = self._run(("systemctl", "show", "--property=NeedDaemonReload", "--value", SERVICES_UNIT))
+        command = ("/usr/bin/python3", "-I", archive, "--manager-target-acceptance-capability")
+        exact_condition = f"argv[]={condition} ; ignore_errors=no"
+        if exact_condition.encode() not in loaded.stdout or current.stdout.strip() != b"no":
+            raise UpdaterError("manager_recovery_guard_not_loaded")
+        result = self._run(command, check=False)
+        if result.returncode or result.stdout.strip() != MANAGER_TARGET_ACCEPTANCE_CAPABILITY.encode():
+            raise UpdaterError("manager_recovery_guard_not_available")
+        self._require_recovery_dispatch("manager", "upgrade.json")
+
+    def require_broker_recovery_dispatch(self) -> None:
+        self._require_recovery_dispatch("broker", "broker-upgrade.json")
+
+    def _require_recovery_dispatch(self, component: str, ledger: str) -> None:
+        recovery_command = "/usr/bin/python3 -I /opt/n3w-t1-core-updater/ha-recovery.pyz"
+        for unit, command_line in (
+            ("n3w-t1-ha-recovery-startup.service", recovery_command),
+            ("n3w-t1-ha-recovery-retry.service", f"{recovery_command} --resume-pending"),
+        ):
+            lines = self._run(("systemctl", "cat", unit)).stdout.decode().splitlines()
+            if (
+                [line for line in lines if line.startswith("ExecStart=")] != [f"ExecStart={command_line}"]
+                or f"ConditionPathExists=|/var/lib/n3w-t1-core-updater/{ledger}" not in lines
+                or self._run(("systemctl", "show", "--property=NeedDaemonReload", "--value", unit)).stdout.strip() != b"no"
+            ):
+                raise UpdaterError(f"{component}_recovery_dispatch_not_loaded")
+        if (
+            self._systemctl("is-enabled", "n3w-t1-ha-recovery-startup.service") != "enabled"
+            or self._systemctl("is-enabled", "n3w-t1-ha-recovery-retry.timer") != "enabled"
+            or self._systemctl("is-active", "n3w-t1-ha-recovery-retry.timer") != "active"
+        ):
+            raise UpdaterError(f"{component}_recovery_timer_not_armed")
+
+    def manager_recovery_boot_identity(self) -> str:
+        return self._recovery_boot_identity("manager")
+
+    def broker_recovery_boot_identity(self) -> str:
+        return self._recovery_boot_identity("broker")
+
+    @staticmethod
+    def _recovery_boot_identity(component: str) -> str:
+        value = Path("/proc/sys/kernel/random/boot_id").read_bytes().strip()
+        if re.fullmatch(rb"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", value) is None:
+            raise UpdaterError(f"{component}_recovery_boot_identity_unavailable")
+        return sha256_bytes(value)
+
+    def start_manager_predecessor(self) -> None:
+        self._run(("systemctl", "start", SERVICES_UNIT), timeout=180)
+
+    @staticmethod
+    def _assert_manager_runtime_data_authority(container: dict[str, Any], mounts: list[dict[str, Any]]) -> None:
+        host = container.get("HostConfig")
+        config = container.get("Config")
+        state = container.get("State")
+        if not all(isinstance(value, dict) for value in (host, config, state)):
+            raise UpdaterError("manager_data_running_start_contract_invalid")
+        environment = config.get("Env")
+        restart = host.get("RestartPolicy")
+        tmpfs = host.get("Tmpfs") or {}
+        if (
+            host.get("ReadonlyRootfs") is not True or host.get("Privileged") is not False
+            or not isinstance(restart, dict) or restart.get("Name") not in {"", "no"}
+            or not isinstance(tmpfs, dict) or not tmpfs.keys() <= MANAGER_EPHEMERAL_MOUNTS
+            or state.get("Running") is not True or not isinstance(environment, list)
+        ):
+            raise UpdaterError("manager_data_running_start_contract_invalid")
+        selected = {}
+        for item in environment:
+            if not isinstance(item, str) or "=" not in item:
+                raise UpdaterError("manager_data_running_environment_invalid")
+            key, value = item.split("=", 1)
+            if key in MANAGER_DATA_PATHS:
+                if key in selected:
+                    raise UpdaterError("manager_data_running_environment_invalid")
+                selected[key] = value
+        _validate_manager_data_paths(selected)
+        _validate_manager_data_mounts(mounts, runtime=True)
 
     def assert_mutation_safe(self, component: str) -> None:
         if component not in COMPONENTS:
             raise UpdaterError("component_invalid")
         if self._listener_count("tcp", 47112) != 0:
             raise UpdaterError("pairing_or_registration_active")
+        if component == "manager":
+            self._assert_manager_data_authority()
         if (
             component == "broker"
             and self._systemctl("is-active", CERT_LIFECYCLE_UNIT) == "active"
@@ -941,6 +1269,22 @@ class LocalHost:
         return len(
             [line for line in result.stdout.decode().splitlines() if line.strip()]
         )
+
+    def running_component_images(self) -> dict[str, list[str]]:
+        """List running project containers once, without probing service health."""
+        result = self._run((
+            "docker", "ps", "--no-trunc", "--filter", f"label=com.docker.compose.project={PROJECT}",
+            "--format", '{{.Label "com.docker.compose.service"}}\t{{.Label "com.docker.compose.oneoff"}}\t{{.Image}}',
+        ), timeout=1)
+        images = {component: [] for component in COMPONENTS}
+        for row in result.stdout.decode().splitlines():
+            fields = row.split("\t")
+            if len(fields) != 3 or not fields[0] or not fields[2]:
+                raise UpdaterError("ota_runtime_listing_invalid")
+            service, oneoff, image = fields
+            if service in images and oneoff.lower() != "true":
+                images[service].append(image)
+        return images
 
     def stop_services(self) -> None:
         self._run(("systemctl", "stop", SERVICES_UNIT), timeout=180)
@@ -1084,10 +1428,15 @@ class LocalHost:
             raise UpdaterError(verify_error)
         return sha256_bytes(observed)
 
-    def _converge_homeassistant_binding(
+    def _converge_component_binding(
         self,
+        component: str,
         expected: str,
     ) -> str:
+        if component not in {"homeassistant", "broker"}:
+            raise UpdaterError(
+                f"{component}_runtime_template_convergence_required"
+            )
         if (
             COMPOSE.is_symlink()
             or not COMPOSE.is_file()
@@ -1097,19 +1446,29 @@ class LocalHost:
             raise UpdaterError("compose_authority_invalid")
         original_compose = COMPOSE.read_bytes()
         original_env = COMPOSE_ENV.read_bytes()
+        converge_env = (
+            converge_homeassistant_env
+            if component == "homeassistant"
+            else converge_broker_env
+        )
+        converge_compose = (
+            converge_homeassistant_compose
+            if component == "homeassistant"
+            else converge_broker_compose
+        )
         try:
-            updated_env = converge_homeassistant_env(
+            updated_env = converge_env(
                 original_env,
                 expected,
                 expected,
             )
-            updated_compose = converge_homeassistant_compose(
+            updated_compose = converge_compose(
                 original_compose,
                 expected,
             )
         except Exception as error:
             raise UpdaterError(
-                "homeassistant_binding_convergence_invalid"
+                f"{component}_binding_convergence_invalid"
             ) from error
         try:
             env_sha = self._replace_product_file(
@@ -1137,11 +1496,23 @@ class LocalHost:
                 )
             except Exception as restore_error:
                 raise UpdaterError(
-                    "homeassistant_binding_convergence_restore_failed"
+                    f"{component}_binding_convergence_restore_failed"
                 ) from restore_error
             raise UpdaterError(
-                "homeassistant_binding_convergence_failed"
+                f"{component}_binding_convergence_failed"
             ) from error
+
+    def _converge_homeassistant_binding(
+        self,
+        expected: str,
+    ) -> str:
+        return self._converge_component_binding("homeassistant", expected)
+
+    def _converge_broker_binding(
+        self,
+        expected: str,
+    ) -> str:
+        return self._converge_component_binding("broker", expected)
 
     def rewrite_component_image(
         self,
@@ -1153,11 +1524,14 @@ class LocalHost:
             raise UpdaterError("component_invalid")
         mode = self.image_binding_modes_v2()[component]
         if mode == "legacy_static":
-            if component != "homeassistant":
+            if component not in {"homeassistant", "broker"}:
                 raise UpdaterError(
                     f"{component}_runtime_template_convergence_required"
                 )
-            self._converge_homeassistant_binding(expected)
+            if component == "homeassistant":
+                self._converge_homeassistant_binding(expected)
+            else:
+                self._converge_broker_binding(expected)
             original = COMPOSE_ENV.read_bytes()
             try:
                 updated = rewrite_component_env(
@@ -1212,7 +1586,10 @@ class LocalHost:
                     predecessor,
                 )
             return
-        if predecessor_mode != "legacy_static" or component != "homeassistant":
+        if predecessor_mode != "legacy_static" or component not in {
+            "homeassistant",
+            "broker",
+        }:
             raise UpdaterError("predecessor_binding_mode_unsupported")
         if (
             COMPOSE.is_symlink()
@@ -1223,19 +1600,29 @@ class LocalHost:
             raise UpdaterError("compose_authority_invalid")
         original_compose = COMPOSE.read_bytes()
         original_env = COMPOSE_ENV.read_bytes()
+        restore_compose = (
+            restore_homeassistant_compose
+            if component == "homeassistant"
+            else restore_broker_compose
+        )
+        restore_env = (
+            restore_homeassistant_env
+            if component == "homeassistant"
+            else restore_broker_env
+        )
         try:
-            restored_compose = restore_homeassistant_compose(
+            restored_compose = restore_compose(
                 original_compose,
                 predecessor,
             )
-            restored_env = restore_homeassistant_env(
+            restored_env = restore_env(
                 original_env,
                 predecessor,
                 expected_current,
             )
         except Exception as error:
             raise UpdaterError(
-                "homeassistant_binding_restore_invalid"
+                f"{component}_binding_restore_invalid"
             ) from error
         try:
             self._replace_product_file(
@@ -1251,7 +1638,7 @@ class LocalHost:
             rendered = self.render_compose()
             services = rendered.get("services")
             service = (
-                services.get("homeassistant")
+                services.get(component)
                 if isinstance(services, dict)
                 else None
             )
@@ -1260,7 +1647,7 @@ class LocalHost:
                 or service.get("image") != predecessor
             ):
                 raise UpdaterError(
-                    "homeassistant_binding_restore_render_invalid"
+                    f"{component}_binding_restore_render_invalid"
                 )
         except Exception as error:
             try:
@@ -1276,9 +1663,9 @@ class LocalHost:
                 )
             except Exception as restore_error:
                 raise UpdaterError(
-                    "homeassistant_binding_restore_recovery_failed"
+                    f"{component}_binding_restore_recovery_failed"
                 ) from restore_error
-            raise UpdaterError("homeassistant_binding_restore_failed") from error
+            raise UpdaterError(f"{component}_binding_restore_failed") from error
 
     def stop_broker(self) -> None:
         self._run(("systemctl", "stop", BROKER_UNIT), timeout=120)
@@ -1359,12 +1746,25 @@ class LocalHost:
             return
         self.stop_services()
 
+    def start_broker_services(self) -> None:
+        self._run(("systemctl", "start", BROKER_UNIT), timeout=120)
+        self.start_broker_peer_services()
+
+    def start_broker_peer_services(self) -> None:
+        self._run(("systemctl", "start", SERVICES_UNIT), timeout=180)
+
+    def broker_peer_start_condition_failed(self) -> bool:
+        result = self._run(("systemctl", "show", "--property=Result", "--value", SERVICES_UNIT))
+        return result.stdout.strip() == b"exec-condition"
+
     def activate_component(self, component: str) -> None:
         if component not in COMPONENTS:
             raise UpdaterError("component_invalid")
         if component == "broker":
             self.start_broker()
-            self.start_services()
+            self.start_services(
+                readiness_timeout=HOMEASSISTANT_SERVICES_READINESS_TIMEOUT_SECONDS,
+            )
             return
         if component == "homeassistant":
             self.start_services(

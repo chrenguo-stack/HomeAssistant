@@ -1,0 +1,13 @@
+{
+  "activation_phase": "COMMITTED",
+  "approval_id": "R9-05-SPARE-MANAGER-SEQ6-NORMAL-ONE-CLICK",
+  "completed_at_utc": "2026-12-06T14:14:54.316430+00:00",
+  "installed_version": "0.2.0",
+  "mode": "diagnose",
+  "observed_at_utc": "2026-12-06T14:14:51.378146+00:00",
+  "reason": "registered_manager_approval_differs",
+  "slot_sha256": "3f3d275d7e2839fe29d06ce4b69603d2a60339ad0768fce4357cb32d3db8fa05",
+  "spare_identity": "MATCH",
+  "stage": "R9-05",
+  "status": "STOP"
+}

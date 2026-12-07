@@ -1,0 +1,12 @@
+[Unit]
+Description=Reconcile the independent T1 Updater activation record
+After=local-fs.target n3w-t1-ha-ota-ipc.socket
+ConditionPathExists=/var/lib/n3w-t1-core-updater/updater-activation.json
+
+[Service]
+Type=oneshot
+TimeoutStartSec=90s
+ExecStart=/usr/bin/python3 -I /opt/n3w-t1-core-updater/ha-recovery.pyz --resume-updater-recovery
+
+[Install]
+WantedBy=multi-user.target

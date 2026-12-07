@@ -77,21 +77,28 @@ def envelope() -> dict:
 
 class Provider:
     def __init__(self, document: dict | None = None) -> None:
-        self.document = envelope() if document is None else document
+        self.document: dict | None = envelope() if document is None else document
 
     def get_approved_homeassistant_manifest(self):
         return self.document
 
 
 class Runtime:
-    def __init__(self, phase: str = "DISCOVERED", progress: int | None = None) -> None:
+    def __init__(
+        self, phase: str = "DISCOVERED", progress: int | None = None,
+        error_code: str | None = None,
+    ) -> None:
         self.phase = phase
         self.progress = progress
+        self.error_code = error_code
+        self.installed_version: str | None = None
 
     def get_homeassistant_ota_runtime_state(self) -> OtaRuntimeSnapshot:
         return OtaRuntimeSnapshot(
             phase=self.phase,
             progress_percent=self.progress,
+            error_code=self.error_code,
+            installed_version=self.installed_version,
         )
 
 
@@ -212,6 +219,36 @@ def test_invalid_manifest_projects_non_installable_safe_error() -> None:
     assert projection.status.error_code_or_null == "approved_manifest_not_approved"
 
 
+def test_committed_host_version_replaces_configured_predecessor() -> None:
+    ota, runtime, sink = manager(phase="COMMITTED")
+    runtime.installed_version = "2026.10.4"
+    status = ota.project().status
+    assert status.installed_version == status.latest_approved_version == "2026.10.4"
+    assert status.update_available is False and status.ota_phase == "COMMITTED"
+    with pytest.raises(OtaControlError, match="ota_update_not_available"):
+        ota.handle_control(payload("PREPARE"))
+    assert sink.intents == []
+
+
+@pytest.mark.parametrize("phase", ["COMMITTED", "ROLLED_BACK", "RECOVERING", "READY_TO_INSTALL"])
+def test_missing_manifest_preserves_host_phase_and_installed_version(phase) -> None:
+    ota, runtime, _sink = manager(phase=phase)
+    provider = Provider()
+    provider.document = None
+    ota.manifest_provider = provider
+    runtime.installed_version = "2026.10.4"
+    projection = ota.project()
+    assert projection.manifest is None and projection.status.ota_phase == phase
+    assert projection.status.installed_version == projection.status.latest_approved_version == "2026.10.4"
+    assert projection.status.in_progress is (phase == "RECOVERING")
+    assert not projection.status.update_available and not projection.status.ready_to_install
+
+
+def test_runtime_rejects_unbounded_installed_version() -> None:
+    with pytest.raises(OtaControlError, match="ota_runtime_installed_version_invalid"):
+        OtaRuntimeSnapshot(installed_version="local/n3w-homeassistant:2026.10.4-5881590f").validate()
+
+
 def test_prepare_and_install_are_distinct_and_install_requires_ready() -> None:
     ota, runtime, sink = manager()
 
@@ -238,6 +275,33 @@ def test_status_is_read_only_and_requires_exact_release_binding() -> None:
 
     with pytest.raises(OtaControlError, match="ota_intent_release_mismatch"):
         ota.handle_control(payload("PREPARE", "homeassistant-2026.10.5"))
+    assert sink.intents == []
+
+
+def test_usb_capacity_block_allows_fresh_prepare_intent() -> None:
+    ota, runtime, sink = manager(phase="TARGET_DOWNLOADING_VERIFYING")
+    runtime.error_code = "ha_usb_predecessor_space_insufficient"
+
+    status = ota.project().status
+    assert status.in_progress is False
+    assert status.error_code_or_null == "ha_usb_predecessor_space_insufficient"
+
+    prepared = ota.handle_control(payload("PREPARE"))
+    assert prepared.action == "PREPARE"
+    assert [item.action for item in sink.intents] == ["PREPARE"]
+
+
+def test_predecessor_recovery_blocks_new_ota_intents() -> None:
+    ota, runtime, sink = manager()
+    runtime.phase = "RECOVERING"
+
+    status = ota.project().status
+    assert status.ota_phase == "RECOVERING"
+    assert status.in_progress is True
+    assert ota.handle_control(payload("STATUS")).action == "STATUS"
+    for action in ("PREPARE", "INSTALL"):
+        with pytest.raises(OtaControlError, match="ota_transaction_in_progress"):
+            ota.handle_control(payload(action))
     assert sink.intents == []
 
 
@@ -276,3 +340,30 @@ def test_control_intent_rejects_duplicate_json_fields() -> None:
     with pytest.raises(OtaControlError, match="ota_intent_duplicate_field"):
         ota.handle_control(duplicate)
     assert sink.intents == []
+
+
+def test_manager_routes_bounded_product_requests_independently_of_ha_manifest() -> None:
+    from greenhouse_manager.runtime.t1_ota_manager import PRODUCT_INTENT_REQUEST_SCHEMA
+
+    calls = []
+
+    class ProductProvider:
+        def submit_product_intent(self, component, offer_id, action):
+            calls.append((component, offer_id, action))
+
+        def get_approved_homeassistant_manifest(self):
+            pytest.fail("Manager/Broker request resolved the HA release")
+
+    provider = ProductProvider()
+    manager = T1OtaManager(
+        installed_version="2026.10.0", manifest_provider=provider, product_intent_provider=provider,
+    )
+    payload = {
+        "schema": PRODUCT_INTENT_REQUEST_SCHEMA, "component": "manager", "offer_id": "a" * 64,
+        "action": "UPGRADE",
+    }
+    assert manager.handle_control(json.dumps(payload)).action == "UPGRADE"
+    for invalid in ({"authorization_id": "fixture"}, {"component": "homeassistant"}, {"action": "EJECT"}):
+        with pytest.raises(OtaControlError, match="ota_product_intent_fields_invalid"):
+            manager.handle_control(json.dumps({**payload, **invalid}))
+    assert calls == [("manager", "a" * 64, "UPGRADE")]

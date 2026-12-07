@@ -1,0 +1,23 @@
+{
+  "field_receipt": {
+    "approval_id": "R9-05-SPARE-MANAGER-SEQ6-NORMAL-ONE-CLICK",
+    "completed_at_utc": "2026-12-06T14:26:52.618279+00:00",
+    "installed_version": "0.2.0",
+    "mode": "prepare",
+    "observed_at_utc": "2026-12-06T14:26:36.082988+00:00",
+    "reason": "manager_recovery_guard_not_available",
+    "spare_identity": "MATCH",
+    "stage": "R9-05",
+    "status": "STOP"
+  },
+  "isolated_reproduction": {
+    "accepted_slot_sha256": "3f3d275d7e2839fe29d06ce4b69603d2a60339ad0768fce4357cb32d3db8fa05",
+    "artifact_id": 15860198124,
+    "bootstrap_guard_after_unlock": {"returncode": 0, "stderr": "", "stdout": "MANAGER_TARGET_ACCEPTANCE_V1"},
+    "bootstrap_guard_unlocked": {"returncode": 0, "stderr": "", "stdout": "MANAGER_TARGET_ACCEPTANCE_V1"},
+    "bootstrap_guard_while_business_lock_held": {"returncode": 1, "stderr": "updater_bootstrap_io_unavailable", "stdout": ""},
+    "direct_slot_capability_while_business_lock_held": {"returncode": 0, "stderr": "", "stdout": "MANAGER_TARGET_ACCEPTANCE_V1"},
+    "fixed_entry_sha256": "5be405c104cd1c72aaf21ab788666ceec77b10eca15fbe29d8776bb2e8b09e26",
+    "systemd_exec_condition_while_business_lock_held": {"returncode": 1, "stderr": "updater_bootstrap_io_unavailable", "stdout": ""}
+  }
+}

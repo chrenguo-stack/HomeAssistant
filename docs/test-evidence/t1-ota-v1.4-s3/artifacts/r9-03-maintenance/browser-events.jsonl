@@ -1,0 +1,5 @@
+{"event":"manager_maintenance_notice_visible"}
+{"event":"manager_commit_version_visible"}
+{"event":"ha_maintenance_notice_visible"}
+{"accepted_manager_release_preserved":true,"authorization_consumed":true,"browser_status":"升级失败，已恢复升级前的版本","cause":"ha_usb_target_acceptance_proven_failure","event":"frozen_host_ha_rollback","ha_transaction":"e28c928eeb13e705a216b470e1b953639ea5361ee080054ee157300a85541c36","manager_ledger_preserved":true,"phase":"U13B_ROLLED_BACK","restore_step":"PUBLISHED","status":"ROLLED_BACK","worker_boundary":"isolated host fixture"}
+{"event":"ha_rollback_version_visible_after_ha_restart","phase":"U13B_ROLLED_BACK","transaction":"e28c928eeb13e705a216b470e1b953639ea5361ee080054ee157300a85541c36","version":"2026.10.0-0c73235a"}
