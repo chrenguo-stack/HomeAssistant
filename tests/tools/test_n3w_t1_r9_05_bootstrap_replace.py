@@ -418,7 +418,7 @@ def test_mac_shell_runner_builds_exact_payload_in_bash_and_zsh(tmp_path):
     subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
     subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
     subprocess.run(["git", "-C", str(repo), "add", "experiments/n3w_t1_updater"], check=True)
-    subprocess.run(["git", "-C", str(repo), "commit", "-m", "fixture commit"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "--allow-empty", "-m", "fixture commit"], check=True)
     pin = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
 
     stub_bin = tmp_path / "bin"

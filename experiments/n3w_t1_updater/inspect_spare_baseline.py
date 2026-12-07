@@ -17,7 +17,8 @@ HOST_FINGERPRINT = "SHA256:LmyuK0O6XX0IGPpTtBdaa/WEQgd7Msr0Swv4hubkqQE"
 ENTRY = Path("/opt/n3w-t1-core-updater/ha-recovery.pyz")
 STATE = Path("/var/lib/n3w-t1-core-updater")
 R2_SHA = "5be82d4e9868fbcfc7ef63c991c06152c43ae6e227b4ce9dc036d25f3e756c28"
-BOOTSTRAP_SHA = "5be405c104cd1c72aaf21ab788666ceec77b10eca15fbe29d8776bb2e8b09e26"
+PREVIOUS_BOOTSTRAP_SHA = "5be405c104cd1c72aaf21ab788666ceec77b10eca15fbe29d8776bb2e8b09e26"
+BOOTSTRAP_SHA = "5d021fdcde835d8e24cff667c3cf9a25245f81c3c60d62f4f87c36430f4fdf47"
 KNOWN_SLOTS = {
     R2_SHA: "archived_r2",
     "7108e9b7c6a7017d38f18e1cc9645f9fd5d26bf83b8081e585253043fe606663": "lab_predecessor",

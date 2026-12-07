@@ -186,3 +186,10 @@ def test_terminal_requires_exact_transaction_and_healthy_runtime(inputs, monkeyp
     record["signed_release"]["index_sequence"] = 5
     with pytest.raises(RuntimeError, match="exact_manager_transaction_unavailable"):
         trial.inspect_trial(*inputs.args, {})
+
+
+def test_r9_05_runner_requires_repaired_fixed_launcher_digest():
+    assert trial.baseline.BOOTSTRAP_SHA == "5d021fdcde835d8e24cff667c3cf9a25245f81c3c60d62f4f87c36430f4fdf47"
+    assert trial.baseline.PREVIOUS_BOOTSTRAP_SHA == "5be405c104cd1c72aaf21ab788666ceec77b10eca15fbe29d8776bb2e8b09e26"
+    assert trial.baseline.BOOTSTRAP_SHA != trial.baseline.PREVIOUS_BOOTSTRAP_SHA
+
