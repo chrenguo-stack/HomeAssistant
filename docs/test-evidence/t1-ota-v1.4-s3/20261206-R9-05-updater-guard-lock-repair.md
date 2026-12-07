@@ -55,4 +55,18 @@ Runner 登记的 ZIP 工件为 `15992936516`，摘要为 `e1333c73533c0b425bebe0
 
 L1 云端 VM 已完成真实旧/新 PYZ 与真实目录锁端到端替换、自动回退、显式回退、幂等复核、负面拒绝及 `bash`/`zsh` 入口演练，共 145 项相关回归及公共仓库安全扫描通过。
 
-`TEST_EVIDENCE_IDS=EV-20261206-039,EV-20261206-040,EV-20261206-041`
+## 现场执行与复核通过
+
+2026-12-06T23:54:28Z～23:56:05Z（2026-12-07 07:54～07:56 新加坡时间），同一台备用 T1（`spare_identity: MATCH`）完成受控更换与现场复核，返回 `SPARE_BOOTSTRAP_REPLACED_AND_VERIFIED`，单独授权 `R9-05-SPARE-BOOTSTRAP-LOCK-REPAIR-REPLACE` 已消费。 [现场回执 JSON](artifacts/r9-03-signing/r9-05-spare-bootstrap-replace-live.json)
+
+| 现场复核项 | 结果 |
+| --- | --- |
+| 旧文件备份与回退包校验 | `/var/lib/n3w-t1-core-updater/bootstrap-repair-backup-r9-05` 已保全旧入口 `5be405c1...` 与旧清单 `65dd3db1...`，`restore_bundle_verified: true` |
+| 新固定入口与绑定清单 | `5d021fdcde835d8e24cff667c3cf9a25245f81c3c60d62f4f87c36430f4fdf47` / `a352a356d7afb8f227f2e210b6a93d0689d0da86c439b870c779e81875dd8179`，`enrollment_verified: true` |
+| 持业务锁恢复保护检查 | `require_manager_recovery_guard: PASS`，2 项能力检查与 3 项启动保护均 `PASS`；非保护命令 `--product-status` 仍返回 `updater_bootstrap_io_unavailable` |
+| 解锁与槽位一致性 | 固定入口与已接纳 `0.2.0` 槽位（`3f3d275d...`）`slot_parity: MATCH`，IPC 进程槽位匹配，恢复单元未漂移 |
+| 业务与运行基线 | 组合 `0.0.6`、三组件运行镜像 ID、事务账本与 `boot_id` 变更前后完全一致 |
+
+R9-05 登记脚本基线已更新绑定至修复版固定启动器 `5d021fdcde...`，恢复按原授权 `R9-05-SPARE-MANAGER-SEQ6-NORMAL-ONE-CLICK` 执行 Manager `0.0.6 → 0.0.7` 正常升级。 [R9-05 现场命令](20261206-R9-05-spare-manager-normal-trial.md)
+
+`TEST_EVIDENCE_IDS=EV-20261206-039,EV-20261206-040,EV-20261206-041,EV-20261206-042,EV-20261207-001`

@@ -10,7 +10,7 @@
 
 冻结的正常 Manager 安装在持有业务锁时调用同一恢复保护检查。后续正常激活和回退还会在锁内通过 systemd 启动应用服务，该服务的 `ExecCondition` 也经过固定入口。因此不能用移动登记脚本里的检查来完成本轮验收。修复和验证对象是 Updater 固定入口与业务事务的锁配合。
 
-Updater 恢复锁已单独修复，真实 systemd 的目标启动和回滚启动条件在隔离 Runner 通过。待独立授权更新备用机固定入口和绑定清单，再续做 R9-05。若序号 `6` 已过期，按通道的序号与签名规则办理新的发布。 [修复证据与部署边界](20261206-R9-05-updater-guard-lock-repair.md)
+Updater 恢复锁已单独修复并完成真实 systemd 隔离验证；2026-12-07 07:56（新加坡时间）经单独授权 `R9-05-SPARE-BOOTSTRAP-LOCK-REPAIR-REPLACE` 已在同一台备用 T1 完成受控更换与现场复核（`SPARE_BOOTSTRAP_REPLACED_AND_VERIFIED`），持业务锁恢复保护检查实测 `PASS`，旧启动器已备份。现恢复按原授权 `R9-05-SPARE-MANAGER-SEQ6-NORMAL-ONE-CLICK` 执行步骤 1（序号 `6` 签名有效至 2026-12-07 15:55:14 新加坡时间）。 [修复与现场复核证据](20261206-R9-05-updater-guard-lock-repair.md#现场执行与复核通过)
 
 操作员报告准备命令返回 `R9_05_READY_FOR_ONE_HA_CLICK`，进入 HA 后未看到目标 `fresh-dc1b3bde17ff`。当前 Manager 源码从宿主读到 `UPGRADE` 候选后，通过 MQTT 发现发布名为「升级 Manager fresh-dc1b3bde17ff」的按钮，归在 N3-W T1 设备页的控件中。现场先走只读诊断，等核实按钮再继续。 [当前 Manager 按钮源码](https://github.com/chrenguo-stack/HomeAssistant_Anti/blob/051ee767a901b52131386470ed8d5fa96a82d2f7/host/greenhouse-manager/src/greenhouse_manager/runtime/ha_update.py#L192) · [S1 同类现象的现场证据](../t1-ota-v1.4-s1/20261203-S1-06-one-click-entry.md#实机确认-manager-按钮发现的-acl-缺项)
 
@@ -42,17 +42,17 @@ Updater 恢复锁已单独修复，真实 systemd 的目标启动和回滚启动
 
 ## 1. 原 Mac 登记并等候候选就绪
 
-在原 Mac 的 `HomeAssistant_Anti` 仓库目录粘贴整段命令，使用上次的备用 T1 SSH 地址或别名。入口重新核对现场设备、前代和线上签名。通过后只登记本轮 Manager 批准，原有过期批准保留受保护的备份。现有定时器下载和验签。命令最多观察 15 分钟，等候完整 TAR 的大小和摘要复查通过。 [固定入口](https://github.com/chrenguo-stack/HomeAssistant_Anti/blob/31575314b738433d36ff4d23b4ca1057612b8bdc/experiments/n3w_t1_updater/run_spare_r9_05_manager_trial.py)
+在原 Mac 的 `HomeAssistant_Anti` 仓库目录粘贴整段命令，使用上次的备用 T1 SSH 地址或别名。入口重新核对现场设备（绑定已现场复核的修复版固定启动器 `5d021fdcde...`）、前代和线上签名。通过后只登记本轮 Manager 批准，原有过期批准保留受保护的备份。现有定时器下载和验签。命令最多观察 15 分钟，等候完整 TAR 的大小和摘要复查通过。 [固定入口](https://github.com/chrenguo-stack/HomeAssistant_Anti/blob/b16e71e4469e0c6a54652be57ee8f2891c063323/experiments/n3w_t1_updater/run_spare_r9_05_manager_trial.py)
 
 ```bash
 (
   set -euo pipefail
-  pin='31575314b738433d36ff4d23b4ca1057612b8bdc'
+  pin='b16e71e4469e0c6a54652be57ee8f2891c063323'
   mode='prepare'
   runner='experiments/n3w_t1_updater/run_r9_05_spare_manager_trial.sh'
   stage=$(mktemp -d)
   trap 'rm -rf -- "$stage"' EXIT
-  git fetch 'https://github.com/chrenguo-stack/HomeAssistant_Anti.git' "$pin"
+  git -c http.version=HTTP/1.1 fetch 'https://github.com/chrenguo-stack/HomeAssistant_Anti.git' "$pin"
   test "$(git rev-parse FETCH_HEAD)" = "$pin"
   git archive "$pin" -- "$runner" | tar -x -C "$stage"
   bash "$stage/$runner" "$pin" "$mode"
@@ -75,4 +75,4 @@ Updater 恢复锁已单独修复，真实 systemd 的目标启动和回滚启动
 
 新版登记入口通过 132 项隔离回归。实机恢复保护锁问题另由本页顶部的复现与修复边界跟踪。实际安装后，核对同一请求、宿主事务、实际 Manager 版本、同伴组件及 HA 展示并归档。人为故障注入及断电断网属于后续独立验收。
 
-`TEST_EVIDENCE_IDS=EV-20261206-029,EV-20261206-030,EV-20261206-031,EV-20261206-032,EV-20261206-033,EV-20261206-034,EV-20261206-035,EV-20261206-036,EV-20261206-037,EV-20261206-038`
+`TEST_EVIDENCE_IDS=EV-20261206-029,EV-20261206-030,EV-20261206-031,EV-20261206-032,EV-20261206-033,EV-20261206-034,EV-20261206-035,EV-20261206-036,EV-20261206-037,EV-20261206-038,EV-20261206-042,EV-20261207-001`

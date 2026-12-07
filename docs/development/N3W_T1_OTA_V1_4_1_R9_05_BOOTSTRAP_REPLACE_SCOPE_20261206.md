@@ -1,6 +1,6 @@
 # R9-05 · 备用 T1 固定启动器与绑定清单受控更换审批范围
 
-状态为已单独批准，待现场执行。授权编号为 `R9-05-SPARE-BOOTSTRAP-LOCK-REPAIR-REPLACE`。该授权仅覆盖同一台备用 T1 上受控更换修复版固定启动器与配套绑定清单，并完成备份、读回、恢复保护及自更新绑定复核；**不包含**继续执行 R9-05 Manager 登记或安装。现场复核通过并归档后，再恢复 R9-05。 [修复与隔离验证记录](../test-evidence/t1-ota-v1.4-s3/20261206-R9-05-updater-guard-lock-repair.md) · [R9-05 首轮范围](N3W_T1_OTA_V1_4_1_R9_05_MANAGER_TRIAL_SCOPE_20261206.md)
+状态为**已执行、现场复核通过并消费授权**（2026-12-06T23:56:05Z / 2026-12-07 07:56:05 新加坡时间）。授权编号为 `R9-05-SPARE-BOOTSTRAP-LOCK-REPAIR-REPLACE`（不可重放）。该授权仅覆盖同一台备用 T1 上受控更换修复版固定启动器与配套绑定清单，并完成备份、读回、持锁/解锁恢复保护及自更新绑定复核；现场回执已归档，R9-05 恢复就绪。 [现场回执](../test-evidence/t1-ota-v1.4-s3/artifacts/r9-03-signing/r9-05-spare-bootstrap-replace-live.json) · [修复与验收记录](../test-evidence/t1-ota-v1.4-s3/20261206-R9-05-updater-guard-lock-repair.md) · [R9-05 首轮范围](N3W_T1_OTA_V1_4_1_R9_05_MANAGER_TRIAL_SCOPE_20261206.md)
 
 ## 绑定条件
 

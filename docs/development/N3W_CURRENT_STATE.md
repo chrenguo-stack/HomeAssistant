@@ -1,6 +1,6 @@
 ## Current T1 Core Stack OTA authority — V1.4.1 / S3 (2026-12-05)
 
-R9-05 备用机登记在恢复保护检查处停止。已修复固定启动器的目录锁冲突，独立 Runner 的真实 systemd 目标和回滚启动条件、拒绝用例及 266 项回归均通过。用户已单独批准同一台备用机受控更换固定启动器与 `updater-bootstrap.json`（`R9-05-SPARE-BOOTSTRAP-LOCK-REPAIR-REPLACE`），备份、替换、持锁恢复保护核验与自动/显式回退工具已在 L1 通过 145 项回归，待原 Mac 现场执行并复核；R9-05 安装保持暂停。序号 `6` 的签名有效至 2026-12-07 15:55:14（新加坡时间）。 [单独审批范围](N3W_T1_OTA_V1_4_1_R9_05_BOOTSTRAP_REPLACE_SCOPE_20261206.md) · [现场回执与隔离复现](../test-evidence/t1-ota-v1.4-s3/20261206-R9-05-spare-manager-normal-trial.md) · [修复验收与更换命令](../test-evidence/t1-ota-v1.4-s3/20261206-R9-05-updater-guard-lock-repair.md)
+备用 T1 已在单独授权 `R9-05-SPARE-BOOTSTRAP-LOCK-REPAIR-REPLACE`（已消费）下完成固定启动器与 `updater-bootstrap.json` 受控更换与现场复核（`SPARE_BOOTSTRAP_REPLACED_AND_VERIFIED`），旧入口已备份，持业务锁恢复保护检查现场实测 `PASS`，业务基线与 `0.2.0` 槽位不变。R9-05 登记入口已绑定至修复版固定启动器（提交 `b16e71e`），恢复按原授权 `R9-05-SPARE-MANAGER-SEQ6-NORMAL-ONE-CLICK` 执行 Manager `0.0.6 → 0.0.7` 正常升级；序号 `6` 的签名有效至 2026-12-07 15:55:14（新加坡时间）。 [现场复核回执](../test-evidence/t1-ota-v1.4-s3/artifacts/r9-03-signing/r9-05-spare-bootstrap-replace-live.json) · [修复验收](../test-evidence/t1-ota-v1.4-s3/20261206-R9-05-updater-guard-lock-repair.md) · [R9-05 现场命令](../test-evidence/t1-ota-v1.4-s3/20261206-R9-05-spare-manager-normal-trial.md)
 
 R9-03 本轮交付范围经用户批准调整。用户在升级前通过 HA 现有入口了解维护影响和操作要求，宿主独立执行并自动恢复，HA 恢复可用后由「系统更新状态」展示真实终态和运行版本。独立「OTA 进程状态页」保留隔离原型记录。本轮冻结门禁以更新后的清单为准。 [R9-03 冻结清单](N3W_T1_OTA_V1_4_1_R9_03_FREEZE_CHECKLIST_20261205.md)
 
