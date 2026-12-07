@@ -1,5 +1,7 @@
 ## Current T1 Core Stack OTA authority — V1.4.1 / S4 (2026-12-07)
 
+R10-03 完成正式主仓 `chrenguo-stack/HomeAssistant` 合并后 `main` CI 与工件核对，停在 `R10-04`（生产权威清单与发布包准备）前。PR #828（44/44 全绿）已以 merge commit `2574a367174126c79046ae30d078fdb2a92c6fea` 合并入正式主仓 `main`（树哈希 `a5558a7f` 零漂移，生产权威清单零改动）；合并后 `main` 全部 **18 / 18** 条流水线通过（含 `47740414875` attempt 2 重跑全绿），已绑定含 `c4d1ba1` 单笔状态隔离修复的新 ARM64 三镜像包 `16026457151`、Manager OTA 候选包 `16026690159`、全量部署包 `16025617038` 与同树恢复安装包 `16024420424`。 [R10-03 核对报告](../test-evidence/t1-ota-v1.4-s4/20261207-R10-03-post-merge-main-ci-and-artifacts.md) · [R10-02 洁净分支报告](../test-evidence/t1-ota-v1.4-s4/20261207-R10-02-clean-release-branch-prep.md)
+
 R10-02 已在 `HomeAssistant_Anti` 完成洁净发布合并分支 `release/n3w-t1-ota-v1-4-1-r10-02-20261207` 整理与等价 CI 验证，待用户在本地 Mac 推送至正式主仓 `chrenguo-stack/HomeAssistant` 发起 PR（未改动生产权威清单）。已无冲突同步 `origin/main`（`92e90cb`），剥离 124 个备用机专属脚本/历史执行包/分支旧 workflow，保留独立状态页原型为 opt-in，修复 2 条 404 过期工件 PR CI 与 84 workflow 策略计数；Manager CI `source`（711 passed）、HA CI `source`（433 passed + `systemd-analyze verify`）、`host/greenhouse-manager`（`ruff` + 1587 passed）、策略与安全门禁全绿，代码与 CI 零备用机/开发仓残留。 [R10-02 洁净分支报告](../test-evidence/t1-ota-v1.4-s4/20261207-R10-02-clean-release-branch-prep.md) · [R10-01 审查报告](../test-evidence/t1-ota-v1.4-s4/20261207-R10-01-full-chain-evidence-and-security-audit.md)
 
 R10-01 完成全链证据、安全与合并前债务只读审查，停在 `R10-02` 合并授权前。337 条证据台账零错误、全部实机授权已消费不可重放、生产权威清单与正式主仓逐字节一致；公仓安全扫描、`host/greenhouse-manager`（`ruff` + 1587 单测）、产品 OTA 工具全量回归（955 passed / 2 skipped / 1 CI 环境注入）及 `ha-recovery.pyz` / 固定启动器确定性双构建均通过。同时检出 5 项合并前阻断/债务（两项 `pull_request` CI 引用已 404 过期上游工件、`test_n3w_ci_policy_check.py` 计数漂移 `87 != 85`、需从正式 PR 剥离备用机实验/历史执行包与迁移脚本、`KF-175` 待随新 ARM64 镜像实机复核、正式主仓尚未挂载及独立授权待批）。 [R10-01 审查报告](../test-evidence/t1-ota-v1.4-s4/20261207-R10-01-full-chain-evidence-and-security-audit.md) · [R9-06 收口与发布范围](../test-evidence/t1-ota-v1.4-s3/20261207-R9-06-stage-closure-and-release-scope.md)
@@ -67,20 +69,29 @@ S2_MASTER_TASK_DOCUMENT_SHA=962b4853f5f60d167abc129d8454763ea206ce7b
 S1_MASTER_TASK_DOCUMENT_SHA=fb565e7626a59b7e51f361fdd79d04eed58eae89
 S1_CLOSURE_ARCHIVE_COMMIT=2b42a294161e8ba0bdd7c2579bb4fdf7c89d683f
 ACTIVE_STAGE_ID=N3W_T1_CORE_STACK_OTA_V1_4_1_R10_RELEASE_PREP
-CURRENT_TASK_ID=R10-02
-NEXT_TASK_ID=R10-03
+CURRENT_TASK_ID=R10-03
+NEXT_TASK_ID=R10-04
 NEXT_TASK_BLOCKED=true
 S4_STATUS=IN_PROGRESS
 R10_01_STATUS=COMPLETE_AUDIT_WITH_PRE_MERGE_DEBT_LIST
 R10_01_AUDITED_HEAD=cb0344c6b838195d69cf9b790fc8b4ae70ccf546
 R10_01_AUDITED_TREE=847d288a71031256e1d93e4b9411ea951c9c3814
 R10_01_EXIT_EVIDENCE_ID=EV-20261207-007
-R10_02_STATUS=CLEAN_BRANCH_READY_AWAITING_USER_MAC_PR
+R10_02_STATUS=COMPLETE_CANONICAL_PR_828_MERGED
 R10_02_CLEAN_BRANCH=release/n3w-t1-ota-v1-4-1-r10-02-20261207
 R10_02_CURATED_SOURCE_HEAD=a5325a231118c929e376eae1bb6b02e8003027a0
 R10_02_CURATED_SOURCE_TREE=e148df3697600ce576cbbbe877d63c5bf55aa652
 R10_02_EXIT_EVIDENCE_ID=EV-20261207-008
-R10_02_CANONICAL_PR_MERGED=false
+R10_02_CANONICAL_PR_NUMBER=828
+R10_02_CANONICAL_PR_MERGED=true
+R10_03_STATUS=COMPLETE_MAIN_CI_18_OF_18_PASS
+R10_03_CANONICAL_MAIN_MERGE_SHA=2574a367174126c79046ae30d078fdb2a92c6fea
+R10_03_CANONICAL_MAIN_TREE=a5558a7fefd4a384de69f879adc1086622ac9eb3
+R10_03_EXACT_THREE_IMAGE_ARTIFACT_ID=16026457151
+R10_03_MANAGER_OTA_CANDIDATE_ARTIFACT_ID=16026690159
+R10_03_DEPLOYABLE_PAYLOAD_ARTIFACT_ID=16025617038
+R10_03_RECOVERY_INSTALL_ARTIFACT_ID=16024420424
+R10_03_EXIT_EVIDENCE_ID=EV-20261207-009
 S2_STATUS=CLOSED_PASS_SCOPED_LIVE_AND_ISOLATED
 S2_PRODUCTION_RELEASE_READY=false
 S3_ENTRY_TASK_ID=R9-01
