@@ -1,6 +1,6 @@
 # R9-05 · 首轮 Manager 实机验收审批范围
 
-状态为已授权，待现场执行。授权编号为 `R9-05-SPARE-MANAGER-SEQ6-NORMAL-ONE-CLICK`。R9-04 已在同一台备用 T1 通过现场只读预检。批准范围为在该备用机登记一个有时限的 Manager 候选批准，由现有宿主流程准备候选，再由操作员在 Home Assistant 的 T1 设备页对该候选点击一次「升级」。 [R9-04 现场回执](../test-evidence/t1-ota-v1.4-s3/20261206-R9-04-spare-read-only-preflight.md#现场验收通过) · [R9-03 冻结输入](../test-evidence/t1-ota-v1.4-s3/artifacts/r9-03-signing/manager-candidate-freeze.json)
+状态为**已执行、实机一键升级提交健康并消费授权**（2026-12-07 08:57 新加坡时间发起宿主事务，约 5～6 分钟恢复可用，终态 `R9_05_COMMITTED_HEALTHY`）。授权编号为 `R9-05-SPARE-MANAGER-SEQ6-NORMAL-ONE-CLICK`（不可重放）。同一台备用 T1 已完成 `0.0.6 → 0.0.7`（`fresh-051ee767a901 → fresh-dc1b3bde17ff`）升级，同伴组件保持原镜像且业务健康。 [R9-05 现场终态回执](../test-evidence/t1-ota-v1.4-s3/artifacts/r9-03-signing/r9-05-spare-manager-committed-healthy-live.json) · [R9-05 验收记录](../test-evidence/t1-ota-v1.4-s3/20261206-R9-05-spare-manager-normal-trial.md) · [R9-03 冻结输入](../test-evidence/t1-ota-v1.4-s3/artifacts/r9-03-signing/manager-candidate-freeze.json)
 
 ## 绑定条件
 

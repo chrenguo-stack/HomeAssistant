@@ -86,10 +86,21 @@ Updater 恢复锁已单独修复并完成真实 systemd 隔离验证；2026-12-0
 )
 ```
 
+## 4. 首轮实机验收通过（`R9_05_COMMITTED_HEALTHY`）
+
+2026-12-07 08:57:04（新加坡时间，Unix `1796605024`）宿主在备用 T1 启动同一笔序号 `6` Manager 升级事务，操作员观察恢复耗时约 **5～6 分钟**（未单独记录点击秒级时间）。2026-12-07 09:05（新加坡时间）只读回读返回 `R9_05_COMMITTED_HEALTHY`，与 HA 页面展示完全一致；首轮授权 `R9-05-SPARE-MANAGER-SEQ6-NORMAL-ONE-CLICK` 已消费。 [现场终态回执 JSON](artifacts/r9-03-signing/r9-05-spare-manager-committed-healthy-live.json)
+
+| 验收项 | 现场实测结果 |
+| --- | --- |
+| 设备与引导基线 | 同一台备用 T1（`spare_identity: MATCH`），`boot_id` 未变，修复版固定入口 `5d021fdcde...`，Updater `0.2.0` 槽位 `3f3d275d...`（`COMMITTED`） |
+| 意图与宿主事务绑定 | `offer_id`: `0f0143ff52e9...`，`frontend_offer_digest`: `27da0a4568be...`，`transaction_id_sha256`: `ea2a0632aca3...`，`intent_state: COMMITTED` |
+| 组合与目标 Manager | `stack_version: 0.0.7`，`accepted_release_id: 14e9aef6b781...`，运行镜像 `local/greenhouse-manager:fresh-dc1b3bde17ff`（`sha256:876ce948...`） |
+| 同伴组件零漂移 | HA `2026.10.4-5881590f`（`sha256:31bc185b...`）与 Broker `2.1.2-3184566d`（`sha256:df265f1e...`）镜像 ID 与 R9-04 预检完全一致 |
+| 业务与用户侧状态 | `mqtt_authenticated: {homeassistant: true, manager: true}`，`homeassistant_http_status: 401`；HA 页面自动从「Manager 正在处理」转为「Manager 升级成功（当前运行 `fresh-dc1b3bde17ff`）」 |
+| 新前代运行绑定 | `runtime_binding_sha256`: `a950a5f58841251eef8fe4773722308872d77f447a07413d85dd6d822a6b3f7e`（后续 R9-05 场景基准） |
+
 ## 隔离验证与下一步任务计划
 
-冻结 Updater 的相关回归共 126 项通过。登记保护、写后回读失败恢复、只登记一次、准确镜像准备和宿主终态对照均在隔离目录中验证。Mac 命令用 SSH 替身验证固定入口。云端没有备用 T1 的 SSH 入口，线上真实候选登记及安装结果待现场回执。
+首轮正常升级（`0.0.6 → 0.0.7`）已完成实机端到端验收并归档。R9-05 其余实机代表性场景（真实故障回滚、断电/断网中断恢复、重复点击防重入）以及进入 R9-06 产品验收结论收口，均需用户拍板范围并按需单独授权。
 
-新版登记入口通过 132 项隔离回归；修正 `frontend.json` 摘要校验后 23 项 R9-05 回归通过。取回完整宿主终态 JSON 后，核对同一请求、宿主事务、实际 Manager 版本、同伴组件及 HA 展示并完成 R9-05 收口归档。人为故障注入及断电断网属于后续独立验收。
-
-`TEST_EVIDENCE_IDS=EV-20261206-029,EV-20261206-030,EV-20261206-031,EV-20261206-032,EV-20261206-033,EV-20261206-034,EV-20261206-035,EV-20261206-036,EV-20261206-037,EV-20261206-038,EV-20261206-042,EV-20261207-001,EV-20261207-002,EV-20261207-003`
+`TEST_EVIDENCE_IDS=EV-20261206-029,EV-20261206-030,EV-20261206-031,EV-20261206-032,EV-20261206-033,EV-20261206-034,EV-20261206-035,EV-20261206-036,EV-20261206-037,EV-20261206-038,EV-20261206-042,EV-20261207-001,EV-20261207-002,EV-20261207-003,EV-20261207-004`

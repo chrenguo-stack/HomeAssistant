@@ -1,0 +1,50 @@
+{
+  "ha_observed_transition": "Manager 正在处理 -> Manager 升级成功（当前运行 fresh-dc1b3bde17ff） · Home Assistant 升级失败，已恢复升级前的版本（当前运行 2026.10.4-5881590f） · Broker 升级成功（当前运行 2.1.2-3184566d） · USB 可安全拔除",
+  "host_receipt": {
+    "accepted_release_id": "14e9aef6b781c7545bafec9b4e5db720da2d0c34fb834a9e7fdab05b48baae72",
+    "activation_phase": "COMMITTED",
+    "approval_id": "R9-05-SPARE-MANAGER-SEQ6-NORMAL-ONE-CLICK",
+    "boot_id_sha256": "d800205efd9f05c30534b8f2e9e4168748d8fcbbfba803df370f8eba4c1bdc20",
+    "completed_at_utc": "2026-12-07T01:05:43.599548+00:00",
+    "fixed_entry_sha256": "5d021fdcde835d8e24cff667c3cf9a25245f81c3c60d62f4f87c36430f4fdf47",
+    "frontend_offer_digest": "27da0a4568beb793db9227dca215a8008d54fe257e0bbdf55d264856aa34515d",
+    "highest_accepted_version": "0.2.0",
+    "homeassistant_http_status": 401,
+    "host_transaction_started_at_unix": 1796605024,
+    "installed_version": "0.2.0",
+    "intent_state": "COMMITTED",
+    "maintenance_files": {
+      "updater-activation.json": true,
+      "updater-bootstrap.json": true,
+      "updater-installed.json": true,
+      "updater-trust.json": true
+    },
+    "mode": "status",
+    "mqtt_authenticated": {
+      "homeassistant": true,
+      "manager": true
+    },
+    "observed_at_utc": "2026-12-07T01:05:36.229781+00:00",
+    "offer_id": "0f0143ff52e9509d42bf83de100285f6a3cb004e54781592b1b69ca625768faa",
+    "running_image_ids": {
+      "broker": "sha256:df265f1e2b2e3dc35d5eb194e698c598e01c5ebca370da307b34332f9bf0a563",
+      "homeassistant": "sha256:31bc185bfa185ed3dddce2f5bab867eb7d4ae96302bfd8b7f839fb0a9d5b7365",
+      "manager": "sha256:876ce9489ac154e64d3f23012902c8ca89f58d96f449b3d5142f0abcd9aa42a0"
+    },
+    "running_images": {
+      "broker": "local/n3w-mosquitto:2.1.2-3184566d",
+      "homeassistant": "local/n3w-homeassistant:2026.10.4-5881590f",
+      "manager": "local/greenhouse-manager:fresh-dc1b3bde17ff"
+    },
+    "runtime_binding_sha256": "a950a5f58841251eef8fe4773722308872d77f447a07413d85dd6d822a6b3f7e",
+    "slot_sha256": "3f3d275d7e2839fe29d06ce4b69603d2a60339ad0768fce4357cb32d3db8fa05",
+    "spare_identity": "MATCH",
+    "stack_version": "0.0.7",
+    "stage": "R9-05",
+    "status": "R9_05_COMMITTED_HEALTHY",
+    "transaction_id_sha256": "ea2a0632aca34c80a1a8e57bc8358e455d9a4a7a82147f0b463eac4b2895fd3a"
+  },
+  "host_transaction_started_at_singapore": "2026-12-07T08:57:04+08:00",
+  "operator_click_time": "not_recorded_by_operator",
+  "operator_observed_recovery_duration": "~5-6 minutes"
+}

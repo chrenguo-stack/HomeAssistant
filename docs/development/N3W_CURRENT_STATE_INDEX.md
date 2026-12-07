@@ -1,6 +1,6 @@
 ## Current T1 Core Stack OTA authority index — V1.4.1 / S3 (2026-12-05)
 
-备用 T1 已完成修复版固定启动器与 `updater-bootstrap.json` 受控更换与现场复核（`SPARE_BOOTSTRAP_REPLACED_AND_VERIFIED`，单独授权已消费），持业务锁恢复保护实测 `PASS`。R9-05 登记入口已更新绑定至修复版固定启动器（`b16e71e`），恢复按原授权执行 Manager `0.0.6 → 0.0.7` 正常升级。 [现场复核与修复记录](../test-evidence/t1-ota-v1.4-s3/20261206-R9-05-updater-guard-lock-repair.md) · [R9-05 现场命令](../test-evidence/t1-ota-v1.4-s3/20261206-R9-05-spare-manager-normal-trial.md)
+R9-05 首轮备用 T1 Manager 正常一键升级（`0.0.6 → 0.0.7`，`fresh-dc1b3bde17ff`）已通过真实 HA 入口实机验收并提交健康（`R9_05_COMMITTED_HEALTHY`），固定启动器修复更换及首轮升级授权均已消费。R9-05 其余实机场景（真实回滚/断电断网/重复点击）或转入 R9-06 结论收口待用户拍板。 [R9-05 验收记录](../test-evidence/t1-ota-v1.4-s3/20261206-R9-05-spare-manager-normal-trial.md) · [固定入口修复验收](../test-evidence/t1-ota-v1.4-s3/20261206-R9-05-updater-guard-lock-repair.md)
 
 R9-03 本轮交付范围经用户批准调整。用户在升级前通过 HA 现有入口了解维护影响和操作要求，宿主独立执行并自动恢复，HA 恢复可用后由「系统更新状态」展示真实终态和运行版本。独立「OTA 进程状态页」保留隔离原型记录。本轮冻结门禁以更新后的清单为准。 [R9-03 冻结清单](N3W_T1_OTA_V1_4_1_R9_03_FREEZE_CHECKLIST_20261205.md)
 
