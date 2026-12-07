@@ -1,8 +1,8 @@
-### 2026-12-07 — KF-175 HA「系统更新状态」在单笔单组件 OTA 事务中混杂其他组件历史终态与 USB 拔除提示（OPEN：源码与 1712 项回归通过，待新镜像实机复核）
+### 2026-12-07 — KF-175 HA「系统更新状态」在单笔单组件 OTA 事务中混杂其他组件历史终态与 USB 拔除提示（GUARDED：源码回归与备用 T1 实机闭环通过）
 
 - 备用 T1 R9-05 实机升级 Manager 时，HA「系统更新状态」同时把 12-03 HA 历史回滚（「Home Assistant 升级失败，已恢复升级前的版本」及「USB 可安全拔除」）和 Broker 历史提交拼进同一行，严重误导用户。
 - 根因是 `HomeAssistantUpdateSurface._product_message` 遍历拼接了全部三组件账本，`value_template` 未将 `USB 可安全拔除` 限定在 Home Assistant 焦点组件，且旧宿主状态协议 `/4` 未暴露 `latest_component`。
-- 修复提交 `c4d1ba1` 改为单笔事务单组件焦点展示、仅焦点为 `Home Assistant ` 时附加 `USB 可安全拔除`，并新增向后兼容 `/5` 协议（`latest_component`，对 `0.2.0` 旧宿主自动回退 `/4`～`/1`）；1712 项回归及真实 Jinja2 3.1.6 沙箱验证通过，保持 OPEN 至新 ARM64 镜像实机复核。 [EV-20261207-005](../test-evidence/t1-ota-v1.4-s3/20261207-R9-05-single-transaction-status-isolation.md)
+- 修复提交 `c4d1ba1`（已随 PR #828 合并至正式主仓 `2574a367`）改为单笔事务单组件焦点展示、仅焦点为 `Home Assistant ` 时附加 `USB 可安全拔除`，并新增向后兼容 `/5` 协议（`latest_component`，对 `0.2.0` 旧宿主自动回退 `/4`～`/1`）；除 1712 项回归与真实 Jinja2 3.1.6 沙箱通过外，已使用正式主仓 ARM64 工件 `16026690159` 在备用 T1 完成 `0.0.7 → 0.0.8` 实机一键升级（`R10_03_KF175_COMMITTED_HEALTHY`），现场确认页面仅显示 `Manager 升级成功（当前运行 fresh-2574a3671741）`，零 HA/Broker/USB 混杂。 [EV-20261207-005](../test-evidence/t1-ota-v1.4-s3/20261207-R9-05-single-transaction-status-isolation.md) · [EV-20261207-010](../test-evidence/t1-ota-v1.4-s4/20261207-R10-03-kf175-spare-manager-live-closure.md)
 
 ### 2026-12-07 — KF-174 R9-05 只读状态回读脚本误把 frontend.json 摘要与审批 offer_id 直接比对导致假阴性 STOP（GUARDED）
 

@@ -1,5 +1,7 @@
 ## Current T1 Core Stack OTA authority — V1.4.1 / S4 (2026-12-07)
 
+R10-03 备用 T1 实机 `KF-175` 闭环通过：使用正式主仓 `main`（`2574a367`）ARM64 候选工件 `16026690159` 经 S1 测试通道序号 `7` 与真实 HA 设备页一键完成 Manager `0.0.7 → 0.0.8`（`fresh-2574a3671741`）升级并提交健康（`R10_03_KF175_COMMITTED_HEALTHY`，`accepted_release_id: f136c5f9...`，`runtime_binding_sha256: dd5cdbfb...`，同伴 HA/Broker 零漂移）；现场确认 HA「系统更新状态」仅显示 `Manager 升级成功（当前运行 fresh-2574a3671741）`，彻底消除历史 HA/Broker/USB 混杂，`KF-175` 正式关闭为 `GUARDED`。停在 `R10-04`（生产权威清单与发布包准备）前。 [KF-175 实机闭环报告](../test-evidence/t1-ota-v1.4-s4/20261207-R10-03-kf175-spare-manager-live-closure.md) · [R10-03 核对报告](../test-evidence/t1-ota-v1.4-s4/20261207-R10-03-post-merge-main-ci-and-artifacts.md)
+
 R10-03 完成正式主仓 `chrenguo-stack/HomeAssistant` 合并后 `main` CI 与工件核对，停在 `R10-04`（生产权威清单与发布包准备）前。PR #828（44/44 全绿）已以 merge commit `2574a367174126c79046ae30d078fdb2a92c6fea` 合并入正式主仓 `main`（树哈希 `a5558a7f` 零漂移，生产权威清单零改动）；合并后 `main` 全部 **18 / 18** 条流水线通过（含 `47740414875` attempt 2 重跑全绿），已绑定含 `c4d1ba1` 单笔状态隔离修复的新 ARM64 三镜像包 `16026457151`、Manager OTA 候选包 `16026690159`、全量部署包 `16025617038` 与同树恢复安装包 `16024420424`。 [R10-03 核对报告](../test-evidence/t1-ota-v1.4-s4/20261207-R10-03-post-merge-main-ci-and-artifacts.md) · [R10-02 洁净分支报告](../test-evidence/t1-ota-v1.4-s4/20261207-R10-02-clean-release-branch-prep.md)
 
 R10-02 已在 `HomeAssistant_Anti` 完成洁净发布合并分支 `release/n3w-t1-ota-v1-4-1-r10-02-20261207` 整理与等价 CI 验证，待用户在本地 Mac 推送至正式主仓 `chrenguo-stack/HomeAssistant` 发起 PR（未改动生产权威清单）。已无冲突同步 `origin/main`（`92e90cb`），剥离 124 个备用机专属脚本/历史执行包/分支旧 workflow，保留独立状态页原型为 opt-in，修复 2 条 404 过期工件 PR CI 与 84 workflow 策略计数；Manager CI `source`（711 passed）、HA CI `source`（433 passed + `systemd-analyze verify`）、`host/greenhouse-manager`（`ruff` + 1587 passed）、策略与安全门禁全绿，代码与 CI 零备用机/开发仓残留。 [R10-02 洁净分支报告](../test-evidence/t1-ota-v1.4-s4/20261207-R10-02-clean-release-branch-prep.md) · [R10-01 审查报告](../test-evidence/t1-ota-v1.4-s4/20261207-R10-01-full-chain-evidence-and-security-audit.md)
@@ -92,6 +94,11 @@ R10_03_MANAGER_OTA_CANDIDATE_ARTIFACT_ID=16026690159
 R10_03_DEPLOYABLE_PAYLOAD_ARTIFACT_ID=16025617038
 R10_03_RECOVERY_INSTALL_ARTIFACT_ID=16024420424
 R10_03_EXIT_EVIDENCE_ID=EV-20261207-009
+R10_03_KF175_LIVE_STATUS=CLOSED_PASS
+R10_03_KF175_LIVE_EVIDENCE_ID=EV-20261207-010
+R10_03_SPARE_ACCEPTED_STACK_VERSION=0.0.8
+R10_03_SPARE_ACCEPTED_RELEASE_ID=f136c5f9b263e19b93abc9f6e855ab2f32349069ffc92a8f69ae9f1c6a8e078e
+R10_03_SPARE_RUNTIME_BINDING_SHA256=dd5cdbfb722ccaa866a3bb500b37acf961ca8f6b2e8d64be7f8a46bcf9043642
 S2_STATUS=CLOSED_PASS_SCOPED_LIVE_AND_ISOLATED
 S2_PRODUCTION_RELEASE_READY=false
 S3_ENTRY_TASK_ID=R9-01
