@@ -1,5 +1,7 @@
 ## Current T1 Core Stack OTA authority index — V1.4.1 / S4 (2026-12-07)
 
+R10-03 备用 T1 实机 `KF-175` 闭环通过（`0.0.7 → 0.0.8` `fresh-2574a3671741`，`R10_03_KF175_COMMITTED_HEALTHY`），现场确认 HA「系统更新状态」仅显示当前单笔 Manager 结果，零 HA/Broker/USB 混杂，`KF-175` 关闭为 `GUARDED`，停在 `R10-04` 前。 [KF-175 实机闭环报告](../test-evidence/t1-ota-v1.4-s4/20261207-R10-03-kf175-spare-manager-live-closure.md) · [R10-03 核对报告](../test-evidence/t1-ota-v1.4-s4/20261207-R10-03-post-merge-main-ci-and-artifacts.md)
+
 R10-03 完成正式主仓 PR #828 合并（`2574a367`）后 `main` CI（18/18 全绿）与新 ARM64 工件核对（三镜像 `16026457151`、Manager 候选 `16026690159`、部署载荷 `16025617038`、恢复包 `16024420424`），停在 `R10-04` 前。 [R10-03 核对报告](../test-evidence/t1-ota-v1.4-s4/20261207-R10-03-post-merge-main-ci-and-artifacts.md) · [R10-02 洁净分支报告](../test-evidence/t1-ota-v1.4-s4/20261207-R10-02-clean-release-branch-prep.md)
 
 R10-02 已完成洁净发布合并分支 `release/n3w-t1-ota-v1-4-1-r10-02-20261207` 整理（剥离 124 个备用机专属文件，修复 2 条 404 PR CI 与 84 workflow 计数，保留状态页为 opt-in），等价 CI 与门禁全绿，待用户在本地 Mac 推分支向正式主仓开 PR。 [R10-02 洁净分支报告](../test-evidence/t1-ota-v1.4-s4/20261207-R10-02-clean-release-branch-prep.md) · [R10-01 审查报告](../test-evidence/t1-ota-v1.4-s4/20261207-R10-01-full-chain-evidence-and-security-audit.md)
