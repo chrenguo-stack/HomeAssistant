@@ -1,0 +1,92 @@
+{
+  "schema": "gh.n3w-t1-ota-v1-4-1-release-readiness/1",
+  "prepared_at_date": "2026-12-07",
+  "stage": "R10-04",
+  "status": "RELEASE_PACKAGE_PREPARED_PRODUCTION_ROLLOUT_NOT_AUTHORIZED",
+  "production_authority": {
+    "manifest_path": "infra/n3w-t1/production/t1-core-stack-current.json",
+    "manifest_blob_sha256": "07ceb3b352f21d925127caa71304cc3b29827fdb",
+    "mutated": false,
+    "current_source_head": "5b32e1ae82104a42f9e4e6907fe44d9172e87615",
+    "current_manager_image": "local/greenhouse-manager:fresh-5b32e1ae8210",
+    "current_homeassistant_image": "local/n3w-homeassistant:2026.10.0-0c73235a",
+    "current_broker_image": "local/n3w-mosquitto:2.1.2-3184566d",
+    "aligned_to_v1_4_1": false,
+    "refresh_rule": "update_only_after_authorized_production_t1_committed_healthy"
+  },
+  "canonical_release_candidate": {
+    "repository": "chrenguo-stack/HomeAssistant",
+    "branch": "main",
+    "pr_number": 828,
+    "merge_commit_sha": "2574a367174126c79046ae30d078fdb2a92c6fea",
+    "tree_sha": "a5558a7fefd4a384de69f879adc1086622ac9eb3",
+    "main_ci_status": "PASS_18_OF_18",
+    "artifacts": {
+      "exact_three_image": {
+        "run_id": 47740414875,
+        "artifact_id": 16026457151,
+        "name": "n3w-t1-fresh-exact-arm64-2574a367174126c79046ae30d078fdb2a92c6fea",
+        "size_bytes": 2539129814,
+        "digest": "sha256:6ebeaed957c3e48df0e60973818aec5e50e223376e216eb947dca92a67ce8317",
+        "expires_at_utc": "2027-01-06T03:23:01Z"
+      },
+      "manager_ota_candidate": {
+        "run_id": 47740414875,
+        "artifact_id": 16026690159,
+        "name": "n3w-t1-manager-ota-candidate-2574a367174126c79046ae30d078fdb2a92c6fea",
+        "size_bytes": 62739450,
+        "zip_digest": "sha256:7aefb0752c725ff94e2be5f61ae2875167375d78680891249fd623bcaefec9fe",
+        "manager_image": "local/greenhouse-manager:fresh-2574a3671741",
+        "manager_tar_sha256": "7be5111ddccbcf337c68833c05bdfa28f742efb41387553186b7f5c048bee598",
+        "manager_tar_bytes": 63017984,
+        "build_image_id": "sha256:6a30b363ab94071c9f0557302211dd6cd456200b84848e1061c1589882210ffe",
+        "spare_t1_loaded_runtime_image_id": "sha256:79b3778e20dfc6449ba6f4d787736840ef235498ec69f0b75351a083233a6905",
+        "expires_at_utc": "2027-01-06T03:20:34Z"
+      },
+      "fresh_bootstrap_deployable_payload": {
+        "run_id": 47740414907,
+        "artifact_id": 16025617038,
+        "name": "n3w-t1-fresh-bootstrap-deployable-2574a367174126c79046ae30d078fdb2a92c6fea",
+        "size_bytes": 2537769167,
+        "digest": "sha256:883b5a14ed2b564cc28c6eb5d8fd06af71a54fd5c22d875b0edfa435b7193e80",
+        "expires_at_utc": "2027-01-06T03:15:23Z"
+      },
+      "ha_recovery_install": {
+        "run_id": 47736427530,
+        "artifact_id": 16024420424,
+        "name": "n3w-t1-ha-recovery-install-8c6815af9aca9413241b0ad1a55fcc34af5ce94c",
+        "size_bytes": 200958,
+        "digest": "sha256:056c5aba8a8fe40cf2d152c140d387944dad6b6c63f99884c500acdb699f7780",
+        "deterministic_recovery_pyz_sha256": "fc40fd3a10e219789c1e0c5bfb6396d7f4c60f80f95b9794ae62f80b5c66f151",
+        "deterministic_recovery_pyz_bytes": 978281,
+        "deterministic_bootstrap_pyz_sha256": "5d021fdcde835d8e24cff667c3cf9a25245f81c3c60d62f4f87c36430f4fdf47",
+        "deterministic_bootstrap_pyz_bytes": 63893,
+        "expires_at_utc": "2027-01-06T02:34:47Z"
+      }
+    }
+  },
+  "spare_t1_live_verification": {
+    "stack_version": "0.0.8",
+    "accepted_release_id": "f136c5f9b263e19b93abc9f6e855ab2f32349069ffc92a8f69ae9f1c6a8e078e",
+    "runtime_binding_sha256": "dd5cdbfb722ccaa866a3bb500b37acf961ca8f6b2e8d64be7f8a46bcf9043642",
+    "kf_175_status": "GUARDED_LIVE_VERIFIED",
+    "evidence_ids": [
+      "EV-20261206-042",
+      "EV-20261207-004",
+      "EV-20261207-005",
+      "EV-20261207-009",
+      "EV-20261207-010"
+    ]
+  },
+  "production_rollout_gates_pending": [
+    "separate_production_business_and_updater_ed25519_keypairs_and_production_https_origin",
+    "authorized_production_t1_readonly_preflight_baseline",
+    "authorized_first_v1_4_1_slot_bootstrap_and_trust_enrollment_on_production_t1",
+    "authorized_single_component_production_upgrade_and_post_commit_authority_manifest_refresh",
+    "long_term_archive_of_main_artifacts_before_2027_01_06_expiry"
+  ],
+  "explicit_known_boundaries": [
+    "new_base_live_power_loss_forced_fault_rollback_and_duplicate_click_covered_by_isolated_systemd255_isolated_ha_and_legacy_live_tests_not_rerun_on_new_spare_base",
+    "standalone_status_page_remains_opt_in_default_disabled"
+  ]
+}

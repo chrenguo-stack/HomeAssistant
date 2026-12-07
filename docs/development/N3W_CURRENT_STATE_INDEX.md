@@ -1,5 +1,13 @@
 ## Current T1 Core Stack OTA authority index — V1.4.1 / S4 (2026-12-07)
 
+R10-05 完成 Stage S4（V1.4.1 发布准备）最终闭环（`CLOSED_PASS_RELEASE_PREP_COMPLETE`，生产权威清单零改动、生产推送另行独立授权），全四阶段 S1–S4 与 `KF-173`/`KF-174`/`KF-175` 均已收口留档。 [R10-05 最终闭环报告](../test-evidence/t1-ota-v1.4-s4/20261207-R10-05-stage-s4-closure-and-handoff.md) · [R10-04 发布准备报告](../test-evidence/t1-ota-v1.4-s4/20261207-R10-04-release-package-and-authority-prep.md)
+
+R10-04 完成正式发布包清单与生产上线前准备（生产权威清单零改动、生产推送另行授权），绑定正式主仓 `main`（`2574a367`）4 项已验证工件与分步受控迁入路线，停在 `R10-05` 最终闭环前。 [R10-04 发布准备报告](../test-evidence/t1-ota-v1.4-s4/20261207-R10-04-release-package-and-authority-prep.md) · [KF-175 实机闭环报告](../test-evidence/t1-ota-v1.4-s4/20261207-R10-03-kf175-spare-manager-live-closure.md)
+
+R10-03 备用 T1 实机 `KF-175` 闭环通过（`0.0.7 → 0.0.8` `fresh-2574a3671741`，`R10_03_KF175_COMMITTED_HEALTHY`），现场确认 HA「系统更新状态」仅显示当前单笔 Manager 结果，零 HA/Broker/USB 混杂，`KF-175` 关闭为 `GUARDED`，停在 `R10-04` 前。 [KF-175 实机闭环报告](../test-evidence/t1-ota-v1.4-s4/20261207-R10-03-kf175-spare-manager-live-closure.md) · [R10-03 核对报告](../test-evidence/t1-ota-v1.4-s4/20261207-R10-03-post-merge-main-ci-and-artifacts.md)
+
+R10-03 完成正式主仓 PR #828 合并（`2574a367`）后 `main` CI（18/18 全绿）与新 ARM64 工件核对（三镜像 `16026457151`、Manager 候选 `16026690159`、部署载荷 `16025617038`、恢复包 `16024420424`），停在 `R10-04` 前。 [R10-03 核对报告](../test-evidence/t1-ota-v1.4-s4/20261207-R10-03-post-merge-main-ci-and-artifacts.md) · [R10-02 洁净分支报告](../test-evidence/t1-ota-v1.4-s4/20261207-R10-02-clean-release-branch-prep.md)
+
 R10-02 已完成洁净发布合并分支 `release/n3w-t1-ota-v1-4-1-r10-02-20261207` 整理（剥离 124 个备用机专属文件，修复 2 条 404 PR CI 与 84 workflow 计数，保留状态页为 opt-in），等价 CI 与门禁全绿，待用户在本地 Mac 推分支向正式主仓开 PR。 [R10-02 洁净分支报告](../test-evidence/t1-ota-v1.4-s4/20261207-R10-02-clean-release-branch-prep.md) · [R10-01 审查报告](../test-evidence/t1-ota-v1.4-s4/20261207-R10-01-full-chain-evidence-and-security-audit.md)
 
 R10-01 完成全链证据（337 条 0 错）、安全扫描、2542 项产品回归与确定性双构建审查，检出 5 项合并前 CI/切片/复核债务，停在 `R10-02` 合并授权前。 [R10-01 审查报告](../test-evidence/t1-ota-v1.4-s4/20261207-R10-01-full-chain-evidence-and-security-audit.md) · [R9-06 收口与发布范围](../test-evidence/t1-ota-v1.4-s3/20261207-R9-06-stage-closure-and-release-scope.md)

@@ -1,0 +1,75 @@
+{
+  "ha_observed_status_after_upgrade": "Manager 升级成功（当前运行 fresh-2574a3671741）",
+  "ha_unrelated_components_or_usb_mixed": false,
+  "host_receipt": {
+    "accepted_release_id": "f136c5f9b263e19b93abc9f6e855ab2f32349069ffc92a8f69ae9f1c6a8e078e",
+    "activation_phase": "COMMITTED",
+    "approval_id": "R10-03-KF175-SPARE-MANAGER-SEQ7-ONE-CLICK",
+    "boot_id_sha256": "d800205efd9f05c30534b8f2e9e4168748d8fcbbfba803df370f8eba4c1bdc20",
+    "completed_at_utc": "2026-12-07T04:07:16.506891+00:00",
+    "fixed_entry_sha256": "5d021fdcde835d8e24cff667c3cf9a25245f81c3c60d62f4f87c36430f4fdf47",
+    "frontend_offer_digest": "37b33f2dac4bdbd8846e120230681b6dd993a863345ec327dbe28b4407906524",
+    "highest_accepted_version": "0.2.0",
+    "homeassistant_http_status": 401,
+    "host_transaction_started_at_unix": 1796616242,
+    "installed_version": "0.2.0",
+    "intent_state": "COMMITTED",
+    "maintenance_files": {
+      "updater-activation.json": true,
+      "updater-bootstrap.json": true,
+      "updater-installed.json": true,
+      "updater-trust.json": true
+    },
+    "mode": "status",
+    "mqtt_authenticated": {
+      "homeassistant": true,
+      "manager": true
+    },
+    "observed_at_utc": "2026-12-07T04:07:08.997692+00:00",
+    "offer_id": "93da5853aa1fd63de97dd367aebf2ff3ca783b6f87741061b2dda66b84154dcd",
+    "running_image_ids": {
+      "broker": "sha256:df265f1e2b2e3dc35d5eb194e698c598e01c5ebca370da307b34332f9bf0a563",
+      "homeassistant": "sha256:31bc185bfa185ed3dddce2f5bab867eb7d4ae96302bfd8b7f839fb0a9d5b7365",
+      "manager": "sha256:79b3778e20dfc6449ba6f4d787736840ef235498ec69f0b75351a083233a6905"
+    },
+    "running_images": {
+      "broker": "local/n3w-mosquitto:2.1.2-3184566d",
+      "homeassistant": "local/n3w-homeassistant:2026.10.4-5881590f",
+      "manager": "local/greenhouse-manager:fresh-2574a3671741"
+    },
+    "runtime_binding_sha256": "dd5cdbfb722ccaa866a3bb500b37acf961ca8f6b2e8d64be7f8a46bcf9043642",
+    "slot_sha256": "3f3d275d7e2839fe29d06ce4b69603d2a60339ad0768fce4357cb32d3db8fa05",
+    "spare_identity": "MATCH",
+    "stack_version": "0.0.8",
+    "stage": "R10-03-KF175",
+    "status": "R10_03_KF175_COMMITTED_HEALTHY",
+    "transaction_id_sha256": "3a5cfaae654d0c9506c898987dbbe951c75954ba91839cfd7b9fb97ce7429426"
+  },
+  "signing_receipt": {
+    "archive_bytes": 63017984,
+    "archive_sha256": "7be5111ddccbcf337c68833c05bdfa28f742efb41387553186b7f5c048bee598",
+    "artifact_id": 16026690159,
+    "artifact_name": "n3w-t1-manager-ota-candidate-2574a367174126c79046ae30d078fdb2a92c6fea",
+    "artifact_zip_sha256": "7aefb0752c725ff94e2be5f61ae2875167375d78680891249fd623bcaefec9fe",
+    "business_key_sha256": "4cfe5eebd13a8c16e51d5bba8611e1b794ecbd8383408cd047631b444b9d417d",
+    "channel_origin": "https://ota.hahub.top/host/s1-06-test/",
+    "compatibility_sha256": "f7a96d1a75079189923185335adb69ffc1c29daa5a35e17ea308a8b1a5719d43",
+    "component": "manager",
+    "expires_at_unix": 1796701938,
+    "fixed_entry_sha256": "5d021fdcde835d8e24cff667c3cf9a25245f81c3c60d62f4f87c36430f4fdf47",
+    "image_id": "sha256:6a30b363ab94071c9f0557302211dd6cd456200b84848e1061c1589882210ffe",
+    "index_sequence": 7,
+    "index_sha256": "8452cee5c8c17f0e2ee6c9204203cc38717cd515d2f7a4aa8f4521f477343809",
+    "manager_image": "local/greenhouse-manager:fresh-2574a3671741",
+    "manifest_sha256": "120d8b7656e44bc43d0a389e4e6de0ff28495d5a589ed70cc5632e260ad3967a",
+    "predecessor_release_id": "14e9aef6b781c7545bafec9b4e5db720da2d0c34fb834a9e7fdab05b48baae72",
+    "predecessor_runtime_sha256": "a950a5f58841251eef8fe4773722308872d77f447a07413d85dd6d822a6b3f7e",
+    "scope": "SPARE_T1_R10_03_KF175_MANAGER_S1_CHANNEL_ONLY",
+    "source_head": "2574a367174126c79046ae30d078fdb2a92c6fea",
+    "status": "R10_03_KF175_CHANNEL_SIGNED_AND_VERIFIED",
+    "target_release_id": "f136c5f9b263e19b93abc9f6e855ab2f32349069ffc92a8f69ae9f1c6a8e078e",
+    "target_stack_version": "0.0.8",
+    "updater_key_sha256": "90e381d5c5478adb02c18844576be430ddc143000cc1f8af7a72a156c3a72d24",
+    "updater_pyz_sha256": "3f3d275d7e2839fe29d06ce4b69603d2a60339ad0768fce4357cb32d3db8fa05"
+  }
+}
