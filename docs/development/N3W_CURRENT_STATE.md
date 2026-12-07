@@ -1,4 +1,6 @@
-## Current T1 Core Stack OTA authority — V1.4.1 / S3 (2026-12-05)
+## Current T1 Core Stack OTA authority — V1.4.1 / S4 (2026-12-07)
+
+R10-01 完成全链证据、安全与合并前债务只读审查，停在 `R10-02` 合并授权前。337 条证据台账零错误、全部实机授权已消费不可重放、生产权威清单与正式主仓逐字节一致；公仓安全扫描、`host/greenhouse-manager`（`ruff` + 1587 单测）、产品 OTA 工具全量回归（955 passed / 2 skipped / 1 CI 环境注入）及 `ha-recovery.pyz` / 固定启动器确定性双构建均通过。同时检出 5 项合并前阻断/债务（两项 `pull_request` CI 引用已 404 过期上游工件、`test_n3w_ci_policy_check.py` 计数漂移 `87 != 85`、需从正式 PR 剥离备用机实验/历史执行包与迁移脚本、`KF-175` 待随新 ARM64 镜像实机复核、正式主仓尚未挂载及独立授权待批）。 [R10-01 审查报告](../test-evidence/t1-ota-v1.4-s4/20261207-R10-01-full-chain-evidence-and-security-audit.md) · [R9-06 收口与发布范围](../test-evidence/t1-ota-v1.4-s3/20261207-R9-06-stage-closure-and-release-scope.md)
 
 R9-06 完成 S3 限定范围产品验收收口，交接 S4 / `R10-01`（合并与发布准备）。备用 T1 已在新底座（修复版固定启动器 `5d021fdcde` + Updater `0.2.0`）上通过真实 HA 入口一键完成 Manager `0.0.6 → 0.0.7`（`fresh-dc1b3bde17ff`）升级并提交健康（`R9_05_COMMITTED_HEALTHY`，同伴组件零漂移，新前代运行绑定 `a950a5f58841...`）。HA「系统更新状态」单笔事务隔离与 `/5` `latest_component` 修复（`c4d1ba1`，`KF-175`）已完成源码与 1712 项回归及 Jinja2 沙箱验证，待随 R10 新镜像实机复核；新底座真机断电/强制回滚/重复点击按用户方案 A 记为已知未实机边界带入 R10 发布评审。生产权威与正式主仓未变更。 [R9-06 收口与发布范围](../test-evidence/t1-ota-v1.4-s3/20261207-R9-06-stage-closure-and-release-scope.md) · [单笔状态隔离修复](../test-evidence/t1-ota-v1.4-s3/20261207-R9-05-single-transaction-status-isolation.md) · [R9-05 验收记录](../test-evidence/t1-ota-v1.4-s3/20261206-R9-05-spare-manager-normal-trial.md)
 
@@ -62,10 +64,16 @@ S2_MASTER_TASK_DOCUMENT_VERSION=1.2
 S2_MASTER_TASK_DOCUMENT_SHA=962b4853f5f60d167abc129d8454763ea206ce7b
 S1_MASTER_TASK_DOCUMENT_SHA=fb565e7626a59b7e51f361fdd79d04eed58eae89
 S1_CLOSURE_ARCHIVE_COMMIT=2b42a294161e8ba0bdd7c2579bb4fdf7c89d683f
-ACTIVE_STAGE_ID=N3W_T1_CORE_STACK_OTA_V1_4_1_R9_PRODUCT_ACCEPTANCE
-CURRENT_TASK_ID=R9-06
-NEXT_TASK_ID=R10-01
+ACTIVE_STAGE_ID=N3W_T1_CORE_STACK_OTA_V1_4_1_R10_RELEASE_PREP
+CURRENT_TASK_ID=R10-01
+NEXT_TASK_ID=R10-02
 NEXT_TASK_BLOCKED=true
+S4_STATUS=IN_PROGRESS
+R10_01_STATUS=COMPLETE_AUDIT_WITH_PRE_MERGE_DEBT_LIST
+R10_01_AUDITED_HEAD=cb0344c6b838195d69cf9b790fc8b4ae70ccf546
+R10_01_AUDITED_TREE=847d288a71031256e1d93e4b9411ea951c9c3814
+R10_01_EXIT_EVIDENCE_ID=EV-20261207-007
+R10_02_MERGE_AUTHORIZED=false
 S2_STATUS=CLOSED_PASS_SCOPED_LIVE_AND_ISOLATED
 S2_PRODUCTION_RELEASE_READY=false
 S3_ENTRY_TASK_ID=R9-01

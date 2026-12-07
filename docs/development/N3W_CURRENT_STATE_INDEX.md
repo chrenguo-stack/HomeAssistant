@@ -1,4 +1,6 @@
-## Current T1 Core Stack OTA authority index — V1.4.1 / S3 (2026-12-05)
+## Current T1 Core Stack OTA authority index — V1.4.1 / S4 (2026-12-07)
+
+R10-01 完成全链证据（337 条 0 错）、安全扫描、2542 项产品回归与确定性双构建审查，检出 5 项合并前 CI/切片/复核债务，停在 `R10-02` 合并授权前。 [R10-01 审查报告](../test-evidence/t1-ota-v1.4-s4/20261207-R10-01-full-chain-evidence-and-security-audit.md) · [R9-06 收口与发布范围](../test-evidence/t1-ota-v1.4-s3/20261207-R9-06-stage-closure-and-release-scope.md)
 
 R9-06 完成 S3 限定范围产品验收收口，交接 S4 / `R10-01`。备用 T1 新底座（修复版固定启动器 + Updater `0.2.0`）已实机完成真实 HA 一键升级 Manager `0.0.6 → 0.0.7`（`R9_05_COMMITTED_HEALTHY`）；单笔事务状态隔离修复（`c4d1ba1`，`KF-175`）已完成源码与 1712 项回归，待 R10 新镜像实机复核；新底座真机断电/回滚/重复点击按方案 A 作为明确边界带入 R10 评审。 [R9-06 收口与发布范围](../test-evidence/t1-ota-v1.4-s3/20261207-R9-06-stage-closure-and-release-scope.md) · [R9-05 验收记录](../test-evidence/t1-ota-v1.4-s3/20261206-R9-05-spare-manager-normal-trial.md)
 
