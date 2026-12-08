@@ -238,6 +238,11 @@ SimpleProductError SimpleProductRuntime::tick() {
 
     if (pending_challenge_.has_value() &&
         now >= pending_challenge_->expires_at_ms) {
+      if (port_ != nullptr) {
+        port_->on_gateway_challenge_timeout(
+            pending_challenge_->relay_node_id,
+            pending_challenge_->channel);
+      }
       if (gateway_selection_epoch_.has_value()) {
         RelayCandidate *candidate =
             find_gateway_candidate_by_node_(pending_challenge_->relay_node_id);
@@ -858,6 +863,17 @@ SimpleProductError SimpleProductRuntime::handle_discovery_(
     diagnostic_sink_->on_discovery_rx(accepted, now);
   }
   if (!accepted) {
+    if (port_ != nullptr && path_.state() == LocalPathState::DISCOVERY) {
+      port_->on_discovery_candidate_event(
+          false,
+          reject_reason,
+          packet.relay_node_id,
+          packet.channel,
+          channel,
+          rssi_dbm,
+          0,
+          discovery_scan_stage_);
+    }
     return reject_reason == DiscoveryRejectReason::STATE_NOT_DISCOVERY ||
                    reject_reason == DiscoveryRejectReason::PENDING_CHALLENGE ||
                    reject_reason == DiscoveryRejectReason::SELECTION_FROZEN
@@ -896,6 +912,20 @@ SimpleProductError SimpleProductRuntime::handle_discovery_(
           source, packet, channel, rssi_dbm, now);
   if (candidate_result != SimpleProductError::NONE) {
     return candidate_result;
+  }
+
+  if (port_ != nullptr) {
+    const RelayCandidate *stored =
+        find_gateway_candidate_by_node_(packet.relay_node_id);
+    port_->on_discovery_candidate_event(
+        true,
+        DiscoveryRejectReason::NONE,
+        packet.relay_node_id,
+        packet.channel,
+        channel,
+        rssi_dbm,
+        stored != nullptr ? stored->rssi_sample_count : 0U,
+        discovery_scan_stage_);
   }
 
   if (discovery_scan_stage_ == DiscoveryScanStage::HINT) {
@@ -1054,6 +1084,27 @@ SimpleProductError SimpleProductRuntime::attempt_next_gateway_candidate_() {
     return full_collection
                ? begin_discovery_()
                : start_full_scan_(clock_->now_ms(), false);
+  }
+
+  const auto &candidates = gateway_selection_epoch_->candidates;
+  if (port_ != nullptr) {
+    for (std::size_t i = 0; i < candidates.size(); ++i) {
+      const RelayCandidate &item = candidates[i];
+      const int16_t avg_rssi =
+          item.rssi_sample_count > 0
+              ? static_cast<int16_t>(
+                    item.rssi_sum / static_cast<int64_t>(item.rssi_sample_count))
+              : static_cast<int16_t>(-127);
+      port_->on_gateway_selection_candidate(
+          i,
+          candidates.size(),
+          item.relay_node_id,
+          item.channel,
+          avg_rssi,
+          item.rssi_sample_count,
+          item.attempted,
+          i == candidate_index);
+    }
   }
 
   const RelayCandidate candidate =

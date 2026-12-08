@@ -145,6 +145,63 @@ CoreError BootSessionManager::begin(
   return CoreError::NONE;
 }
 
+CoreError ensure_initial_boot_session_floor(BootSessionStore *store) {
+  if (store == nullptr)
+    return CoreError::INVALID_ARGUMENT;
+
+  uint64_t existing = 0;
+  const StoreStatus loaded = store->load(&existing);
+  if (loaded == StoreStatus::OK) {
+    return CoreError::NONE;
+  }
+  if (loaded != StoreStatus::MISSING) {
+    return loaded == StoreStatus::CORRUPT ? CoreError::STORE_CORRUPT
+                                          : CoreError::STORE_IO_ERROR;
+  }
+
+  const StoreStatus saved = store->save(0);
+  if (saved != StoreStatus::OK) {
+    return saved == StoreStatus::CORRUPT ? CoreError::STORE_CORRUPT
+                                         : CoreError::STORE_IO_ERROR;
+  }
+
+  uint64_t verified = 0;
+  const StoreStatus verify_status = store->load(&verified);
+  if (verify_status != StoreStatus::OK) {
+    return verify_status == StoreStatus::CORRUPT ? CoreError::STORE_CORRUPT
+                                                 : CoreError::STORE_IO_ERROR;
+  }
+  if (verified != 0)
+    return CoreError::DURABILITY_VERIFY_FAILED;
+  return CoreError::NONE;
+}
+
+CoreError BootSessionManager::begin_provisioned(
+    BootSessionStore *store,
+    bool fresh_identity_candidate,
+    bool provisioned,
+    uint64_t minimum_session_floor) {
+  if (this->ready_)
+    return CoreError::NONE;
+  if (store == nullptr)
+    return CoreError::INVALID_ARGUMENT;
+
+  uint64_t last_session = 0;
+  const StoreStatus store_status = store->load(&last_session);
+  if (store_status == StoreStatus::MISSING) {
+    if (!fresh_identity_candidate || !provisioned)
+      return CoreError::STORE_MISSING;
+    const CoreError provision_result =
+        this->provision_recovery_floor(store, 0);
+    if (provision_result != CoreError::NONE)
+      return provision_result;
+  } else if (store_status != StoreStatus::OK) {
+    return map_store_status_(store_status);
+  }
+
+  return this->begin(store, minimum_session_floor);
+}
+
 CoreError BootSessionManager::take_sequence(uint32_t *seq) {
   if (!this->ready_)
     return CoreError::NOT_READY;

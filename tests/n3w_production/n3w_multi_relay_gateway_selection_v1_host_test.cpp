@@ -113,6 +113,51 @@ struct FakePort final : SimpleProductPort {
       std::size_t) override {
     return encrypted_success;
   }
+  struct SelectionEvent {
+    std::string relay_node_id;
+    uint8_t channel{0};
+    int16_t avg_rssi_dbm{0};
+    uint32_t sample_count{0};
+    bool attempted{false};
+    bool selected{false};
+  };
+  std::vector<SelectionEvent> selection_events;
+  std::vector<std::string> timeout_relays;
+  uint32_t accepted_discovery_events{0};
+  uint32_t rejected_discovery_events{0};
+
+  void on_discovery_candidate_event(
+      bool accepted,
+      DiscoveryRejectReason,
+      const std::string &,
+      uint8_t,
+      uint8_t,
+      int16_t,
+      uint32_t,
+      DiscoveryScanStage) override {
+    if (accepted) {
+      ++accepted_discovery_events;
+    } else {
+      ++rejected_discovery_events;
+    }
+  }
+  void on_gateway_selection_candidate(
+      std::size_t,
+      std::size_t,
+      const std::string &relay_node_id,
+      uint8_t channel,
+      int16_t avg_rssi_dbm,
+      uint32_t sample_count,
+      bool attempted,
+      bool selected) override {
+    selection_events.push_back(SelectionEvent{
+        relay_node_id, channel, avg_rssi_dbm, sample_count, attempted, selected});
+  }
+  void on_gateway_challenge_timeout(
+      const std::string &relay_node_id,
+      uint8_t) override {
+    timeout_relays.push_back(relay_node_id);
+  }
   bool publish_direct(const std::string &, const std::string &) override {
     return direct_success;
   }
@@ -1116,6 +1161,67 @@ int main() {
     assert(worst_phase_candidate_is_collectible(phase_ms, 1));
     assert(worst_phase_candidate_is_collectible(phase_ms, 6));
     assert(worst_phase_candidate_is_collectible(phase_ms, 11));
+  }
+
+  // Observability hooks report exact accepted/rejected discovery counts,
+  // candidate average RSSI/selection decisions, and challenge timeout fallback.
+  {
+    FakeClock clock;
+    FakeRandom random;
+    FakePort port;
+    SimpleProductRuntime child(&port, &clock, &random);
+    const MacAddress child_mac{0x02, 0x00, 0x00, 0x00, 0x07, 0xC1};
+    const MacAddress weak_mac{0x02, 0x00, 0x00, 0x00, 0x07, 0xA1};
+    const MacAddress strong_mac{0x02, 0x00, 0x00, 0x00, 0x07, 0xA2};
+    assert(
+        child.start(
+            make_state("node_child", 0x71),
+            child_mac,
+            0,
+            SimpleProductStartMode::DISCOVERY) ==
+        SimpleProductError::NONE);
+
+    const auto weak_adv = discovery_bytes("relay_weak", 1);
+    const auto strong_adv = discovery_bytes("relay_strong", 1);
+
+    // Channel mismatch rejection in DISCOVERY must be observable.
+    assert(
+        child.on_radio_receive(
+            weak_mac, weak_adv.data(), weak_adv.size(), 6, -70) ==
+        SimpleProductError::PACKET_REJECTED);
+    assert(port.rejected_discovery_events == 1U);
+
+    assert(
+        child.on_radio_receive(
+            weak_mac, weak_adv.data(), weak_adv.size(), 1, -72) ==
+        SimpleProductError::NONE);
+    assert(
+        child.on_radio_receive(
+            strong_mac, strong_adv.data(), strong_adv.size(), 1, -40) ==
+        SimpleProductError::NONE);
+    assert(port.accepted_discovery_events == 2U);
+
+    clock.value = 7500;
+    assert(child.tick() == SimpleProductError::NONE);
+    assert(port.selection_events.size() == 2U);
+    assert(port.selection_events[0].relay_node_id == "relay_weak");
+    assert(port.selection_events[0].avg_rssi_dbm == -72);
+    assert(!port.selection_events[0].selected);
+    assert(port.selection_events[1].relay_node_id == "relay_strong");
+    assert(port.selection_events[1].avg_rssi_dbm == -40);
+    assert(port.selection_events[1].selected);
+
+    // Timeout on strong candidate reports timeout and falls back to weak.
+    clock.value = 10500;
+    assert(child.tick() == SimpleProductError::NONE);
+    assert(port.timeout_relays.size() == 1U);
+    assert(port.timeout_relays[0] == "relay_strong");
+    assert(port.selection_events.size() == 4U);
+    assert(port.selection_events[2].relay_node_id == "relay_weak");
+    assert(port.selection_events[2].selected);
+    assert(port.selection_events[3].relay_node_id == "relay_strong");
+    assert(port.selection_events[3].attempted);
+    assert(!port.selection_events[3].selected);
   }
 
   return 0;

@@ -138,6 +138,48 @@ class SimpleProductPort {
       std::size_t size) = 0;
   virtual void on_direct_recovery_probe_tick(bool success) { (void) success; }
   virtual void on_direct_recovery_commit_result(bool committed) { (void) committed; }
+  virtual void on_discovery_candidate_event(
+      bool accepted,
+      DiscoveryRejectReason reject_reason,
+      const std::string &relay_node_id,
+      uint8_t packet_channel,
+      uint8_t rx_channel,
+      int16_t rssi_dbm,
+      uint32_t sample_count,
+      DiscoveryScanStage stage) {
+    (void) accepted;
+    (void) reject_reason;
+    (void) relay_node_id;
+    (void) packet_channel;
+    (void) rx_channel;
+    (void) rssi_dbm;
+    (void) sample_count;
+    (void) stage;
+  }
+  virtual void on_gateway_selection_candidate(
+      std::size_t index,
+      std::size_t candidate_count,
+      const std::string &relay_node_id,
+      uint8_t channel,
+      int16_t avg_rssi_dbm,
+      uint32_t sample_count,
+      bool attempted,
+      bool selected) {
+    (void) index;
+    (void) candidate_count;
+    (void) relay_node_id;
+    (void) channel;
+    (void) avg_rssi_dbm;
+    (void) sample_count;
+    (void) attempted;
+    (void) selected;
+  }
+  virtual void on_gateway_challenge_timeout(
+      const std::string &relay_node_id,
+      uint8_t channel) {
+    (void) relay_node_id;
+    (void) channel;
+  }
   virtual uint8_t last_channel_observed() const { return 0; }
   virtual int32_t last_channel_error_raw() const { return 0; }
   virtual uint8_t last_broadcast_send_error_code() const { return 0; }

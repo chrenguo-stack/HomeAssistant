@@ -380,3 +380,19 @@ def test_r2_fast_exhaustion_falls_back_before_full_exhaustion_realigns() -> None
     assert "refresh_legal_channels_()" in begin
     assert "scan_.configure_ordered(hints)" in begin
     assert "set_scan_channel_(" in begin
+
+
+def test_rssi_and_gateway_selection_observability_is_production_safe() -> None:
+    driver = text(CORE / "n3w_espnow_driver.cpp")
+    runtime = text(CORE / "n3w_simple_product_runtime.cpp")
+    component = text(CORE / "n3w_simple_product_component.cpp")
+
+    assert "channel=%u rx_ctrl=%u rssi=%d" in driver
+    assert "port_->on_discovery_candidate_event(" in runtime
+    assert "port_->on_gateway_selection_candidate(" in runtime
+    assert "port_->on_gateway_challenge_timeout(" in runtime
+    assert "N3-W Discovery candidate relay=%s" in component
+    assert "N3-W Discovery rejected relay=%s" in component
+    assert "N3-W Gateway selection [%u/%u]" in component
+    assert "N3-W Gateway challenge timeout relay=%s" in component
+

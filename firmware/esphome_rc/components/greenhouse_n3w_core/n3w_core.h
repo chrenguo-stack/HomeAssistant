@@ -104,6 +104,11 @@ class BootSessionManager {
  public:
   CoreError provision_recovery_floor(BootSessionStore *store, uint64_t floor);
   CoreError begin(BootSessionStore *store, uint64_t minimum_session_floor);
+  CoreError begin_provisioned(
+      BootSessionStore *store,
+      bool fresh_identity_candidate,
+      bool provisioned,
+      uint64_t minimum_session_floor);
   CoreError take_sequence(uint32_t *seq);
 
   bool ready() const { return ready_; }
@@ -117,6 +122,11 @@ class BootSessionManager {
   bool ready_{false};
   SequenceCounter sequence_{};
 };
+
+// Persists an initial zero boot-session floor when the durable counter does
+// not yet exist, while preserving any existing counter (such as a repair
+// recovery floor or prior boot sessions) without ever lowering it.
+CoreError ensure_initial_boot_session_floor(BootSessionStore *store);
 
 bool valid_identity(const std::string &value);
 bool parse_boot_id(const std::string &boot_id, uint64_t *session);

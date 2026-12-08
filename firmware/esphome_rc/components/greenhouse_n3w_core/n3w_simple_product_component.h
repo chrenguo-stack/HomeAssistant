@@ -71,6 +71,9 @@ class SimpleProductComponent : public Component,
   void set_pairing_firmware_version(const std::string &value) {
     pairing_client_.set_firmware_version(value);
   }
+  void set_boot_session_store(BootSessionStore *store) {
+    pairing_client_.set_boot_session_store(store);
+  }
   void set_lab_diagnostics_enabled(bool enabled) {
 #ifdef GH_N3W_PRODUCTION_DEHARNESS
     (void) enabled;
@@ -171,6 +174,27 @@ class SimpleProductComponent : public Component,
       std::size_t size) override;
   void on_direct_recovery_probe_tick(bool success) override;
   void on_direct_recovery_commit_result(bool committed) override;
+  void on_discovery_candidate_event(
+      bool accepted,
+      DiscoveryRejectReason reject_reason,
+      const std::string &relay_node_id,
+      uint8_t packet_channel,
+      uint8_t rx_channel,
+      int16_t rssi_dbm,
+      uint32_t sample_count,
+      DiscoveryScanStage stage) override;
+  void on_gateway_selection_candidate(
+      std::size_t index,
+      std::size_t candidate_count,
+      const std::string &relay_node_id,
+      uint8_t channel,
+      int16_t avg_rssi_dbm,
+      uint32_t sample_count,
+      bool attempted,
+      bool selected) override;
+  void on_gateway_challenge_timeout(
+      const std::string &relay_node_id,
+      uint8_t channel) override;
   uint8_t last_channel_observed() const override { return last_channel_observed_; }
   int32_t last_channel_error_raw() const override { return last_channel_error_raw_; }
   uint8_t last_broadcast_send_error_code() const override {
