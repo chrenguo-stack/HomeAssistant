@@ -1,7 +1,11 @@
-### 2026-12-08 — KF-177 双中继强弱 RSSI 优选（F6）在 ESP32-C6 双 AP 实机上连续 3/3 失效（OPEN：已加生产安全 RSSI/选型可观测日志，待实板抓数定位根因）
+### 2026-12-08 — KF-177 双中继强弱 RSSI 优选（F6）在 ESP32-C6 双 AP 实机上连续 3/3 失效（OPEN：已由实板串口坐实根因，待对齐同信道复测并确认跨阶段策略）
 
-- 在精确 `main`（`fbf03554`）双 AP（Ch 3 / Ch 8）3 板物理 RF 验收中，`Board-C` 距 `Board-A` 近距无遮挡（50 cm 与 5 cm）、`Board-B` 隔墙条件下，`F6`（含热切换与冷重启）连续 3/3 落回 3 dB 平局哈希赢家 `Board-B`；`F6-DIAG` 已排除板卡拿反、5 cm 近场饱和与 `Board-C` 中继故障。
-- 根因尚待实板实值确认（高度怀疑 ESP32-C6 独立 ESP-NOW 模式下 `info->rx_ctrl->rssi` 实值异常、候选采集偏差或 challenge 超时回退）。提交 `3608faa8`（PR #830）在不破坏 R4 生产去桩门禁的前提下，已在 `EspNowDriver::recv_cb_` 与 `SimpleProductRuntime`/`SimpleProductComponent` 补充 `rx_ctrl`/`rssi`、候选采集、选型打分和 challenge 超时日志，待实板抓取 `Board-A` 冷启动串口日志坐实根因后再修复并重测 F6 + F7。 [EV-20261208-003](../test-evidence/index.jsonl)
+- 在精确 `main`（`fbf03554`）双 AP（Ch 3 / Ch 8）3 板物理 RF 验收中，`Board-C` 距 `Board-A` 近距无遮挡（50 cm 与 5 cm）、`Board-B` 隔墙条件下，`F6`（含热切换与冷重启）连续 3/3 选出 `Board-B`；`F6-DIAG` 已排除板卡拿反、5 cm 近场饱和与 `Board-C` 中继故障。
+- 使用 `3608faa8`（PR #830）新增生产安全观测日志在 `Board-A` 冷启动抓取 85 秒串口日志，**已 100% 坐实根因**：
+  1. ESP32-C6 独立 ESP-NOW 下 `info->rx_ctrl` 与 `rssi` **完全正常**（8/8 包 `rx_ctrl=1`，真实动态 `rssi=-70/-75/-79/-77/-76 dBm`），排除芯片/驱动 RSSI 失效；
+  2. 隔墙的 `Board-B` 实际工作在 **Ch 6**（`pkt_ch=6 rx_ch=6 avg_rssi=-72 dBm`，即便其在新 `node_id` 下已是 `HashLose`），而近距无遮挡的 `Board-C`（`HashWin`）工作在非 `1/6/11` 信道（Ch 8）；
+  3. `Board-A` 进入 `DISCOVERY` 后先执行 Stage 1 `FAST` 扫描（仅 `1/6/11`），在 Ch 6 收到 `Board-B` 后即以 `[1/1]` 冻结并采纳 `Board-B`，未进入 Stage 2 `FULL` 扫描，因此从未监听 Ch 8 上的 `Board-C`。
+- 待办：核查 `Board-B` 为何连在 Ch 6（是否误连 `AP0`），将 `Board-B`/`Board-C` 统一置于 `AP2 (Ch 8)` 后执行对抗哈希平局的同信道 `F6` + `F7` + `F1`/`F4` 实机回归，并由用户拍板是否保持现行 Stage 1 快扫短路契约或增加弱 RSSI 补扫 Stage 2。 [EV-20261208-003](../test-evidence/index.jsonl) · [EV-20261208-005](../test-evidence/index.jsonl)
 
 ### 2026-12-08 — KF-176 首次注册后 <60 秒内断电因 boot_session 延迟落盘导致永久 fail-closed 锁死遥测（GUARDED：源码、主机单测与实板 <60s 断电重启实机回归通过）
 
