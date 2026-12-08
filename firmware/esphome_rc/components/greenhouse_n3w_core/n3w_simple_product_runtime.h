@@ -93,6 +93,7 @@ struct SimpleProductPolicy {
   uint32_t challenge_timeout_ms{1500};
   uint32_t relay_advertisement_interval_ms{2000};
   uint32_t candidate_window_ms{6500};
+  int16_t fast_accept_min_rssi_dbm{-70};
   uint32_t gateway_selection_transaction_max_ms{30000};
   std::size_t max_gateway_candidates{8};
   std::size_t max_relay_children{8};
@@ -155,6 +156,14 @@ class SimpleProductPort {
     (void) rssi_dbm;
     (void) sample_count;
     (void) stage;
+  }
+  virtual void on_fast_discovery_weak_rssi_escalate(
+      int16_t best_avg_rssi_dbm,
+      int16_t threshold_dbm,
+      std::size_t candidate_count) {
+    (void) best_avg_rssi_dbm;
+    (void) threshold_dbm;
+    (void) candidate_count;
   }
   virtual void on_gateway_selection_candidate(
       std::size_t index,
@@ -399,6 +408,8 @@ class SimpleProductRuntime {
       const RelayCandidate &candidate);
   SimpleProductError select_next_gateway_candidate_(
       std::size_t *candidate_index) const;
+  bool has_non_fast_legal_channels_() const;
+  bool fast_selection_requires_full_scan_(int16_t *best_avg_rssi_dbm) const;
   RelayCandidate *find_gateway_candidate_by_node_(
       const std::string &relay_node_id);
   RelayCandidate *find_gateway_candidate_by_mac_(const MacAddress &mac);

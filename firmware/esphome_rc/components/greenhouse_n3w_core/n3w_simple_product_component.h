@@ -183,6 +183,10 @@ class SimpleProductComponent : public Component,
       int16_t rssi_dbm,
       uint32_t sample_count,
       DiscoveryScanStage stage) override;
+  void on_fast_discovery_weak_rssi_escalate(
+      int16_t best_avg_rssi_dbm,
+      int16_t threshold_dbm,
+      std::size_t candidate_count) override;
   void on_gateway_selection_candidate(
       std::size_t index,
       std::size_t candidate_count,

@@ -432,3 +432,38 @@ def test_logical_reset_then_direct_failure_routes_back_to_fresh_discovery() -> N
     route = restore.index("discovery_restore_requires_restart(")
     restart = restore.index("runtime_.restart_discovery_after_radio_fault()", route)
     assert route < restart
+
+
+def test_fast_stage_weak_rssi_escalates_to_full_scan_preserving_candidates() -> None:
+    header = text(CORE / "n3w_simple_product_runtime.h")
+    runtime = text(CORE / "n3w_simple_product_runtime.cpp")
+    component = text(CORE / "n3w_simple_product_component.cpp")
+
+    assert "int16_t fast_accept_min_rssi_dbm{-70};" in header
+    assert "on_fast_discovery_weak_rssi_escalate(" in header
+
+    tick = function_body(
+        runtime,
+        "SimpleProductError SimpleProductRuntime::tick()",
+        "SimpleProductError SimpleProductRuntime::note_direct_result(",
+    )
+    escalate_check = tick.index(
+        "fast_selection_requires_full_scan_(&best_avg_rssi_dbm)"
+    )
+    escalate_call = tick.index("return start_full_scan_(now, true);", escalate_check)
+    freeze = tick.index("gateway_selection_epoch_->frozen = true;", escalate_call)
+    assert escalate_check < escalate_call < freeze
+
+    helper = function_body(
+        runtime,
+        "bool SimpleProductRuntime::fast_selection_requires_full_scan_(",
+        "SimpleProductError SimpleProductRuntime::set_scan_channel_(",
+    )
+    assert "has_non_fast_legal_channels_()" in helper
+    assert "policy_.fast_accept_min_rssi_dbm" in helper
+    assert "strongest->rssi_sum < threshold_scaled" in helper
+    assert (
+        "N3-W Discovery fast-stage weak RSSI escalating to full scan"
+        in component
+    )
+

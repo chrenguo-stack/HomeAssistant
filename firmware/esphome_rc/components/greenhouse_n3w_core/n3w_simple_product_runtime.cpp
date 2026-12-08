@@ -61,6 +61,7 @@ bool SimpleProductPolicy::valid() const {
       full_scan_total_max_ms <= full_handshake_max_ms ||
       challenge_timeout_ms == 0 || relay_advertisement_interval_ms == 0 ||
       candidate_window_ms == 0 ||
+      fast_accept_min_rssi_dbm < -127 || fast_accept_min_rssi_dbm > 0 ||
       gateway_selection_transaction_max_ms <= candidate_window_ms ||
       max_gateway_candidates == 0 || max_relay_children == 0) {
     return false;
@@ -261,6 +262,16 @@ SimpleProductError SimpleProductRuntime::tick() {
         !gateway_selection_epoch_->full_scan_collection &&
         !gateway_selection_epoch_->frozen &&
         now >= gateway_selection_epoch_->deadline_ms) {
+      int16_t best_avg_rssi_dbm = -127;
+      if (fast_selection_requires_full_scan_(&best_avg_rssi_dbm)) {
+        if (port_ != nullptr) {
+          port_->on_fast_discovery_weak_rssi_escalate(
+              best_avg_rssi_dbm,
+              policy_.fast_accept_min_rssi_dbm,
+              gateway_selection_epoch_->candidates.size());
+        }
+        return start_full_scan_(now, true);
+      }
       gateway_selection_epoch_->frozen = true;
       const SimpleProductError selection = attempt_next_gateway_candidate_();
       if (selection != SimpleProductError::NONE) return selection;
@@ -654,6 +665,53 @@ bool SimpleProductRuntime::fast_channel_(uint8_t channel) const {
              policy_.allowed_channels.begin(),
              policy_.allowed_channels.end(),
              channel) != policy_.allowed_channels.end();
+}
+
+bool SimpleProductRuntime::has_non_fast_legal_channels_() const {
+  return std::any_of(
+      legal_channels_.begin(),
+      legal_channels_.end(),
+      [this](uint8_t channel) { return !fast_channel_(channel); });
+}
+
+bool SimpleProductRuntime::fast_selection_requires_full_scan_(
+    int16_t *best_avg_rssi_dbm) const {
+  if (best_avg_rssi_dbm != nullptr) {
+    *best_avg_rssi_dbm = -127;
+  }
+  if (!gateway_selection_epoch_.has_value() ||
+      gateway_selection_epoch_->full_scan_collection ||
+      gateway_selection_epoch_->candidates.empty() ||
+      !has_non_fast_legal_channels_()) {
+    return false;
+  }
+  const RelayCandidate *strongest = nullptr;
+  for (const RelayCandidate &candidate : gateway_selection_epoch_->candidates) {
+    if (candidate.attempted || candidate.rssi_sample_count == 0) continue;
+    if (strongest == nullptr) {
+      strongest = &candidate;
+      continue;
+    }
+    const int64_t left =
+        candidate.rssi_sum *
+        static_cast<int64_t>(strongest->rssi_sample_count);
+    const int64_t right =
+        strongest->rssi_sum *
+        static_cast<int64_t>(candidate.rssi_sample_count);
+    if (left > right) {
+      strongest = &candidate;
+    }
+  }
+  if (strongest == nullptr) return false;
+  const int64_t threshold_scaled =
+      static_cast<int64_t>(policy_.fast_accept_min_rssi_dbm) *
+      static_cast<int64_t>(strongest->rssi_sample_count);
+  if (best_avg_rssi_dbm != nullptr) {
+    *best_avg_rssi_dbm = static_cast<int16_t>(
+        strongest->rssi_sum /
+        static_cast<int64_t>(strongest->rssi_sample_count));
+  }
+  return strongest->rssi_sum < threshold_scaled;
 }
 
 SimpleProductError SimpleProductRuntime::set_scan_channel_(

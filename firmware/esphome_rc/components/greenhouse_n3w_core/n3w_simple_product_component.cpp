@@ -2772,6 +2772,18 @@ void SimpleProductComponent::on_discovery_candidate_event(
       static_cast<unsigned>(stage));
 }
 
+void SimpleProductComponent::on_fast_discovery_weak_rssi_escalate(
+    int16_t best_avg_rssi_dbm,
+    int16_t threshold_dbm,
+    std::size_t candidate_count) {
+  ESP_LOGI(
+      TAG,
+      "N3-W Discovery fast-stage weak RSSI escalating to full scan best_avg_rssi=%d threshold=%d candidates=%u",
+      static_cast<int>(best_avg_rssi_dbm),
+      static_cast<int>(threshold_dbm),
+      static_cast<unsigned>(candidate_count));
+}
+
 void SimpleProductComponent::on_gateway_selection_candidate(
     std::size_t index,
     std::size_t candidate_count,

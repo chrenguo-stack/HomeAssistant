@@ -31,6 +31,12 @@ struct InstalledPeer {
   uint8_t channel{0};
 };
 
+struct EscalationEvent {
+  int16_t best_avg_rssi_dbm{0};
+  int16_t threshold_dbm{0};
+  std::size_t candidate_count{0};
+};
+
 struct FakePort final : SimpleProductPort {
   bool channel_success{true};
   bool legal_success{true};
@@ -43,6 +49,7 @@ struct FakePort final : SimpleProductPort {
   std::vector<uint8_t> channel_history;
   std::vector<std::vector<uint8_t>> broadcasts;
   std::vector<InstalledPeer> installed;
+  std::vector<EscalationEvent> escalations;
 
   bool set_radio_channel(uint8_t value) override {
     if (!channel_success || !valid_radio_channel(value)) return false;
@@ -87,6 +94,13 @@ struct FakePort final : SimpleProductPort {
       const uint8_t *,
       std::size_t) override {
     return true;
+  }
+
+  void on_fast_discovery_weak_rssi_escalate(
+      int16_t best_avg_rssi_dbm,
+      int16_t threshold_dbm,
+      std::size_t candidate_count) override {
+    escalations.push_back({best_avg_rssi_dbm, threshold_dbm, candidate_count});
   }
 
   bool publish_direct(const std::string &, const std::string &) override {
@@ -499,6 +513,7 @@ int main() {
     assert(policy.scan_dwell_ms == 250U);
     assert(policy.fast_search_budget_ms == 6500U);
     assert(policy.candidate_window_ms == 6500U);
+    assert(policy.fast_accept_min_rssi_dbm == -70);
     assert(policy.gateway_selection_transaction_max_ms == 30000U);
     assert(policy.full_scan_dwell_ms == 2250U);
     assert(policy.full_scan_schedule_margin_ms == 2000U);
@@ -509,6 +524,164 @@ int main() {
             policy.full_handshake_max_ms <=
         policy.full_scan_total_max_ms);
     assert(policy.full_scan_total_max_ms == 60000U);
+    assert(policy.valid());
+
+    SimpleProductPolicy invalid_high = policy;
+    invalid_high.fast_accept_min_rssi_dbm = 1;
+    assert(!invalid_high.valid());
+    SimpleProductPolicy invalid_low = policy;
+    invalid_low.fast_accept_min_rssi_dbm = -128;
+    assert(!invalid_low.valid());
+  }
+
+  // KF-177 Option B: weak FAST candidate on Ch 6 (< -70 dBm) escalates to FULL
+  // scan preserving Stage-1 candidates and adopts a stronger Ch 8 relay.
+  {
+    FakeClock clock;
+    FakeRandom random;
+    FakePort port;
+    SimpleProductRuntime runtime(&port, &clock, &random);
+    assert(
+        runtime.start(
+            make_state("node_child"),
+            child_mac,
+            0,
+            SimpleProductStartMode::DISCOVERY) ==
+        SimpleProductError::NONE);
+    assert(runtime.discovery_scan_stage() == DiscoveryScanStage::FAST);
+    clock.value = 1250;
+    assert(runtime.tick() == SimpleProductError::NONE);
+    assert(runtime.working_channel() == 6);
+    assert(
+        feed_discovery(runtime, relay_a, "relay_a", 6, -70) ==
+        SimpleProductError::NONE);
+    assert(
+        feed_discovery(runtime, relay_a, "relay_a", 6, -75) ==
+        SimpleProductError::NONE);
+
+    clock.value = 7750;
+    assert(runtime.tick() == SimpleProductError::NONE);
+    assert(runtime.discovery_scan_stage() == DiscoveryScanStage::FULL);
+    assert(runtime.gateway_selection_busy());
+    assert(!runtime.challenge_pending());
+    assert(port.broadcasts.empty());
+    assert(port.escalations.size() == 1U);
+    assert(port.escalations[0].best_avg_rssi_dbm == -72);
+    assert(port.escalations[0].threshold_dbm == -70);
+    assert(port.escalations[0].candidate_count == 1U);
+    assert(runtime.working_channel() == 1);
+
+    for (uint8_t step = 0; step < 10; ++step) {
+      clock.value = 10000ULL + static_cast<uint64_t>(step) * 2250ULL;
+      assert(runtime.tick() == SimpleProductError::NONE);
+      if (runtime.working_channel() == 6) {
+        assert(
+            feed_discovery(runtime, relay_a, "relay_a", 6, -77) ==
+            SimpleProductError::NONE);
+      } else if (runtime.working_channel() == 8) {
+        assert(
+            feed_discovery(runtime, relay_b, "relay_b", 8, -40) ==
+            SimpleProductError::NONE);
+      }
+    }
+    assert(runtime.working_channel() == 11);
+    clock.value = 32500ULL;
+    assert(runtime.tick() == SimpleProductError::NONE);
+    assert(runtime.challenge_pending());
+    assert(last_challenge(port).relay_node_id == "relay_b");
+    assert(port.channel == 8);
+  }
+
+  // KF-177 Option B: weak FAST candidate on Ch 6 is preserved and still
+  // adopted when escalated FULL scan hears no other relays.
+  {
+    FakeClock clock;
+    FakeRandom random;
+    FakePort port;
+    SimpleProductRuntime runtime(&port, &clock, &random);
+    assert(
+        runtime.start(
+            make_state("node_child"),
+            child_mac,
+            0,
+            SimpleProductStartMode::DISCOVERY) ==
+        SimpleProductError::NONE);
+    clock.value = 1250;
+    assert(runtime.tick() == SimpleProductError::NONE);
+    assert(runtime.working_channel() == 6);
+    assert(
+        feed_discovery(runtime, relay_a, "relay_a", 6, -75) ==
+        SimpleProductError::NONE);
+
+    clock.value = 7750;
+    assert(runtime.tick() == SimpleProductError::NONE);
+    assert(runtime.discovery_scan_stage() == DiscoveryScanStage::FULL);
+    assert(port.escalations.size() == 1U);
+    assert(port.escalations[0].best_avg_rssi_dbm == -75);
+
+    for (uint8_t step = 0; step < 11; ++step) {
+      clock.value = 10000ULL + static_cast<uint64_t>(step) * 2250ULL;
+      assert(runtime.tick() == SimpleProductError::NONE);
+    }
+    assert(runtime.challenge_pending());
+    assert(last_challenge(port).relay_node_id == "relay_a");
+    assert(port.channel == 6);
+  }
+
+  // KF-177 Option B: exact -70 dBm boundary stays in FAST without escalation.
+  {
+    FakeClock clock;
+    FakeRandom random;
+    FakePort port;
+    SimpleProductRuntime runtime(&port, &clock, &random);
+    assert(
+        runtime.start(
+            make_state("node_child"),
+            child_mac,
+            0,
+            SimpleProductStartMode::DISCOVERY) ==
+        SimpleProductError::NONE);
+    clock.value = 1250;
+    assert(runtime.tick() == SimpleProductError::NONE);
+    assert(
+        feed_discovery(runtime, relay_a, "relay_a", 6, -70) ==
+        SimpleProductError::NONE);
+
+    clock.value = 7750;
+    assert(runtime.tick() == SimpleProductError::NONE);
+    assert(runtime.discovery_scan_stage() == DiscoveryScanStage::FAST);
+    assert(port.escalations.empty());
+    assert(runtime.challenge_pending());
+    assert(last_challenge(port).relay_node_id == "relay_a");
+  }
+
+  // KF-177 Option B: weak FAST candidate does not escalate when no non-fast
+  // channels exist in the legal regulatory domain.
+  {
+    FakeClock clock;
+    FakeRandom random;
+    FakePort port;
+    port.legal_channels = {1, 6, 11};
+    SimpleProductRuntime runtime(&port, &clock, &random);
+    assert(
+        runtime.start(
+            make_state("node_child"),
+            child_mac,
+            0,
+            SimpleProductStartMode::DISCOVERY) ==
+        SimpleProductError::NONE);
+    clock.value = 1250;
+    assert(runtime.tick() == SimpleProductError::NONE);
+    assert(
+        feed_discovery(runtime, relay_a, "relay_a", 6, -78) ==
+        SimpleProductError::NONE);
+
+    clock.value = 7750;
+    assert(runtime.tick() == SimpleProductError::NONE);
+    assert(runtime.discovery_scan_stage() == DiscoveryScanStage::FAST);
+    assert(port.escalations.empty());
+    assert(runtime.challenge_pending());
+    assert(last_challenge(port).relay_node_id == "relay_a");
   }
 
   return 0;
