@@ -3,11 +3,11 @@
 - 在精确 `main`（`fbf03554`）双 AP（Ch 3 / Ch 8）3 板物理 RF 验收中，`Board-C` 距 `Board-A` 近距无遮挡（50 cm 与 5 cm）、`Board-B` 隔墙条件下，`F6`（含热切换与冷重启）连续 3/3 落回 3 dB 平局哈希赢家 `Board-B`；`F6-DIAG` 已排除板卡拿反、5 cm 近场饱和与 `Board-C` 中继故障。
 - 根因尚待实板实值确认（高度怀疑 ESP32-C6 独立 ESP-NOW 模式下 `info->rx_ctrl->rssi` 实值异常、候选采集偏差或 challenge 超时回退）。提交 `3608faa8`（PR #830）在不破坏 R4 生产去桩门禁的前提下，已在 `EspNowDriver::recv_cb_` 与 `SimpleProductRuntime`/`SimpleProductComponent` 补充 `rx_ctrl`/`rssi`、候选采集、选型打分和 challenge 超时日志，待实板抓取 `Board-A` 冷启动串口日志坐实根因后再修复并重测 F6 + F7。 [EV-20261208-003](../test-evidence/index.jsonl)
 
-### 2026-12-08 — KF-176 首次注册后 <60 秒内断电因 boot_session 延迟落盘导致永久 fail-closed 锁死遥测（OPEN：源码与主机单测已修复，待实板 <60s 断电回归）
+### 2026-12-08 — KF-176 首次注册后 <60 秒内断电因 boot_session 延迟落盘导致永久 fail-closed 锁死遥测（GUARDED：源码、主机单测与实板 <60s 断电重启实机回归通过）
 
 - 在 3 板入网实机测试中，首次扫码注册完成（LCD 显示「已联机注册」）后若在首个 60 秒遥测周期前断电重启，下次启动会因 `fresh_identity_candidate_=false` 且 NVS 尚无 `boot_state` 而触发 `[E][n3w_boot_session:508]: Provisioned identity has no durable boot-session counter` → `greenhouse_n3w_core was marked as failed`，永久拒发遥测直至擦除重注。
 - 根因是 `SimplePairingClient::finalize_committed_()` 仅提交 `peer`/`broker` 并擦除 `ack_store_`，未同步持久化初始 `boot_session=0` 下界，计数器落盘被推迟到 60 秒后首次 `take_telemetry_identity()`。
-- 修复提交 `3608faa8`（PR #830）新增 `ensure_initial_boot_session_floor()` 与 `BootSessionManager::begin_provisioned()`，在 `SimplePairingClient::finalize_committed_()` 清除 `setup_secret_store_`/`pairing_intent_store_`/`ack_store_` 之前先原子持久化并回验初始 `0` 下界（保留已有恢复下界不被降低，同时维持已持久化身份缺计数器时的防回滚 fail-closed），并通过主机 C++ 单测、契约测试与 R4 去桩构建；待 1 块实板擦除重注后 15–20 秒拔电重启回归闭环。 [EV-20261208-003](../test-evidence/index.jsonl)
+- 修复提交 `3608faa8`（PR #830）新增 `ensure_initial_boot_session_floor()` 与 `BootSessionManager::begin_provisioned()`，在 `SimplePairingClient::finalize_committed_()` 清除 `setup_secret_store_`/`pairing_intent_store_`/`ack_store_` 之前先原子持久化并回验初始 `0` 下界（保留已有恢复下界不被降低，同时维持已持久化身份缺计数器时的防回滚 fail-closed）。已通过主机 C++ 单测、契约测试、R4 去桩构建（`48045440792`）与精准工件（`16161375680` / `a4ded3c2...`）实机回归：`Board-A` 擦除刷机并定向清除备用 T1 旧记录后首次扫码注册，在 LCD 显示「已联机注册」后 15–20 秒内拔电重启并静置 75 秒，备用 T1 只读核验 `DEFECT1_BOOT_SESSION_LIVE=PASS`（`boot_session_hex=0000000000000001`, `seq=8`, `last_source=direct`, `restarts=0/0/0`）。 [EV-20261208-003](../test-evidence/index.jsonl) · [EV-20261208-004](../test-evidence/index.jsonl)
 
 ### 2026-12-07 — KF-175 HA「系统更新状态」在单笔单组件 OTA 事务中混杂其他组件历史终态与 USB 拔除提示（GUARDED：源码回归与备用 T1 实机闭环通过）
 
