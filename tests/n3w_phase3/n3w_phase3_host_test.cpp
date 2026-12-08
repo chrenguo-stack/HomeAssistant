@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "n3w_compact_telemetry.h"
+#include "n3w_core.h"
 #include "n3w_radio.h"
 #include "n3w_simple_crypto.h"
 #include "n3w_simple_runtime.h"
@@ -268,6 +269,116 @@ void test_simple_peer_handshake_and_local_fallback() {
   assert(path.state() == LocalPathState::DIRECT);
 }
 
+struct FakeBootSessionStore final : BootSessionStore {
+  bool present{false};
+  uint64_t value{0};
+  StoreStatus load_status{StoreStatus::OK};
+  StoreStatus save_status{StoreStatus::OK};
+  bool corrupt_readback{false};
+  uint32_t save_calls{0};
+
+  StoreStatus load(uint64_t *last_session) override {
+    if (last_session == nullptr) return StoreStatus::IO_ERROR;
+    if (load_status != StoreStatus::OK) return load_status;
+    if (!present) return StoreStatus::MISSING;
+    *last_session = corrupt_readback ? (value + 1U) : value;
+    return StoreStatus::OK;
+  }
+
+  StoreStatus save(uint64_t last_session) override {
+    ++save_calls;
+    if (save_status != StoreStatus::OK) return save_status;
+    present = true;
+    value = last_session;
+    return StoreStatus::OK;
+  }
+};
+
+void test_boot_session_first_registration_and_fail_closed() {
+  // 1. Fresh registration commits initial zero floor BEFORE any telemetry.
+  //    Power loss <60s later reboots with fresh_identity_candidate=false,
+  //    and subsequent boots generate boot_0000000000000001 then 0000000000000002.
+  {
+    FakeBootSessionStore store;
+    assert(ensure_initial_boot_session_floor(&store) == CoreError::NONE);
+    assert(store.present);
+    assert(store.value == 0U);
+    assert(store.save_calls == 1U);
+
+    // Calling again (e.g. ACK_PENDING retry after power loss) is idempotent.
+    assert(ensure_initial_boot_session_floor(&store) == CoreError::NONE);
+    assert(store.value == 0U);
+    assert(store.save_calls == 1U);
+
+    // Simulated immediate reboot before any telemetry was published:
+    // persisted_runtime_state_present_() is now true -> fresh_identity_candidate=false.
+    BootSessionManager boot1;
+    assert(boot1.begin_provisioned(&store, false, true, 0) == CoreError::NONE);
+    assert(boot1.ready());
+    assert(boot1.boot_id() == "boot_0000000000000001");
+    uint32_t seq = 99;
+    assert(boot1.take_sequence(&seq) == CoreError::NONE);
+    assert(seq == 0U);
+    assert(boot1.take_sequence(&seq) == CoreError::NONE);
+    assert(seq == 1U);
+
+    // Second reboot advances monotonically to boot_0000000000000002.
+    BootSessionManager boot2;
+    assert(boot2.begin_provisioned(&store, false, true, 0) == CoreError::NONE);
+    assert(boot2.ready());
+    assert(boot2.boot_id() == "boot_0000000000000002");
+    assert(boot2.take_sequence(&seq) == CoreError::NONE);
+    assert(seq == 0U);
+  }
+
+  // 2. Existing recovery floor must NEVER be overwritten or lowered to 0.
+  {
+    FakeBootSessionStore store;
+    store.present = true;
+    store.value = 42U;
+    assert(ensure_initial_boot_session_floor(&store) == CoreError::NONE);
+    assert(store.value == 42U);
+    assert(store.save_calls == 0U);
+
+    BootSessionManager manager;
+    assert(manager.begin_provisioned(&store, false, true, 0) == CoreError::NONE);
+    assert(manager.boot_id() == "boot_000000000000002b");
+  }
+
+  // 3. Anti-rollback fail-closed: persisted identity on boot with MISSING
+  //    counter and fresh_identity_candidate=false MUST fail closed.
+  {
+    FakeBootSessionStore store;
+    BootSessionManager manager;
+    assert(manager.begin_provisioned(&store, false, true, 0) ==
+           CoreError::STORE_MISSING);
+    assert(!manager.ready());
+    assert(!store.present);
+    assert(store.save_calls == 0U);
+  }
+
+  // 4. Corrupt / IO-error / readback-mismatch store fails closed on commit.
+  {
+    FakeBootSessionStore corrupt_store;
+    corrupt_store.load_status = StoreStatus::CORRUPT;
+    assert(ensure_initial_boot_session_floor(&corrupt_store) ==
+           CoreError::STORE_CORRUPT);
+
+    FakeBootSessionStore io_store;
+    io_store.save_status = StoreStatus::IO_ERROR;
+    assert(ensure_initial_boot_session_floor(&io_store) ==
+           CoreError::STORE_IO_ERROR);
+
+    FakeBootSessionStore bad_verify;
+    bad_verify.corrupt_readback = true;
+    assert(ensure_initial_boot_session_floor(&bad_verify) ==
+           CoreError::DURABILITY_VERIFY_FAILED);
+
+    assert(ensure_initial_boot_session_floor(nullptr) ==
+           CoreError::INVALID_ARGUMENT);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -275,6 +386,7 @@ int main() {
   test_peer_trust_cross_language_vectors();
   test_compact_telemetry_cross_language_vector();
   test_simple_peer_handshake_and_local_fallback();
+  test_boot_session_first_registration_and_fail_closed();
   std::cout << "PHASE3_CROSS_LANGUAGE_HOST_TEST=PASS\n";
   return 0;
 }

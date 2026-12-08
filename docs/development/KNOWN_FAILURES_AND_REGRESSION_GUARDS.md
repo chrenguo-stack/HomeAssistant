@@ -1,3 +1,22 @@
+### 2026-12-08 — KF-177 双中继强弱 RSSI 优选（F6）在 ESP32-C6 双 AP 实机上连续 3/3 失效（GUARDED：已坐实根因、落地跨阶段弱信号补扫修复并通过实板全套回归）
+
+- 在精确 `main`（`fbf03554`）双 AP（Ch 3 / Ch 8）3 板物理 RF 验收中，`Board-C` 距 `Board-A` 近距无遮挡（50 cm 与 5 cm）、`Board-B` 隔墙条件下，`F6`（含热切换与冷重启）连续 3/3 选出 `Board-B`；`F6-DIAG` 已排除板卡拿反、5 cm 近场饱和与 `Board-C` 中继故障。
+- 通过 `3608faa8`（PR #830）新增生产安全观测日志在 `Board-A` 抓 85 秒冷启动串口，**100% 坐实根因**：
+  1. ESP32-C6 独立 ESP-NOW 下 `info->rx_ctrl` 与 `rssi` **完全正常**（8/8 包 `rx_ctrl=1`，真实动态 `rssi=-70 ~ -79 dBm`），排除芯片/驱动 RSSI 失效；
+  2. 隔墙的 `Board-B` 当时实际连接在 `AP0` 的 **Ch 6**（`pkt_ch=6 rx_ch=6 avg_rssi=-72 dBm`），而近距无遮挡的 `Board-C` 工作在 `AP2` 的 **Ch 8**；
+  3. 原实现在 Stage 1 `FAST` 扫描（`1/6/11`）只要收到任意候选即短路冻结，导致 Ch 6 的弱信号中继（`-72 dBm`）阻断了 Stage 2 全信道扫描，从未监听 Ch 8 上的强信号中继（`-38 dBm`）。
+- 修复提交 `a516898` / `4424354`（PR #830，方案 B）在 `SimpleProductPolicy` 新增 `fast_accept_min_rssi_dbm{-70}`：Stage 1 窗口结束时若最强候选均值 `< -70 dBm` 且法规域存在非 `1/6/11` 信道，自动保留已有候选并升级执行 Stage 2 `FULL` 扫描合并择优（`>= -70 dBm` 仍保持快切，全扫无更强候选时照常回落采纳保留候选），并补齐 5 项 C++ 单测、Python 契约测试与 R4 去桩门禁（`48069998182` / `48069998323` / `48069998391` 全绿）。
+- 精准固件制品 `16173050264`（`4424354`）实板闭环回归全部通过（全程容器 `0/0/0` 重启，未碰生产 T1）：
+  1. **跨阶段方案 B 实测**：`-70 dBm` 精确边界留在 Stage 1，移远至 `-72 dBm`（Ch 6）精准触发升级全扫，拦截 Ch 7/Ch 9 邻道泄漏（`reason=6`），在 Ch 8 采到 `Board-C`（`-38 dBm`）并选中上报（`EV-20261208-007`）；
+  2. **同信道 Ch 8 对抗哈希 `F6`**：将 `Board-B` 擦刷并迁至 `AP2`（Ch 8）后，Stage 1 0 候选进入 Stage 2，Ch 8 同驻留窗采到先到且赢哈希的 `Board-B(HashWin, -71 dBm)` 与后到输哈希的 `Board-C(HashLose, -41 dBm)`，强信号 `Board-C(HashLose)` 凭 RSSI 胜出并上报 `boot=6, seq=0`（`EV-20261208-008`）；
+  3. **同启动 `F7` + `F3` 抽检**：拔除活跃中继 `Board-C` 后同启动 `boot=6` 无缝切至备用中继 `Board-B`（`seq=8→14`，`Board-C` 插回后稳态零抖动）；恢复 `AP1` 后同启动 `boot=6` 自动回切 `src=direct`（`seq=22`）。 [EV-20261208-003](../test-evidence/index.jsonl) · [EV-20261208-005](../test-evidence/index.jsonl) · [EV-20261208-006](../test-evidence/index.jsonl) · [EV-20261208-007](../test-evidence/index.jsonl) · [EV-20261208-008](../test-evidence/index.jsonl) · [EV-20261208-009](../test-evidence/full-channel-fallback-rf/20261208-RF-03-kf176-kf177-defect-fixes-and-physical-regression.md)
+
+### 2026-12-08 — KF-176 首次注册后 <60 秒内断电因 boot_session 延迟落盘导致永久 fail-closed 锁死遥测（GUARDED：源码、主机单测与实板 <60s 断电重启实机回归通过）
+
+- 在 3 板入网实机测试中，首次扫码注册完成（LCD 显示「已联机注册」）后若在首个 60 秒遥测周期前断电重启，下次启动会因 `fresh_identity_candidate_=false` 且 NVS 尚无 `boot_state` 而触发 `[E][n3w_boot_session:508]: Provisioned identity has no durable boot-session counter` → `greenhouse_n3w_core was marked as failed`，永久拒发遥测直至擦除重注。
+- 根因是 `SimplePairingClient::finalize_committed_()` 仅提交 `peer`/`broker` 并擦除 `ack_store_`，未同步持久化初始 `boot_session=0` 下界，计数器落盘被推迟到 60 秒后首次 `take_telemetry_identity()`。
+- 修复提交 `3608faa8`（PR #830）新增 `ensure_initial_boot_session_floor()` 与 `BootSessionManager::begin_provisioned()`，在 `SimplePairingClient::finalize_committed_()` 清除 `setup_secret_store_`/`pairing_intent_store_`/`ack_store_` 之前先原子持久化并回验初始 `0` 下界（保留已有恢复下界不被降低，同时维持已持久化身份缺计数器时的防回滚 fail-closed）。已通过主机 C++ 单测、契约测试、R4 去桩构建（`48045440792`）与精准工件（`16161375680` / `a4ded3c2...`）实机回归：`Board-A` 擦除刷机并定向清除备用 T1 旧记录后首次扫码注册，在 LCD 显示「已联机注册」后 15–20 秒内拔电重启并静置 75 秒，备用 T1 只读核验 `DEFECT1_BOOT_SESSION_LIVE=PASS`（`boot_session_hex=0000000000000001`, `seq=8`, `last_source=direct`, `restarts=0/0/0`）。 [EV-20261208-003](../test-evidence/index.jsonl) · [EV-20261208-004](../test-evidence/index.jsonl)
+
 ### 2026-12-07 — KF-175 HA「系统更新状态」在单笔单组件 OTA 事务中混杂其他组件历史终态与 USB 拔除提示（GUARDED：源码回归与备用 T1 实机闭环通过）
 
 - 备用 T1 R9-05 实机升级 Manager 时，HA「系统更新状态」同时把 12-03 HA 历史回滚（「Home Assistant 升级失败，已恢复升级前的版本」及「USB 可安全拔除」）和 Broker 历史提交拼进同一行，严重误导用户。

@@ -35,6 +35,8 @@ namespace esphome::greenhouse_n3w_core {
 
 class GreenhouseN3wCore : public SimpleProductComponent {
  public:
+  GreenhouseN3wCore() { set_boot_session_store(&boot_session_store_); }
+
 #ifndef GH_N3W_PRODUCTION_DEHARNESS
   void set_phase4_source_harness_enabled(bool enabled) {
     phase4_source_harness_enabled_ = enabled;
@@ -109,6 +111,7 @@ class GreenhouseN3wCore : public SimpleProductComponent {
         N3wRtcBreadcrumbStage::BOOT_SETUP,
         static_cast<uint32_t>(reset_reason_raw_),
         0);
+    set_boot_session_store(&boot_session_store_);
     fresh_identity_candidate_ = !persisted_runtime_state_present_();
 #ifndef GH_N3W_PRODUCTION_DEHARNESS
     if (phase4_source_harness_enabled_) {

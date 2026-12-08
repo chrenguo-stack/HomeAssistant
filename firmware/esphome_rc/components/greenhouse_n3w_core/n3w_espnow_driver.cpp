@@ -583,9 +583,11 @@ void EspNowDriver::recv_cb_(
   const uint8_t receive_index = driver->diagnostic_receive_logs_.fetch_add(
       1, std::memory_order_relaxed);
   if (receive_index < kDiagnosticLogLimit) {
-    ESP_LOGI(TAG, "ESP-NOW diagnostic receive count=%u size=%d channel=%u",
+    ESP_LOGI(TAG, "ESP-NOW diagnostic receive count=%u size=%d channel=%u rx_ctrl=%u rssi=%d",
              static_cast<unsigned>(receive_index + 1), data_len,
-             static_cast<unsigned>(metadata.channel));
+             static_cast<unsigned>(metadata.channel),
+             info->rx_ctrl != nullptr ? 1U : 0U,
+             static_cast<int>(metadata.rssi_dbm));
   }
   sink->on_espnow_receive_with_metadata(
       source, data, static_cast<std::size_t>(data_len), metadata);

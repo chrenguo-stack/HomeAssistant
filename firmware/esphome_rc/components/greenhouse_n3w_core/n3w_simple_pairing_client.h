@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <string>
 
+#include "n3w_core.h"
 #include "n3w_esp32_pairing_nvs.h"
 #include "n3w_esp32_runtime_nvs.h"
 #include "n3w_esp32_simple_nvs.h"
@@ -86,6 +87,9 @@ class SimplePairingClient {
   void set_firmware_version(const std::string &value) {
     if (!value.empty() && value.size() <= 64) firmware_version_ = value;
   }
+  void set_boot_session_store(BootSessionStore *store) {
+    boot_session_store_ = store;
+  }
 
   bool provisioned() const { return provisioned_; }
   bool setup_secret_ready() const { return setup_secret_ready_; }
@@ -123,6 +127,7 @@ class SimplePairingClient {
   NvsProvisionedPeerStoreV2 *peer_store_{nullptr};
   NvsProvisionedBrokerStoreV2 *broker_store_{nullptr};
   NvsPendingPairingAckStoreV2 *ack_store_{nullptr};
+  BootSessionStore *boot_session_store_{nullptr};
   NvsPendingPairingIntentStore pairing_intent_store_{};
   MacAddress local_mac_{};
   SetupSecret setup_secret_{};

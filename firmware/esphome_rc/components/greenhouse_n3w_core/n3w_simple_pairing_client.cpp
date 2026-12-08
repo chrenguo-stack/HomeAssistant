@@ -874,6 +874,15 @@ SimplePairingClientError SimplePairingClient::acknowledge_(
 }
 
 SimplePairingClientError SimplePairingClient::finalize_committed_() {
+  // Persist the initial boot-session floor BEFORE clearing the pending-ACK
+  // boundary so power loss immediately after registration (before the first
+  // 60s telemetry cycle) never leaves a committed identity without a durable
+  // boot counter. An existing floor (e.g. from repair recovery) is preserved.
+  if (boot_session_store_ == nullptr ||
+      ensure_initial_boot_session_floor(boot_session_store_) !=
+          CoreError::NONE) {
+    return SimplePairingClientError::PERSISTENCE_FAILED;
+  }
   if (setup_secret_store_->erase() != SimpleNvsStatus::OK ||
       pairing_intent_store_.erase() != SimpleNvsStatus::OK ||
       ack_store_->erase() != SimpleNvsStatus::OK) {

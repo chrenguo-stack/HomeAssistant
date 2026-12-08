@@ -2740,4 +2740,80 @@ bool SimpleProductComponent::post_registration_status(
   return pending->recovery_capable();
 }
 
+void SimpleProductComponent::on_discovery_candidate_event(
+    bool accepted,
+    DiscoveryRejectReason reject_reason,
+    const std::string &relay_node_id,
+    uint8_t packet_channel,
+    uint8_t rx_channel,
+    int16_t rssi_dbm,
+    uint32_t sample_count,
+    DiscoveryScanStage stage) {
+  if (accepted) {
+    ESP_LOGI(
+        TAG,
+        "N3-W Discovery candidate relay=%s pkt_ch=%u rx_ch=%u rssi=%d samples=%u stage=%u",
+        relay_node_id.c_str(),
+        static_cast<unsigned>(packet_channel),
+        static_cast<unsigned>(rx_channel),
+        static_cast<int>(rssi_dbm),
+        static_cast<unsigned>(sample_count),
+        static_cast<unsigned>(stage));
+    return;
+  }
+  ESP_LOGW(
+      TAG,
+      "N3-W Discovery rejected relay=%s reason=%u pkt_ch=%u rx_ch=%u rssi=%d stage=%u",
+      relay_node_id.c_str(),
+      static_cast<unsigned>(reject_reason),
+      static_cast<unsigned>(packet_channel),
+      static_cast<unsigned>(rx_channel),
+      static_cast<int>(rssi_dbm),
+      static_cast<unsigned>(stage));
+}
+
+void SimpleProductComponent::on_fast_discovery_weak_rssi_escalate(
+    int16_t best_avg_rssi_dbm,
+    int16_t threshold_dbm,
+    std::size_t candidate_count) {
+  ESP_LOGI(
+      TAG,
+      "N3-W Discovery fast-stage weak RSSI escalating to full scan best_avg_rssi=%d threshold=%d candidates=%u",
+      static_cast<int>(best_avg_rssi_dbm),
+      static_cast<int>(threshold_dbm),
+      static_cast<unsigned>(candidate_count));
+}
+
+void SimpleProductComponent::on_gateway_selection_candidate(
+    std::size_t index,
+    std::size_t candidate_count,
+    const std::string &relay_node_id,
+    uint8_t channel,
+    int16_t avg_rssi_dbm,
+    uint32_t sample_count,
+    bool attempted,
+    bool selected) {
+  ESP_LOGI(
+      TAG,
+      "N3-W Gateway selection [%u/%u] relay=%s ch=%u avg_rssi=%d samples=%u attempted=%s selected=%s",
+      static_cast<unsigned>(index + 1U),
+      static_cast<unsigned>(candidate_count),
+      relay_node_id.c_str(),
+      static_cast<unsigned>(channel),
+      static_cast<int>(avg_rssi_dbm),
+      static_cast<unsigned>(sample_count),
+      attempted ? "true" : "false",
+      selected ? "true" : "false");
+}
+
+void SimpleProductComponent::on_gateway_challenge_timeout(
+    const std::string &relay_node_id,
+    uint8_t channel) {
+  ESP_LOGW(
+      TAG,
+      "N3-W Gateway challenge timeout relay=%s ch=%u",
+      relay_node_id.c_str(),
+      static_cast<unsigned>(channel));
+}
+
 }  // namespace esphome::greenhouse_n3w_core

@@ -93,6 +93,7 @@ struct SimpleProductPolicy {
   uint32_t challenge_timeout_ms{1500};
   uint32_t relay_advertisement_interval_ms{2000};
   uint32_t candidate_window_ms{6500};
+  int16_t fast_accept_min_rssi_dbm{-70};
   uint32_t gateway_selection_transaction_max_ms{30000};
   std::size_t max_gateway_candidates{8};
   std::size_t max_relay_children{8};
@@ -138,6 +139,56 @@ class SimpleProductPort {
       std::size_t size) = 0;
   virtual void on_direct_recovery_probe_tick(bool success) { (void) success; }
   virtual void on_direct_recovery_commit_result(bool committed) { (void) committed; }
+  virtual void on_discovery_candidate_event(
+      bool accepted,
+      DiscoveryRejectReason reject_reason,
+      const std::string &relay_node_id,
+      uint8_t packet_channel,
+      uint8_t rx_channel,
+      int16_t rssi_dbm,
+      uint32_t sample_count,
+      DiscoveryScanStage stage) {
+    (void) accepted;
+    (void) reject_reason;
+    (void) relay_node_id;
+    (void) packet_channel;
+    (void) rx_channel;
+    (void) rssi_dbm;
+    (void) sample_count;
+    (void) stage;
+  }
+  virtual void on_fast_discovery_weak_rssi_escalate(
+      int16_t best_avg_rssi_dbm,
+      int16_t threshold_dbm,
+      std::size_t candidate_count) {
+    (void) best_avg_rssi_dbm;
+    (void) threshold_dbm;
+    (void) candidate_count;
+  }
+  virtual void on_gateway_selection_candidate(
+      std::size_t index,
+      std::size_t candidate_count,
+      const std::string &relay_node_id,
+      uint8_t channel,
+      int16_t avg_rssi_dbm,
+      uint32_t sample_count,
+      bool attempted,
+      bool selected) {
+    (void) index;
+    (void) candidate_count;
+    (void) relay_node_id;
+    (void) channel;
+    (void) avg_rssi_dbm;
+    (void) sample_count;
+    (void) attempted;
+    (void) selected;
+  }
+  virtual void on_gateway_challenge_timeout(
+      const std::string &relay_node_id,
+      uint8_t channel) {
+    (void) relay_node_id;
+    (void) channel;
+  }
   virtual uint8_t last_channel_observed() const { return 0; }
   virtual int32_t last_channel_error_raw() const { return 0; }
   virtual uint8_t last_broadcast_send_error_code() const { return 0; }
@@ -357,6 +408,8 @@ class SimpleProductRuntime {
       const RelayCandidate &candidate);
   SimpleProductError select_next_gateway_candidate_(
       std::size_t *candidate_index) const;
+  bool has_non_fast_legal_channels_() const;
+  bool fast_selection_requires_full_scan_(int16_t *best_avg_rssi_dbm) const;
   RelayCandidate *find_gateway_candidate_by_node_(
       const std::string &relay_node_id);
   RelayCandidate *find_gateway_candidate_by_mac_(const MacAddress &mac);
