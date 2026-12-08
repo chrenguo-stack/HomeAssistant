@@ -891,7 +891,7 @@ int main() {
             SimpleProductStartMode::DISCOVERY) ==
         SimpleProductError::NONE);
     assert(
-        feed_discovery(runtime, mac_a, "node_relay_a", 1, -80) ==
+        feed_discovery(runtime, mac_a, "node_relay_a", 1, -65) ==
         SimpleProductError::NONE);
     clock.value = 7500;
     assert(
