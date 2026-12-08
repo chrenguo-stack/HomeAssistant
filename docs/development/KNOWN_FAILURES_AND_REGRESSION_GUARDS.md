@@ -1,11 +1,15 @@
-### 2026-12-08 — KF-177 双中继强弱 RSSI 优选（F6）在 ESP32-C6 双 AP 实机上连续 3/3 失效（OPEN：已由实板串口坐实根因，待对齐同信道复测并确认跨阶段策略）
+### 2026-12-08 — KF-177 双中继强弱 RSSI 优选（F6）在 ESP32-C6 双 AP 实机上连续 3/3 失效（GUARDED：已坐实根因、落地跨阶段弱信号补扫修复并通过实板全套回归）
 
 - 在精确 `main`（`fbf03554`）双 AP（Ch 3 / Ch 8）3 板物理 RF 验收中，`Board-C` 距 `Board-A` 近距无遮挡（50 cm 与 5 cm）、`Board-B` 隔墙条件下，`F6`（含热切换与冷重启）连续 3/3 选出 `Board-B`；`F6-DIAG` 已排除板卡拿反、5 cm 近场饱和与 `Board-C` 中继故障。
-- 使用 `3608faa8`（PR #830）新增生产安全观测日志在 `Board-A` 冷启动抓取 85 秒串口日志，**已 100% 坐实根因**：
-  1. ESP32-C6 独立 ESP-NOW 下 `info->rx_ctrl` 与 `rssi` **完全正常**（8/8 包 `rx_ctrl=1`，真实动态 `rssi=-70/-75/-79/-77/-76 dBm`），排除芯片/驱动 RSSI 失效；
-  2. 隔墙的 `Board-B` 实际工作在 **Ch 6**（`pkt_ch=6 rx_ch=6 avg_rssi=-72 dBm`，即便其在新 `node_id` 下已是 `HashLose`），而近距无遮挡的 `Board-C`（`HashWin`）工作在非 `1/6/11` 信道（Ch 8）；
-  3. `Board-A` 进入 `DISCOVERY` 后先执行 Stage 1 `FAST` 扫描（仅 `1/6/11`），在 Ch 6 收到 `Board-B` 后即以 `[1/1]` 冻结并采纳 `Board-B`，未进入 Stage 2 `FULL` 扫描，因此从未监听 Ch 8 上的 `Board-C`。
-- 待办：核查 `Board-B` 为何连在 Ch 6（是否误连 `AP0`），将 `Board-B`/`Board-C` 统一置于 `AP2 (Ch 8)` 后执行对抗哈希平局的同信道 `F6` + `F7` + `F1`/`F4` 实机回归，并由用户拍板是否保持现行 Stage 1 快扫短路契约或增加弱 RSSI 补扫 Stage 2。 [EV-20261208-003](../test-evidence/index.jsonl) · [EV-20261208-005](../test-evidence/index.jsonl)
+- 通过 `3608faa8`（PR #830）新增生产安全观测日志在 `Board-A` 抓 85 秒冷启动串口，**100% 坐实根因**：
+  1. ESP32-C6 独立 ESP-NOW 下 `info->rx_ctrl` 与 `rssi` **完全正常**（8/8 包 `rx_ctrl=1`，真实动态 `rssi=-70 ~ -79 dBm`），排除芯片/驱动 RSSI 失效；
+  2. 隔墙的 `Board-B` 当时实际连接在 `AP0` 的 **Ch 6**（`pkt_ch=6 rx_ch=6 avg_rssi=-72 dBm`），而近距无遮挡的 `Board-C` 工作在 `AP2` 的 **Ch 8**；
+  3. 原实现在 Stage 1 `FAST` 扫描（`1/6/11`）只要收到任意候选即短路冻结，导致 Ch 6 的弱信号中继（`-72 dBm`）阻断了 Stage 2 全信道扫描，从未监听 Ch 8 上的强信号中继（`-38 dBm`）。
+- 修复提交 `a516898` / `4424354`（PR #830，方案 B）在 `SimpleProductPolicy` 新增 `fast_accept_min_rssi_dbm{-70}`：Stage 1 窗口结束时若最强候选均值 `< -70 dBm` 且法规域存在非 `1/6/11` 信道，自动保留已有候选并升级执行 Stage 2 `FULL` 扫描合并择优（`>= -70 dBm` 仍保持快切，全扫无更强候选时照常回落采纳保留候选），并补齐 5 项 C++ 单测、Python 契约测试与 R4 去桩门禁（`48069998182` / `48069998323` / `48069998391` 全绿）。
+- 精准固件制品 `16173050264`（`4424354`）实板闭环回归全部通过（全程容器 `0/0/0` 重启，未碰生产 T1）：
+  1. **跨阶段方案 B 实测**：`-70 dBm` 精确边界留在 Stage 1，移远至 `-72 dBm`（Ch 6）精准触发升级全扫，拦截 Ch 7/Ch 9 邻道泄漏（`reason=6`），在 Ch 8 采到 `Board-C`（`-38 dBm`）并选中上报（`EV-20261208-007`）；
+  2. **同信道 Ch 8 对抗哈希 `F6`**：将 `Board-B` 擦刷并迁至 `AP2`（Ch 8）后，Stage 1 0 候选进入 Stage 2，Ch 8 同驻留窗采到先到且赢哈希的 `Board-B(HashWin, -71 dBm)` 与后到输哈希的 `Board-C(HashLose, -41 dBm)`，强信号 `Board-C(HashLose)` 凭 RSSI 胜出并上报 `boot=6, seq=0`（`EV-20261208-008`）；
+  3. **同启动 `F7` + `F3` 抽检**：拔除活跃中继 `Board-C` 后同启动 `boot=6` 无缝切至备用中继 `Board-B`（`seq=8→14`，`Board-C` 插回后稳态零抖动）；恢复 `AP1` 后同启动 `boot=6` 自动回切 `src=direct`（`seq=22`）。 [EV-20261208-003](../test-evidence/index.jsonl) · [EV-20261208-005](../test-evidence/index.jsonl) · [EV-20261208-006](../test-evidence/index.jsonl) · [EV-20261208-007](../test-evidence/index.jsonl) · [EV-20261208-008](../test-evidence/index.jsonl) · [EV-20261208-009](../test-evidence/full-channel-fallback-rf/20261208-RF-03-kf176-kf177-defect-fixes-and-physical-regression.md)
 
 ### 2026-12-08 — KF-176 首次注册后 <60 秒内断电因 boot_session 延迟落盘导致永久 fail-closed 锁死遥测（GUARDED：源码、主机单测与实板 <60s 断电重启实机回归通过）
 
