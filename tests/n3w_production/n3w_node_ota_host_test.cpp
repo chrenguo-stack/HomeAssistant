@@ -155,9 +155,9 @@ void test_eligibility_and_command_admission() {
       "\"fw_version\":\"F1.0-RC2-N3W-TARGET-0.4\","
       "\"fw_build_seq\":4,"
       "\"expires_at_unix\":1800000000,"
-      "\"release_url\":\"https://192.168.1.10:47112/api/v1/node-ota/release\","
-      "\"release_sig_url\":\"https://192.168.1.10:47112/api/v1/node-ota/release.sig\","
-      "\"firmware_url\":\"https://192.168.1.10:47112/api/v1/node-ota/firmware.ota.bin\","
+      "\"release_url\":\"https://192.0.2.10:47112/api/v1/node-ota/release\","
+      "\"release_sig_url\":\"https://192.0.2.10:47112/api/v1/node-ota/release.sig\","
+      "\"firmware_url\":\"https://192.0.2.10:47112/api/v1/node-ota/firmware.ota.bin\","
       "\"firmware_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
       "\"firmware_size_bytes\":1048576,"
       "\"download_token\":\"tok_0123456789abcdef\"}";
