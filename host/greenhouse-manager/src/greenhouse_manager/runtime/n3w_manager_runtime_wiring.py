@@ -43,6 +43,8 @@ from .n3w_simplified_product_runtime import (
     build_simplified_product_config_from_settings,
     build_simplified_product_pairing_composition,
 )
+from .node_ota_http import NodeOtaDownloadServer
+from .node_ota_manager import NodeOtaManager
 from .registration import RegistrationRegistry
 from .replay_registry import ReplayRegistry
 from .t1_ota_ipc import ApprovedManifestFileProvider, UnixSocketOtaBridge
@@ -96,6 +98,8 @@ class N3wSimplifiedManagerMqttService(N3wSimplifiedIsolatedMqttService):
         replay: ReplayRegistry,
         keys: SqliteNodeApplicationKeyProvider,
         ota_manager: T1OtaManager | None = None,
+        node_ota_manager: NodeOtaManager | None = None,
+        node_ota_server: NodeOtaDownloadServer | None = None,
     ) -> None:
         self._owned_replay = replay
         self._owned_keys = keys
@@ -105,6 +109,8 @@ class N3wSimplifiedManagerMqttService(N3wSimplifiedIsolatedMqttService):
             replay=replay,
             keys=keys,
             ota_manager=ota_manager,
+            node_ota_manager=node_ota_manager,
+            node_ota_server=node_ota_server,
         )
 
     def run(self) -> None:
@@ -129,6 +135,8 @@ class N3wSimplifiedProductManagerMqttService(
         keys: SqliteNodeApplicationKeyProvider,
         pairing: SimplifiedProductPairingComposition,
         ota_manager: T1OtaManager | None = None,
+        node_ota_manager: NodeOtaManager | None = None,
+        node_ota_server: NodeOtaDownloadServer | None = None,
     ) -> None:
         self._product_pairing = pairing
         self._product_pairing_worker = (
@@ -143,6 +151,8 @@ class N3wSimplifiedProductManagerMqttService(
             replay=replay,
             keys=keys,
             ota_manager=ota_manager,
+            node_ota_manager=node_ota_manager,
+            node_ota_server=node_ota_server,
         )
 
     def run(self) -> None:
@@ -167,6 +177,8 @@ class N3wDynamicPairingManagerMqttService(
         replay: ReplayRegistry,
         keys: SqliteNodeApplicationKeyProvider,
         ota_manager: T1OtaManager | None = None,
+        node_ota_manager: NodeOtaManager | None = None,
+        node_ota_server: NodeOtaDownloadServer | None = None,
     ) -> None:
         self._settings = settings
         self._dynamic_pairing = (
@@ -204,6 +216,8 @@ class N3wDynamicPairingManagerMqttService(
             replay=replay,
             keys=keys,
             ota_manager=ota_manager,
+            node_ota_manager=node_ota_manager,
+            node_ota_server=node_ota_server,
         )
 
     @property
@@ -402,6 +416,8 @@ def build_n3w_simplified_manager_service(
     settings: Settings,
     *,
     ota_manager: T1OtaManager | None = None,
+    node_ota_manager: NodeOtaManager | None = None,
+    node_ota_server: NodeOtaDownloadServer | None = None,
 ) -> N3wSimplifiedManagerMqttService:
     """Compose the Phase-4-proven Direct/Relay path for normal Manager startup.
 
@@ -441,6 +457,8 @@ def build_n3w_simplified_manager_service(
             replay=replay,
             keys=keys,
             ota_manager=ota_manager,
+            node_ota_manager=node_ota_manager,
+            node_ota_server=node_ota_server,
         )
     except Exception as error:
         if keys is not None:
@@ -460,6 +478,8 @@ def build_n3w_simplified_product_manager_service(
     settings: Settings,
     *,
     ota_manager: T1OtaManager | None = None,
+    node_ota_manager: NodeOtaManager | None = None,
+    node_ota_server: NodeOtaDownloadServer | None = None,
 ) -> N3wSimplifiedProductManagerMqttService:
     """Compose final product first-registration and Direct/Relay runtime."""
 
@@ -535,6 +555,8 @@ def build_n3w_simplified_product_manager_service(
             keys=keys,
             pairing=pairing,
             ota_manager=ota_manager,
+            node_ota_manager=node_ota_manager,
+            node_ota_server=node_ota_server,
         )
 
     except Exception as error:
@@ -580,36 +602,72 @@ def build_t1_ota_manager(settings: Settings) -> T1OtaManager | None:
     )
 
 
+def build_node_ota_runtime(
+    settings: Settings,
+) -> tuple[NodeOtaManager | None, NodeOtaDownloadServer | None]:
+    """Build the opt-in Node OTA verified cache, ledger, and LAN HTTPS server."""
+
+    if not getattr(settings, "node_ota_enabled", False):
+        return None, None
+    manager = NodeOtaManager(
+        system_id=settings.system_id,
+        trust_path=settings.node_ota_trust_path,
+        cache_dir=settings.node_ota_cache_dir,
+        db_path=settings.node_ota_db_path,
+        advertised_host=settings.node_ota_advertised_host,
+        http_port=settings.node_ota_http_port,
+        max_concurrent_jobs=settings.node_ota_max_concurrent_jobs,
+        job_timeout_s=settings.node_ota_job_timeout_s,
+    )
+    server: NodeOtaDownloadServer | None = None
+    if settings.node_ota_tls_cert_file and settings.node_ota_tls_key_file:
+        try:
+            server = NodeOtaDownloadServer(
+                manager,
+                bind_host=settings.node_ota_bind_host,
+                port=settings.node_ota_http_port,
+                cert_file=settings.node_ota_tls_cert_file,
+                key_file=settings.node_ota_tls_key_file,
+            )
+        except Exception:
+            manager.close()
+            raise
+    return manager, server
+
+
 def build_manager_mqtt_service(settings: Settings) -> ManagerMqttService:
     """Select simplified N3-W when enabled; preserve the normal base otherwise."""
 
     ota_manager = build_t1_ota_manager(settings)
-    if settings.n3w_runtime_enabled:
-        if settings.n3w_product_pairing_enabled:
-            if ota_manager is None:
-                return (
-                    build_n3w_simplified_product_manager_service(
-                        settings
-                    )
-                )
-            return (
-                build_n3w_simplified_product_manager_service(
-                    settings,
-                    ota_manager=ota_manager,
-                )
-            )
-        if ota_manager is None:
-            return build_n3w_simplified_manager_service(
-                settings
-            )
-        return build_n3w_simplified_manager_service(
-            settings,
-            ota_manager=ota_manager,
-        )
+    node_ota_manager, node_ota_server = build_node_ota_runtime(settings)
+    extra: dict[str, object] = {}
+    if ota_manager is not None:
+        extra["ota_manager"] = ota_manager
+    if node_ota_manager is not None:
+        extra["node_ota_manager"] = node_ota_manager
+    if node_ota_server is not None:
+        extra["node_ota_server"] = node_ota_server
 
-    if ota_manager is None:
-        return ManagerMqttService(settings)
-    return ManagerMqttService(settings, ota_manager=ota_manager)
+    try:
+        if settings.n3w_runtime_enabled:
+            if settings.n3w_product_pairing_enabled:
+                return build_n3w_simplified_product_manager_service(
+                    settings,
+                    **extra,  # type: ignore[arg-type]
+                )
+            return build_n3w_simplified_manager_service(
+                settings,
+                **extra,  # type: ignore[arg-type]
+            )
+        return ManagerMqttService(settings, **extra)  # type: ignore[arg-type]
+    except Exception:
+        if node_ota_server is not None:
+            with contextlib.suppress(Exception):
+                node_ota_server.close()
+        if node_ota_manager is not None:
+            with contextlib.suppress(Exception):
+                node_ota_manager.close()
+        raise
 
 
 def run_manager_service(settings: Settings) -> None:
