@@ -169,10 +169,12 @@ def test_r7_stale_qr_event_requires_a_valid_current_portal_action() -> None:
 def test_r7_lcd_uses_hardware_spi_and_preserves_five_page_cycle() -> None:
     display = text(DISPLAY)
     transport = text(TRANSPORT)
+    control = text(ROOT / "firmware/esphome_rc/f1_0_rc2/packages/control.yml")
 
     assert "interface: hardware" in display
     assert "data_rate: 1MHz" in display
-    assert "update_interval: 1s" in display
+    assert "update_interval: never" in display
+    assert "component.update: lcd" in control
     assert "n3w_registration_qr_ready" in display
     assert "registration_display_state_code()" in transport
     assert "registration_display_error_code()" in transport

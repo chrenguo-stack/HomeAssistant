@@ -72,14 +72,12 @@ display:
     # 14.8 使用 270°；当前 PCB 安装方向要求在其基础上再翻转 180°。
     # 270° + 180° ≡ 90°，逻辑画布仍为 64×128。
     rotation: 90
-    update_interval: 1s
+    update_interval: never
     lambda: |-
       const int page = id(display_page);
 
-      // ─── 低电保护画面（最高优先级） ───
+      // ─── 低电保护画面（最高优先级，静态绘制一次后停刷） ───
       if (id(low_battery_mode)) {
-        id(blink_state) = !id(blink_state);
-
         static const uint32_t batt_empty_icon[14] = {
           0b1111111111111111111111100000,
           0b1000000000000000000000100000,
@@ -97,13 +95,11 @@ display:
           0b1111111111111111111111100000,
         };
 
-        if (id(blink_state)) {
-          for (int row = 0; row < 14; row++) {
-            const uint32_t bits = batt_empty_icon[row];
-            for (int col = 0; col < 28; col++) {
-              if (bits & (1u << (27 - col))) {
-                it.draw_pixel_at(18 + col, 20 + row, COLOR_ON);
-              }
+        for (int row = 0; row < 14; row++) {
+          const uint32_t bits = batt_empty_icon[row];
+          for (int col = 0; col < 28; col++) {
+            if (bits & (1u << (27 - col))) {
+              it.draw_pixel_at(18 + col, 20 + row, COLOR_ON);
             }
           }
         }
@@ -334,7 +330,7 @@ display:
 
       const auto now = id(system_time).now();
       if (now.is_valid()) {
-        it.strftime(65, 119, id(f10), TextAlign::TOP_RIGHT, "%H:%M:%S", now);
+        it.strftime(65, 119, id(f10), TextAlign::TOP_RIGHT, "%H:%M", now);
       } else {
-        it.printf(65, 119, id(f10), TextAlign::TOP_RIGHT, "--:--:--");
+        it.printf(65, 119, id(f10), TextAlign::TOP_RIGHT, "--:--");
       }

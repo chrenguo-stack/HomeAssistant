@@ -2,7 +2,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 CORE = ROOT / "firmware/esphome_rc/components/greenhouse_n3w_core"
-TARGET = ROOT / "firmware/esphome_rc/f1_0_rc2/f1_0_rc2_n3w_target.yml"
+TARGET = ROOT / "firmware/esphome_rc/f1_0_rc2/greenhouse_c6_node.yml"
 
 
 def text(name: str) -> str:

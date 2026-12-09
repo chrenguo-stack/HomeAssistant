@@ -144,6 +144,7 @@ interval:
   - interval: 4s
     then:
       - lambda: 'id(display_page) = (id(display_page) + 1) % 5;'
+      - component.update: lcd
 
   - interval: 60s
     then:

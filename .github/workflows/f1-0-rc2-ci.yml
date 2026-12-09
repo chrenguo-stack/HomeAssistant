@@ -46,11 +46,11 @@ jobs:
       - name: Validate N3-W product configuration
         working-directory: firmware/esphome_rc/f1_0_rc2
         env:
-          RC2_CONFIG: f1_0_rc2_n3w_target.yml
+          RC2_CONFIG: greenhouse_c6_node.yml
         run: bash tools/rc2.sh config
 
       - name: Compile N3-W product firmware
         working-directory: firmware/esphome_rc/f1_0_rc2
         env:
-          RC2_CONFIG: f1_0_rc2_n3w_target.yml
+          RC2_CONFIG: greenhouse_c6_node.yml
         run: bash tools/rc2.sh compile

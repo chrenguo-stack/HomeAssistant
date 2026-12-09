@@ -2,7 +2,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 CORE = ROOT / "firmware/esphome_rc/components/greenhouse_n3w_core"
-TARGET = ROOT / "firmware/esphome_rc/f1_0_rc2/f1_0_rc2_n3w_target.yml"
+TARGET = ROOT / "firmware/esphome_rc/f1_0_rc2/greenhouse_c6_node.yml"
 TRANSPORT = ROOT / "firmware/esphome_rc/f1_0_rc2/packages/n3w_product_transport.yml"
 WORKFLOW = ROOT / ".github/workflows/n3w-board-d-r4-production-deharness-ci.yml"
 

@@ -3,10 +3,20 @@ esphome:
   name_add_mac_suffix: true
   includes:
     - soil_uart_guard.h
+    - low_battery_sleep.h
   project:
     name: "DIY.Greenhouse_C6"
     version: ${project_version}
   on_boot:
+    - priority: 800
+      then:
+        - lambda: |-
+            greenhouse::handle_low_battery_deep_sleep_wakeup(
+                ${battery_divider_ratio}f,
+                ${battery_calibration_factor}f,
+                ${battery_recovery_threshold}f,
+                300U);
+
     - priority: 700
       then:
         - lambda: |-
@@ -39,14 +49,23 @@ esphome:
     # first soil-read pipeline immediately; there is no extra fixed 30 s delay.
     - priority: -100
       then:
-        - switch.turn_on: status_led_switch
-        - logger.log: "[boot] Local initialization complete; status LED ON; starting first soil read cycle."
+        - if:
+            condition:
+              binary_sensor.is_on: main_power
+            then:
+              - switch.turn_on: status_led_switch
+              - logger.log: "[boot] Local initialization complete; main power ON, status LED ON."
+            else:
+              - switch.turn_off: status_led_switch
+              - logger.log: "[boot] Local initialization complete; battery power, status LED OFF."
+        - component.update: lcd
         - script.execute: soil_read_cycle
 
 esp32:
   board: esp32-c6-devkitc-1
   variant: esp32c6
   flash_size: 8MB
+  cpu_frequency: 80MHz
   framework:
     type: esp-idf
     sdkconfig_options:
@@ -55,12 +74,8 @@ esp32:
       CONFIG_ESP_MAIN_TASK_STACK_SIZE: "16384"
 
 logger:
-  level: DEBUG
+  level: INFO
   hardware_uart: USB_CDC
-  logs:
-    modbus: DEBUG
-    modbus_controller: DEBUG
-    echo_filtered_modbus: DEBUG
 
 api:
   reboot_timeout: 0s
@@ -147,10 +162,6 @@ globals:
     type: uint32_t
     restore_value: false
     initial_value: '0'
-  - id: blink_state
-    type: bool
-    restore_value: false
-    initial_value: 'false'
 
   - id: soil_query_count
     type: int
