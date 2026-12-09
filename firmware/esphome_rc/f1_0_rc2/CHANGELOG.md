@@ -18,8 +18,8 @@
 2. **消除 LCD 1 Hz 高频刷屏**（`packages/display.yml`、`packages/control.yml`）
    - 底部时钟由 `%H:%M:%S` 改为 `%H:%M`，移除 `update_interval: 1s`，改为仅在开机、每 4 秒翻页、配网二维码变化及进入低电时按需触发 `component.update: lcd`。
    - 低电保护画面改为静态绘制一次后停刷（不再 1 Hz 闪烁）。
-3. **传感器采样对齐 60s 与事件驱动派生计算**（`f1_0_rc2.yml`、`packages/sensors.yml`、`packages/control.yml`）
-   - SCD30、SHT30、BH1750、电池 ADC 采样周期统一对齐到 `60s`（与 `n3w_telemetry_interval: 60s` 一致）。
+3. **传感器采样对齐 60s 与事件驱动派生计算**（`greenhouse_c6_node.yml`、`packages/sensors.yml`、`packages/control.yml`）
+   - SCD30（在 `greenhouse_c6_node.yml` 覆盖为 `60s`，保留 `f1_0_rc2.yml` 离线基线 `30s` 默认值）、SHT30、BH1750、电池 ADC 采样周期统一对齐到 `60s`（与 `n3w_telemetry_interval: 60s` 一致）。
    - VPD、露点、绝对湿度、PPFD 由独立 `30s` 轮询改为随 SHT30 / BH1750 `on_value` 触发计算。
    - 状态 LED（`GPIO6`）改为仅在主电供电（`main_power == ON`）时常亮，切换电池供电时自动熄灭省电。
    - RS485 土壤传感器读取仍保留 `20min` 间歇供电、UART 高阻防倒灌与 `delay: 8s` 重试兜底窗口不变。

@@ -54,9 +54,11 @@ def test_lcd_stops_1hz_polling_and_renders_hhmm() -> None:
 
 def test_sensors_aligned_to_60s_and_derived_sensors_event_driven() -> None:
     base = text(BASE)
+    target = text(NODE_TARGET)
     sensors = text(SENSORS)
     control = text(CONTROL)
-    assert "scd30_update_interval: 60s" in base
+    assert "scd30_update_interval: 30s" in base
+    assert "scd30_update_interval: 60s" in target
     assert "update_interval: 30s" not in sensors
     assert "id: scd30_sensor" in sensors
     assert "id(vpd).publish_state(" in sensors
