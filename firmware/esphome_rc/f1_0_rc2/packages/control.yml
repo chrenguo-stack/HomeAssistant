@@ -49,12 +49,33 @@ script:
   - id: enter_low_battery
     mode: single
     then:
-      - lambda: |-
-          id(low_battery_mode) = true;
-          ESP_LOGW("battery", "Entering low-battery protection mode");
-      - switch.turn_off: status_led_switch
-      - script.execute: soil_power_down
-      - script.wait: soil_power_down
+      - if:
+          condition:
+            binary_sensor.is_on: main_power
+          then:
+            - logger.log:
+                level: WARN
+                format: "[battery] Main power is present; ignoring low-battery sleep request."
+          else:
+            - lambda: |-
+                id(low_battery_mode) = true;
+                ESP_LOGW("battery", "Entering low-battery protection mode");
+            - switch.turn_off: status_led_switch
+            - script.execute: soil_power_down
+            - script.wait: soil_power_down
+            # Render the static low-battery notice once before entering deep sleep.
+            - component.update: lcd
+            - delay: 50ms
+            - lambda: |-
+                const bool slept = greenhouse::enter_low_battery_deep_sleep(
+                    id(bus_i2c), id(main_power).state, 300U);
+                if (!slept) {
+                  id(low_battery_mode) = false;
+                  id(low_bat_count) = 0;
+                  if (id(main_power).state) {
+                    id(status_led_switch).turn_on();
+                  }
+                }
 
   - id: recover_from_low_battery
     mode: single
@@ -112,6 +133,13 @@ binary_sensor:
               lambda: 'return id(low_battery_mode);'
             then:
               - script.execute: recover_from_low_battery
+            else:
+              - switch.turn_on: status_led_switch
+              - logger.log: "[power] Main power connected; status LED ON."
+    on_release:
+      then:
+        - switch.turn_off: status_led_switch
+        - logger.log: "[power] Running on battery; status LED OFF."
 
   - platform: template
     name: "Soil Sensor Online"
@@ -129,10 +157,15 @@ interval:
     then:
       - script.execute: soil_read_cycle
 
-  # 沿用 14.8 的五页节奏：每页显示 4 秒。
+  # 沿用 14.8 的五页节奏：每页显示 4 秒，仅在非低电态同步触发一次 LCD 刷屏。
   - interval: 4s
     then:
-      - lambda: 'id(display_page) = (id(display_page) + 1) % 5;'
+      - if:
+          condition:
+            lambda: 'return !id(low_battery_mode);'
+          then:
+            - lambda: 'id(display_page) = (id(display_page) + 1) % 5;'
+            - component.update: lcd
 
   - interval: 60s
     then:

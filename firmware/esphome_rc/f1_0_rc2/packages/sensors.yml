@@ -13,7 +13,7 @@ sensor:
     pin: GPIO1
     id: battery_adc
     internal: true
-    update_interval: 30s
+    update_interval: 60s
     attenuation: 12db
     samples: 16
     filters:
@@ -54,17 +54,18 @@ sensor:
             }
             id(battery_level).publish_state(pct);
 
+            const bool on_main_power = id(main_power).state;
             const bool grace = millis() < id(wakeup_grace_until_ms);
             if (!id(low_battery_mode)) {
-              if (vbat <= ${battery_low_threshold}f && !grace) {
+              if (!on_main_power && vbat <= ${battery_low_threshold}f && !grace) {
                 id(low_bat_count)++;
                 ESP_LOGW("battery", "Low sample %d/3: %.2f V", id(low_bat_count), vbat);
                 if (id(low_bat_count) >= 3) id(enter_low_battery).execute();
-              } else if (vbat > ${battery_low_threshold}f) {
+              } else {
                 id(low_bat_count) = 0;
               }
             } else {
-              if (vbat >= ${battery_recovery_threshold}f) {
+              if (on_main_power || vbat >= ${battery_recovery_threshold}f) {
                 id(recovery_count)++;
                 ESP_LOGW("battery", "Recovery sample %d/3: %.2f V", id(recovery_count), vbat);
                 if (id(recovery_count) >= 3) id(recover_from_low_battery).execute();
@@ -90,6 +91,7 @@ sensor:
     state_class: measurement
 
   - platform: scd30
+    id: scd30_sensor
     i2c_id: bus_i2c
     address: 0x61
     update_interval: ${scd30_update_interval}
@@ -110,7 +112,7 @@ sensor:
   - platform: sht3xd
     i2c_id: bus_i2c
     address: 0x44
-    update_interval: 30s
+    update_interval: 60s
     temperature:
       name: "Air Temperature"
       id: air_temp
@@ -119,13 +121,35 @@ sensor:
       name: "Air Humidity"
       id: air_humidity
       accuracy_decimals: 1
+      on_value:
+        then:
+          - lambda: |-
+              if (!id(air_temp).has_state() || !id(air_humidity).has_state()) return;
+              const float t = id(air_temp).state;
+              const float rh = id(air_humidity).state;
+              const float svp = 0.6108f * expf((17.27f * t) / (t + 237.3f));
+              id(vpd).publish_state(svp * (1.0f - rh / 100.0f));
+              if (rh > 0.0f) {
+                const float a = 17.62f;
+                const float b = 243.12f;
+                const float gamma = logf(rh / 100.0f) + (a * t) / (b + t);
+                id(dew_point).publish_state((b * gamma) / (a - gamma));
+              }
+              const float vapor = 6.112f * expf((17.67f * t) / (t + 243.5f)) * rh / 100.0f;
+              id(absolute_humidity).publish_state(2.1674f * vapor / (273.15f + t) * 100.0f);
 
   - platform: bh1750
     i2c_id: bus_i2c
     address: 0x23
     name: "Illuminance"
     id: illuminance
-    update_interval: 30s
+    update_interval: 60s
+    on_value:
+      then:
+        - lambda: |-
+            if (std::isfinite(x)) {
+              id(ppfd).publish_state(x * 0.0185f);
+            }
 
   - platform: modbus_controller
     modbus_controller_id: soil_modbus_controller
@@ -191,52 +215,28 @@ sensor:
     id: vpd
     unit_of_measurement: "kPa"
     accuracy_decimals: 2
-    update_interval: 30s
-    lambda: |-
-      if (!id(air_temp).has_state() || !id(air_humidity).has_state()) return NAN;
-      const float t = id(air_temp).state;
-      const float rh = id(air_humidity).state;
-      const float svp = 0.6108f * expf((17.27f * t) / (t + 237.3f));
-      return svp * (1.0f - rh / 100.0f);
+    update_interval: never
 
   - platform: template
     name: "Dew Point"
     id: dew_point
     unit_of_measurement: "°C"
     accuracy_decimals: 1
-    update_interval: 30s
-    lambda: |-
-      if (!id(air_temp).has_state() || !id(air_humidity).has_state()) return NAN;
-      const float t = id(air_temp).state;
-      const float rh = id(air_humidity).state;
-      if (rh <= 0.0f) return NAN;
-      const float a = 17.62f;
-      const float b = 243.12f;
-      const float gamma = logf(rh / 100.0f) + (a * t) / (b + t);
-      return (b * gamma) / (a - gamma);
+    update_interval: never
 
   - platform: template
     name: "Absolute Humidity"
     id: absolute_humidity
     unit_of_measurement: "g/m³"
     accuracy_decimals: 1
-    update_interval: 30s
-    lambda: |-
-      if (!id(air_temp).has_state() || !id(air_humidity).has_state()) return NAN;
-      const float t = id(air_temp).state;
-      const float rh = id(air_humidity).state;
-      const float vapor = 6.112f * expf((17.67f * t) / (t + 243.5f)) * rh / 100.0f;
-      return 2.1674f * vapor / (273.15f + t) * 100.0f;
+    update_interval: never
 
   - platform: template
     name: "PPFD Estimate"
     id: ppfd
     unit_of_measurement: "µmol/m²/s"
     accuracy_decimals: 0
-    update_interval: 30s
-    lambda: |-
-      if (!id(illuminance).has_state()) return NAN;
-      return id(illuminance).state * 0.0185f;
+    update_interval: never
 
   - platform: template
     name: "DLI Today"

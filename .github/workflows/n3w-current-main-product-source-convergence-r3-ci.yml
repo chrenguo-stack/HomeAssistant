@@ -56,7 +56,7 @@ jobs:
           /tmp/n3w-current-main-manager-discovery-policy
       - name: Validate F1.0-RC2 production N3-W target
         working-directory: firmware/esphome_rc/f1_0_rc2
-        run: RC2_CONFIG=f1_0_rc2_n3w_target.yml bash tools/rc2.sh config
+        run: RC2_CONFIG=greenhouse_c6_node.yml bash tools/rc2.sh config
       - name: Compile F1.0-RC2 production N3-W target
         working-directory: firmware/esphome_rc/f1_0_rc2
-        run: RC2_CONFIG=f1_0_rc2_n3w_target.yml bash tools/rc2.sh compile
+        run: RC2_CONFIG=greenhouse_c6_node.yml bash tools/rc2.sh compile

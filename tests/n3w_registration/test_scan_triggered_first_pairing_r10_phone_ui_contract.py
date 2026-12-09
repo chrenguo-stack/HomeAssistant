@@ -16,7 +16,7 @@ PORTAL_H = CORE / "n3w_registration_portal.h"
 COMPONENT_CPP = CORE / "n3w_simple_product_component.cpp"
 COMPONENT_H = CORE / "n3w_simple_product_component.h"
 DISPLAY = ROOT / "firmware/esphome_rc/f1_0_rc2/packages/display.yml"
-TARGET = ROOT / "firmware/esphome_rc/f1_0_rc2/f1_0_rc2_n3w_target.yml"
+TARGET = ROOT / "firmware/esphome_rc/f1_0_rc2/greenhouse_c6_node.yml"
 BASE_TARGET = ROOT / "firmware/esphome_rc/f1_0_rc2/f1_0_rc2.yml"
 
 

@@ -404,7 +404,7 @@ def test_normal_rc2_remains_free_of_active_n3w_product_transport() -> None:
 
 def test_current_n3w_product_target_uses_only_active_core() -> None:
     root = REPO_ROOT / "firmware" / "esphome_rc" / "f1_0_rc2"
-    target = (root / "f1_0_rc2_n3w_target.yml").read_text(encoding="utf-8")
+    target = (root / "greenhouse_c6_node.yml").read_text(encoding="utf-8")
     transport = (root / "packages" / "n3w_product_transport.yml").read_text(
         encoding="utf-8"
     )

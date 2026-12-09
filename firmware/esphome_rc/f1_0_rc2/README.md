@@ -56,18 +56,18 @@ UART `flush_timeout` 固定为 500 ms，避免异常情况下无限等待。OTA�
 
 ### GPIO6 产品状态灯
 
-N0.2 误将 GPIO6 配置为 ESPHome 全局 `status_led`，导致任一组件 warning 都会控制绿色 LED 闪烁。N0.3 删除 `status_led`，将 GPIO6 改为普通 GPIO 输出：
+N0.2 误将 GPIO6 配置为 ESPHome 全局 `status_led`，导致任一组件 warning 都会控制绿色 LED 闪烁。N0.3 删除 `status_led`，将 GPIO6 改为普通 GPIO 输出；`F1.0-RC2-N3W-TARGET-0.2` 起按供电模式进一步节能：
 
 - 上电与本地初始化阶段：熄灭；
-- 本地初始化完成：稳定常亮；
-- 无 Wi-Fi、无 Home Assistant：仍保持常亮；
+- 本地初始化完成且主电源在位（`GPIO0` 为高）：稳定常亮（不因无 Wi-Fi / 无 HA 闪烁）；
+- 切换电池供电（`GPIO0` 为低）：自动熄灭省电；
 - 进入低电保护或 OTA：熄灭。
 
 网络与配对状态继续由 LCD 第 5 页表达，不再复用绿色运行灯。
 
 ## LCD 界面
 
-N0.2 已恢复 14.8 经过实板调整的产品界面，并在 N0.3 保持不变：
+N0.2 已恢复 14.8 经过实板调整的产品界面，并在后续版本保持布局不变：
 
 - 顶部设备后缀、电池图标和 Wi-Fi 信号；
 - 气温/湿度页；
@@ -75,11 +75,11 @@ N0.2 已恢复 14.8 经过实板调整的产品界面，并在 N0.3 保持不变
 - 土壤温度/湿度/盐度页；
 - VPD/露点/绝对湿度页；
 - 配网二维码/已联网状态页；
-- 底部分页指示和时间；
+- 底部分页指示和时间（`%H:%M`，去掉秒钟避免 1 Hz 刷屏）；
 - 大号数值双绘制加粗；
-- 低电保护专用画面。
+- 低电保护专用静态画面（进入低电深睡前绘制一次后停刷）。
 
-14.8 的显示旋转角为 `270°`。当前 PCB 安装方向要求在此基础上再调转 `180°`，因此配置使用 `rotation: 90`，逻辑画布仍为 `64×128`。页面每 4 秒切换一次。
+14.8 的显示旋转角为 `270°`。当前 PCB 安装方向要求在此基础上再调转 `180°`，因此配置使用 `rotation: 90`，逻辑画布仍为 `64×128`。页面每 4 秒切换并同步刷新一次。
 
 ## 固定 GPIO
 
@@ -131,10 +131,21 @@ fonts/fusion-pixel-12px-monospaced-zh_hans.bdf
 fonts/ark-pixel-16px-monospaced-zh_cn.bdf
 ```
 
+## 固件入口与版本记录
+
+- **主力 N3-W 节点固件**：`greenhouse_c6_node.yml`（原 `f1_0_rc2_n3w_target.yml`）
+- **离线整机基线**：`f1_0_rc2.yml`
+- **版本迭代日志**：见 [CHANGELOG.md](./CHANGELOG.md)
+
 ## 构建与安装
 
 ```bash
 cd firmware/esphome_rc/f1_0_rc2
+# 构建主力 N3-W 节点固件
+RC2_CONFIG=greenhouse_c6_node.yml bash tools/rc2.sh config
+RC2_CONFIG=greenhouse_c6_node.yml bash tools/rc2.sh compile
+
+# 构建离线基线固件
 bash tools/rc2.sh config
 bash tools/rc2.sh compile
 bash tools/rc2.sh run --device 设备IP或串口
@@ -146,5 +157,5 @@ bash tools/rc2.sh run --device 设备IP或串口
 - N0.1 OTA：通过；
 - N0.1 整机运行及全部传感器数据：通过；
 - N0.2 14.8 界面迁移、180° 方向修正、OTA 和实板运行：通过；
-- N0.3 配置与完整编译：待验证；
-- N0.3 RS485 断电残压、高阻恢复和 GPIO6 状态灯：待实板验证。
+- N0.3 RS485 断电残压、高阻恢复和 GPIO6 状态灯：见 `docs/test-evidence/index.jsonl`；
+- `F1.0-RC2-N3W-TARGET-0.2` 功耗优化与低电深睡护栏：见 `CHANGELOG.md` 与 `docs/test-evidence/index.jsonl`。

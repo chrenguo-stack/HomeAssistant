@@ -13,19 +13,33 @@ greenhouse_n3w_core:
   firmware_version: "${project_version}"
 
 interval:
-  - interval: 1s
+  - interval: 4s
     then:
       - lambda: |-
-          id(n3w_pairing_display_enabled) = true;
+          static bool provisioned_synced = false;
           const bool provisioned = id(n3w_product_core).provisioned();
+          if (provisioned && provisioned_synced) {
+            return;
+          }
+
+          id(n3w_pairing_display_enabled) = true;
           id(n3w_product_provisioned) = provisioned;
           const int registration_display_state =
               id(n3w_product_core).registration_display_state_code();
           id(n3w_registration_display_state) = registration_display_state;
-          id(n3w_registration_display_error) =
+          const int registration_display_error =
               id(n3w_product_core).registration_display_error_code();
+          id(n3w_registration_display_error) = registration_display_error;
 
-          if (provisioned || !id(wifi_component).is_connected() ||
+          if (provisioned) {
+            id(n3w_registration_qr_ready) = false;
+            id(n3w_pairing_display_ready) = false;
+            provisioned_synced = true;
+            return;
+          }
+
+          provisioned_synced = false;
+          if (!id(wifi_component).is_connected() ||
               !id(n3w_product_core).registration_display_ready()) {
             id(n3w_registration_qr_ready) = false;
             id(n3w_pairing_display_ready) = false;
@@ -43,6 +57,9 @@ interval:
           if (payload != last_registration_payload) {
             id(pairing_qr).set_value(payload);
             last_registration_payload = payload;
+            if (id(display_page) == 4 && !id(low_battery_mode)) {
+              id(lcd).update();
+            }
           }
           id(n3w_registration_qr_ready) = true;
           id(n3w_pairing_display_ready) = true;
