@@ -35,6 +35,7 @@ physical-handoff = [
 [project.scripts]
 greenhouse-manager = "greenhouse_manager.runtime.app:main"
 greenhouse-t1-ota-status = "greenhouse_manager.runtime.t1_ota_status_page:main"
+greenhouse-manager-node-ota-release = "greenhouse_manager.ops.node_ota_release_cli:main"
 greenhouse-init = "greenhouse_manager.bootstrap.cli:main"
 greenhouse-portable-restore = "greenhouse_manager.bootstrap.portable_restore_cli:main"
 greenhouse-system-identity-guard = "greenhouse_manager.bootstrap.identity_guard_cli:main"

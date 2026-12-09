@@ -79,6 +79,33 @@ def diagnostic_topic(system_id: str, node_id: str) -> str:
     return f"gh/v1/{system_id}/state/{node_id}/diagnostic"
 
 
+_NODE_OTA_STATUS_RE = re.compile(
+    rf"^gh/v1/(?P<system_id>{_ID})/ingress/node/(?P<node_id>{_ID})/ota/status$"
+)
+
+
+def parse_node_ota_status_topic(topic: str) -> NodeTelemetryTopic:
+    match = _NODE_OTA_STATUS_RE.fullmatch(topic)
+    if match is None:
+        raise ValueError(f"Unsupported node OTA status topic: {topic}")
+    return NodeTelemetryTopic(
+        system_id=match.group("system_id"),
+        node_id=match.group("node_id"),
+    )
+
+
+def node_ota_command_topic(system_id: str, node_id: str) -> str:
+    return f"gh/v1/{system_id}/out/node/{node_id}/ota/command"
+
+
+def node_ota_status_topic(system_id: str, node_id: str) -> str:
+    return f"gh/v1/{system_id}/ingress/node/{node_id}/ota/status"
+
+
+def node_ota_status_subscription(system_id: str) -> str:
+    return f"gh/v1/{system_id}/ingress/node/+/ota/status"
+
+
 def t1_homeassistant_ota_control_topic(system_id: str) -> str:
     return f"gh/v1/{system_id}/control/t1/homeassistant/ota"
 

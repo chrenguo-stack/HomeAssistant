@@ -60,6 +60,7 @@
 52. `state/gh-availability-v1.md`：待将 M1 已验证行为整理为独立协议。
 53. `transport/gh-radio-frame-v1.md`：待冻结 LoRa 紧凑帧、认证和序列规则。
 54. `transport/gh-n3w-single-hop-v1.md`：N3-W Draft，冻结 ESP-NOW 单跳、应用层 AEAD、gateway ingress、跨路径去重与 fail-closed 边界；尚无生产接线或实板授权。
+55. `ota/gh-node-ota-v1.md`：Node OTA V1 冻结合同，定义 `/node/` Ed25519 签名发布索引与清单、硬件型号与 `fw_build_seq` 匹配、复用现有 ACL 的 MQTT 控制/状态主题、防重复安装与离线维护入口边界。
 
 ## 变更规则
 
