@@ -8,6 +8,10 @@ substitutions:
   battery_calibration_factor: "1.000"
   battery_low_threshold: "3.00"
   battery_recovery_threshold: "3.50"
+  n3w_hardware_model: "greenhouse-wifi-c6"
+  n3w_fw_build_seq: "3"
+  node_ota_public_key_hex: ""
+  node_ota_channel_url: "https://ota.hahub.top/node"
 
 external_components:
   - source:

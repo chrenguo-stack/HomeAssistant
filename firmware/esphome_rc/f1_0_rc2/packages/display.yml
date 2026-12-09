@@ -10,13 +10,13 @@ font:
     id: f10
     size: 10
     bpp: 1
-    glyphs: " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~℃°µ³手机相扫码配置节点如需重网络请快速断电启次今日昨较池即将耗尽及时充添加等待联注册正在搜索确认看中稍候成功未找到主不可用忙超失败二维效"
+    glyphs: " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~℃°µ³手机相扫码配置节点如需重网络请快速断电启次今日昨较池即将耗尽及时充添加等待联注册正在搜索确认看中稍候成功未找到主不可用忙超失败二维效离线护升级"
 
   - file: "fonts/fusion-pixel-12px-monospaced-zh_hans.bdf"
     id: f12
     size: 12
     bpp: 1
-    glyphs: " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~℃°µ二氧化碳气温湿度光照土壤盐传感器失联请检查接线项故障配扫码点置网正启重断电三次进入当前址成功在已连络手机相或动蒸压差露绝对累积今日昨如需快速充设备中量低找主注册搜索等待确认看稍候未到不可用忙超时败维效"
+    glyphs: " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~℃°µ二氧化碳气温湿度光照土壤盐传感器失联请检查接线项故障配扫码点置网正启重断电三次进入当前址成功在已连络手机相或动蒸压差露绝对累积今日昨如需快速充设备中量低找主注册搜索等待确认看稍候未到不可用忙超时败维效离护升级"
 
   - file: "fonts/ark-pixel-16px-monospaced-zh_cn.bdf"
     id: f16
@@ -38,6 +38,10 @@ globals:
     restore_value: false
     initial_value: 'false'
   - id: n3w_registration_qr_ready
+    type: bool
+    restore_value: false
+    initial_value: 'false'
+  - id: n3w_maintenance_qr_ready
     type: bool
     restore_value: false
     initial_value: 'false'
@@ -289,6 +293,13 @@ display:
             it.printf(32, 40, id(f12), TextAlign::TOP_CENTER, "联机注册");
             it.printf(32, 62, id(f10), TextAlign::TOP_CENTER, "请稍候");
           }
+        } else if (id(n3w_maintenance_qr_ready)) {
+          const int qr_size = id(pairing_qr).get_size();
+          const int scale = qr_size * 2 <= 60 ? 2 : 1;
+          const int qr_render = qr_size * scale;
+          it.printf(32, 12, id(f10), TextAlign::TOP_CENTER, "离线维护");
+          it.qr_code((64 - qr_render) / 2, 26, id(pairing_qr), COLOR_ON, scale);
+          it.printf(32, 92, id(f10), TextAlign::TOP_CENTER, "扫码升级");
         } else {
           static const uint32_t link_icon[14] = {
             0b0011111111110000111111111100,

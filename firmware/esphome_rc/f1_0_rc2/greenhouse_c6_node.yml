@@ -1,5 +1,11 @@
 substitutions:
-  project_version: "F1.0-RC2-N3W-TARGET-0.2"
+  project_version: "F1.0-RC2-N3W-TARGET-0.3"
+  n3w_hardware_model: "greenhouse-wifi-c6"
+  n3w_fw_build_seq: "3"
+  # Set to the 64-hex Ed25519 raw public key produced by `greenhouse-manager-node-ota-release keygen`.
+  # Empty fails closed (rejects unsigned/unverified OTA packages).
+  node_ota_public_key_hex: ""
+  node_ota_channel_url: "https://ota.hahub.top/node"
   n3w_telemetry_interval: 60s
   scd30_update_interval: 60s
   n3w_cap_hash: "sha256:fed2dec764f4146d"

@@ -19,6 +19,8 @@ namespace {
 constexpr uint16_t kRegistrationPortalPort = 47113;
 constexpr std::size_t kScanTokenBytes = 16;
 constexpr std::size_t kMaxActionBodyBytes = 512;
+constexpr std::size_t kMaxOtaManifestBodyBytes = 48 * 1024;
+constexpr std::size_t kOtaUploadChunkBytes = 4096;
 constexpr uint32_t kMinDynamicRequestIntervalMs = 100;
 
 const char kPortalPage[] = R"HTML(<!doctype html>
@@ -26,29 +28,51 @@ const char kPortalPage[] = R"HTML(<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>联机注册</title>
+<title>设备管理与联机注册</title>
 <style>
-body{font-family:sans-serif;margin:2rem;max-width:32rem}
+body{font-family:sans-serif;margin:1.5rem;max-width:34rem}
 button{display:block;font-size:1.05rem;padding:.7rem 1rem;margin:.6rem 0;max-width:100%}
-#status{margin-top:1rem}
+#status,#otaStatus{margin-top:.8rem}
 .hint{font-size:.95rem;line-height:1.5}
+.card{border-top:1px solid #ccc;margin-top:1.5rem;padding-top:1rem}
+label{display:block;margin:.4rem 0;font-size:.9rem}
 </style>
 </head>
 <body>
-<h1>联机注册</h1>
+<h1 id="title">联机注册</h1>
 <p id="node"></p>
 <p id="status">正在读取设备状态…</p>
 <div id="choices"></div>
+<section id="ota" class="card">
+<h2>固件更新</h2>
+<p id="otaVer" class="hint">正在读取固件版本…</p>
+<p id="otaStatus"></p>
+<div id="otaActions"></div>
+<details>
+<summary>无外网兜底：本地上传签名固件包</summary>
+<p class="hint">需同时选择官方签名的 release.json、release.json.sig 与 firmware.ota.bin。</p>
+<label>release.json <input id="fRel" type="file" accept=".json"></label>
+<label>release.json.sig <input id="fSig" type="file"></label>
+<label>firmware.ota.bin <input id="fBin" type="file" accept=".bin"></label>
+<button id="btnUpload" type="button">校验并上传本地签名包</button>
+</details>
+</section>
 <script>
 (() => {
+  const titleEl = document.getElementById("title");
   const node = document.getElementById("node");
   const out = document.getElementById("status");
   const choices = document.getElementById("choices");
+  const otaVer = document.getElementById("otaVer");
+  const otaStatus = document.getElementById("otaStatus");
+  const otaActions = document.getElementById("otaActions");
+  const btnUpload = document.getElementById("btnUpload");
   const params = new URLSearchParams(location.hash.slice(1));
   const token = params.get("t");
   history.replaceState(null, "", location.pathname);
   let stopped = false;
   let countdownTimer = null;
+  let otaTimer = null;
 
   if (!token) {
     out.textContent = "二维码已失效，请重新扫码";
@@ -228,6 +252,13 @@ button{display:block;font-size:1.05rem;padding:.7rem 1rem;margin:.6rem 0;max-wid
       node.textContent = body.node_label;
     }
 
+    if (body.status === "maintenance_only") {
+      titleEl.textContent = "离线维护模式";
+      out.textContent = "设备当前处于受限离线维护模式（仅允许查看状态与安装官方签名固件，禁止修改主机绑定）。";
+      stopped = true;
+      return;
+    }
+
     if (body.status === "idle") {
       out.textContent = "准备就绪";
       stopped = true;
@@ -319,6 +350,139 @@ button{display:block;font-size:1.05rem;padding:.7rem 1rem;margin:.6rem 0;max-wid
     showFindButton();
   };
 
+  const toBase64 = (buf) => {
+    const bytes = new Uint8Array(buf);
+    let bin = "";
+    for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin);
+  };
+
+  const renderOta = (b) => {
+    otaVer.textContent = "当前版本：" + (b.fw_version || "-") + " (#" + (b.fw_build_seq || 0) + ")";
+    if (!b.public_key_configured) {
+      otaStatus.textContent = "当前固件未配置官方验签公钥，已拒绝升级。";
+      return;
+    }
+    if (b.reboot_pending || b.state === "REBOOTING") {
+      otaStatus.textContent = "固件写入校验完成，设备正在重启切换新版本…";
+      return;
+    }
+    if (b.busy) {
+      otaStatus.textContent = "升级处理中（" + (b.state || "") + " " + (b.progress_pct || 0) + "%）";
+    } else if (b.state === "ALREADY_INSTALLED") {
+      otaStatus.textContent = "当前已是最新版本，无需重复安装。";
+    } else if (b.error_code) {
+      otaStatus.textContent = "上次操作未完成：" + b.error_code;
+    } else if (b.update_available) {
+      otaStatus.textContent = "发现新版本：" + b.available_fw_version + " (#" + b.available_fw_build_seq + ") " + (b.available_release_notes || "");
+    } else {
+      otaStatus.textContent = "可在线检查官方签名更新或上传本地签名包。";
+    }
+    while (otaActions.firstChild) otaActions.removeChild(otaActions.firstChild);
+    const chk = document.createElement("button");
+    chk.textContent = "检查在线更新";
+    chk.disabled = !!b.busy;
+    chk.onclick = async () => {
+      chk.disabled = true;
+      otaStatus.textContent = "正在连接官方渠道检查并验签…";
+      try {
+        const res = await post("/api/v1/ota/check");
+        if (!res.response.ok) {
+          otaStatus.textContent = "检查失败：" + (res.body.reason || res.response.status);
+        }
+      } catch (_) {
+        otaStatus.textContent = "网络请求失败";
+      }
+      scheduleOtaPoll(600);
+    };
+    otaActions.appendChild(chk);
+    if (b.update_available && !b.busy) {
+      const ins = document.createElement("button");
+      ins.textContent = "立即安装在线更新";
+      ins.onclick = async () => {
+        ins.disabled = true;
+        otaStatus.textContent = "正在流式下载并验签写入…";
+        try {
+          const res = await post("/api/v1/ota/install-online");
+          if (!res.response.ok) {
+            otaStatus.textContent = "启动安装失败：" + (res.body.reason || res.response.status);
+          }
+        } catch (_) {
+          otaStatus.textContent = "网络请求失败";
+        }
+        scheduleOtaPoll(500);
+      };
+      otaActions.appendChild(ins);
+    }
+  };
+
+  const scheduleOtaPoll = (ms) => {
+    if (otaTimer !== null) clearTimeout(otaTimer);
+    otaTimer = setTimeout(pollOta, ms);
+  };
+
+  const pollOta = async () => {
+    try {
+      const res = await post("/api/v1/ota/status");
+      if (res.response.status === 429) {
+        scheduleOtaPoll(500);
+        return;
+      }
+      if (!res.response.ok) return;
+      renderOta(res.body);
+      if (res.body.busy || res.body.reboot_pending) {
+        scheduleOtaPoll(800);
+      }
+    } catch (_) {}
+  };
+
+  btnUpload.onclick = async () => {
+    const fRel = document.getElementById("fRel").files[0];
+    const fSig = document.getElementById("fSig").files[0];
+    const fBin = document.getElementById("fBin").files[0];
+    if (!fRel || !fSig || !fBin) {
+      otaStatus.textContent = "请同时选择 release.json、release.json.sig 与 firmware.ota.bin";
+      return;
+    }
+    btnUpload.disabled = true;
+    otaStatus.textContent = "正在验证签名清单…";
+    try {
+      const relB64 = toBase64(await fRel.arrayBuffer());
+      const sigB64 = toBase64(await fSig.arrayBuffer());
+      const mRes = await post("/api/v1/ota/upload-manifest", {
+        release_json_b64: relB64,
+        release_sig_b64: sigB64
+      });
+      if (!mRes.response.ok) {
+        otaStatus.textContent = "签名校验拒绝：" + (mRes.body.reason || mRes.response.status);
+        btnUpload.disabled = false;
+        return;
+      }
+      otaStatus.textContent = "签名通过，正在流式上传固件…";
+      const fRes = await fetch("/api/v1/ota/upload-firmware", {
+        method: "POST",
+        cache: "no-store",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "X-OTA-Token": token,
+          "X-OTA-Session": mRes.body.session_id
+        },
+        body: fBin
+      });
+      const fBody = await fRes.json();
+      if (!fRes.ok) {
+        otaStatus.textContent = "固件写入失败：" + (fBody.reason || fRes.status);
+        btnUpload.disabled = false;
+        return;
+      }
+      otaStatus.textContent = "固件校验通过，设备即将重启…";
+      scheduleOtaPoll(800);
+    } catch (_) {
+      otaStatus.textContent = "本地上传失败，请重试";
+      btnUpload.disabled = false;
+    }
+  };
+
   const poll = async () => {
     if (stopped) return;
     try {
@@ -336,6 +500,7 @@ button{display:block;font-size:1.05rem;padding:.7rem 1rem;margin:.6rem 0;max-wid
     }
   };
 
+  scheduleOtaPoll(300);
   poll();
 })();
 </script>
@@ -537,9 +702,9 @@ bool RegistrationPortal::start_(
 
   httpd_config_t config = HTTPD_DEFAULT_CONFIG();
   config.server_port = kRegistrationPortalPort;
-  config.max_uri_handlers = 8;
+  config.max_uri_handlers = 14;
   config.lru_purge_enable = true;
-  config.stack_size = 6144;
+  config.stack_size = 8192;
 
   httpd_handle_t server = nullptr;
   if (httpd_start(&server, &config) != ESP_OK || server == nullptr) {
@@ -580,7 +745,27 @@ bool RegistrationPortal::start_(
       !register_uri(
           "/api/v1/register/retry",
           HTTP_POST,
-          &RegistrationPortal::retry_handler_)) {
+          &RegistrationPortal::retry_handler_) ||
+      !register_uri(
+          "/api/v1/ota/status",
+          HTTP_POST,
+          &RegistrationPortal::ota_status_handler_) ||
+      !register_uri(
+          "/api/v1/ota/check",
+          HTTP_POST,
+          &RegistrationPortal::ota_check_handler_) ||
+      !register_uri(
+          "/api/v1/ota/install-online",
+          HTTP_POST,
+          &RegistrationPortal::ota_install_online_handler_) ||
+      !register_uri(
+          "/api/v1/ota/upload-manifest",
+          HTTP_POST,
+          &RegistrationPortal::ota_upload_manifest_handler_) ||
+      !register_uri(
+          "/api/v1/ota/upload-firmware",
+          HTTP_POST,
+          &RegistrationPortal::ota_upload_firmware_handler_)) {
     httpd_stop(server);
     scan_token_.clear();
     return false;
@@ -786,6 +971,13 @@ esp_err_t RegistrationPortal::handle_start_(httpd_req_t *request) {
         "{\"schema\":\"gh.registration.portal-error/1\","
         "\"reason\":\"scan_session_invalid\"}");
   }
+  if (maintenance_only_.load(std::memory_order_acquire)) {
+    return send_json_(
+        request,
+        "403 Forbidden",
+        "{\"schema\":\"gh.registration.portal-error/1\","
+        "\"reason\":\"maintenance_only_mode\"}");
+  }
   if (!request_rate_allowed_()) {
     return send_json_(
         request,
@@ -841,6 +1033,19 @@ esp_err_t RegistrationPortal::handle_status_(httpd_req_t *request) {
         "429 Too Many Requests",
         "{\"schema\":\"gh.registration.portal-error/1\","
         "\"reason\":\"rate_limited\"}");
+  }
+  if (maintenance_only_.load(std::memory_order_acquire)) {
+    std::string label;
+    {
+      std::lock_guard<std::mutex> lock(discovery_mutex_);
+      label = node_label_;
+    }
+    const std::string body = json::build_json([&](JsonObject root) {
+      root["schema"] = "gh.registration.portal-status/1";
+      root["status"] = "maintenance_only";
+      root["node_label"] = label;
+    });
+    return send_json_(request, "200 OK", body);
   }
 
   RegistrationPortalStage stage;
@@ -936,6 +1141,13 @@ esp_err_t RegistrationPortal::handle_confirm_(httpd_req_t *request) {
         "{\"schema\":\"gh.registration.portal-error/1\","
         "\"reason\":\"scan_session_invalid\"}");
   }
+  if (maintenance_only_.load(std::memory_order_acquire)) {
+    return send_json_(
+        request,
+        "403 Forbidden",
+        "{\"schema\":\"gh.registration.portal-error/1\","
+        "\"reason\":\"maintenance_only_mode\"}");
+  }
   if (!request_rate_allowed_()) {
     return send_json_(
         request,
@@ -1006,6 +1218,13 @@ esp_err_t RegistrationPortal::handle_begin_(httpd_req_t *request) {
         "403 Forbidden",
         "{\"schema\":\"gh.registration.portal-error/1\","
         "\"reason\":\"scan_session_invalid\"}");
+  }
+  if (maintenance_only_.load(std::memory_order_acquire)) {
+    return send_json_(
+        request,
+        "403 Forbidden",
+        "{\"schema\":\"gh.registration.portal-error/1\","
+        "\"reason\":\"maintenance_only_mode\"}");
   }
   if (!request_rate_allowed_()) {
     return send_json_(
@@ -1084,6 +1303,13 @@ esp_err_t RegistrationPortal::handle_retry_(httpd_req_t *request) {
         "{\"schema\":\"gh.registration.portal-error/1\","
         "\"reason\":\"scan_session_invalid\"}");
   }
+  if (maintenance_only_.load(std::memory_order_acquire)) {
+    return send_json_(
+        request,
+        "403 Forbidden",
+        "{\"schema\":\"gh.registration.portal-error/1\","
+        "\"reason\":\"maintenance_only_mode\"}");
+  }
   if (!request_rate_allowed_()) {
     return send_json_(
         request,
@@ -1122,6 +1348,317 @@ esp_err_t RegistrationPortal::handle_retry_(httpd_req_t *request) {
       "202 Accepted",
       "{\"schema\":\"gh.registration.portal-result/1\","
       "\"status\":\"accepted\",\"next\":\"discovery\"}");
+}
+
+bool RegistrationPortal::read_header_value_(
+    httpd_req_t *request,
+    const char *name,
+    std::string *out) const {
+  if (request == nullptr || name == nullptr || out == nullptr) return false;
+  const std::size_t len = httpd_req_get_hdr_value_len(request, name);
+  if (len == 0U || len > 128U) return false;
+  std::string value(len, '\0');
+  if (httpd_req_get_hdr_value_str(request, name, value.data(), len + 1U) != ESP_OK) {
+    return false;
+  }
+  *out = std::move(value);
+  return true;
+}
+
+esp_err_t RegistrationPortal::handle_ota_status_(httpd_req_t *request) {
+  if (!request_is_local_(request) ||
+      !read_action_request_(request, false, nullptr)) {
+    return send_json_(
+        request,
+        "403 Forbidden",
+        "{\"schema\":\"gh.registration.portal-error/1\","
+        "\"reason\":\"scan_session_invalid\"}");
+  }
+  if (!request_rate_allowed_()) {
+    return send_json_(
+        request,
+        "429 Too Many Requests",
+        "{\"schema\":\"gh.registration.portal-error/1\","
+        "\"reason\":\"rate_limited\"}");
+  }
+  if (ota_handler_ == nullptr) {
+    return send_json_(
+        request,
+        "503 Service Unavailable",
+        "{\"schema\":\"gh.registration.portal-error/1\","
+        "\"reason\":\"ota_unavailable\"}");
+  }
+  const RegistrationPortalOtaStatusView view = ota_handler_->portal_ota_status();
+  const std::string body = json::build_json([&](JsonObject root) {
+    root["schema"] = "gh.node-ota.portal-status/1";
+    root["hardware_model"] = view.hardware_model;
+    root["fw_version"] = view.fw_version;
+    root["fw_build_seq"] = view.fw_build_seq;
+    root["public_key_configured"] = view.public_key_configured;
+    root["maintenance_mode"] = view.maintenance_mode;
+    root["busy"] = view.busy;
+    root["state"] = view.state;
+    root["progress_pct"] = view.progress_pct;
+    root["error_code"] = view.error_code;
+    root["update_available"] = view.update_available;
+    root["available_fw_version"] = view.available_fw_version;
+    root["available_fw_build_seq"] = view.available_fw_build_seq;
+    root["available_release_notes"] = view.available_release_notes;
+    root["reboot_pending"] = view.reboot_pending;
+  });
+  return send_json_(request, "200 OK", body);
+}
+
+esp_err_t RegistrationPortal::handle_ota_check_(httpd_req_t *request) {
+  if (!request_is_local_(request) ||
+      !read_action_request_(request, false, nullptr)) {
+    return send_json_(
+        request,
+        "403 Forbidden",
+        "{\"schema\":\"gh.registration.portal-error/1\","
+        "\"reason\":\"scan_session_invalid\"}");
+  }
+  if (!request_rate_allowed_()) {
+    return send_json_(
+        request,
+        "429 Too Many Requests",
+        "{\"schema\":\"gh.registration.portal-error/1\","
+        "\"reason\":\"rate_limited\"}");
+  }
+  if (ota_handler_ == nullptr) {
+    return send_json_(
+        request,
+        "503 Service Unavailable",
+        "{\"schema\":\"gh.registration.portal-error/1\","
+        "\"reason\":\"ota_unavailable\"}");
+  }
+  std::string err;
+  if (!ota_handler_->portal_ota_request_check(&err)) {
+    const std::string body = json::build_json([&](JsonObject root) {
+      root["schema"] = "gh.registration.portal-error/1";
+      root["reason"] = err.empty() ? "ota_check_rejected" : err;
+    });
+    return send_json_(request, "409 Conflict", body);
+  }
+  return send_json_(
+      request,
+      "202 Accepted",
+      "{\"schema\":\"gh.registration.portal-result/1\","
+      "\"status\":\"accepted\",\"next\":\"ota_check\"}");
+}
+
+esp_err_t RegistrationPortal::handle_ota_install_online_(httpd_req_t *request) {
+  if (!request_is_local_(request) ||
+      !read_action_request_(request, false, nullptr)) {
+    return send_json_(
+        request,
+        "403 Forbidden",
+        "{\"schema\":\"gh.registration.portal-error/1\","
+        "\"reason\":\"scan_session_invalid\"}");
+  }
+  if (!request_rate_allowed_()) {
+    return send_json_(
+        request,
+        "429 Too Many Requests",
+        "{\"schema\":\"gh.registration.portal-error/1\","
+        "\"reason\":\"rate_limited\"}");
+  }
+  if (ota_handler_ == nullptr) {
+    return send_json_(
+        request,
+        "503 Service Unavailable",
+        "{\"schema\":\"gh.registration.portal-error/1\","
+        "\"reason\":\"ota_unavailable\"}");
+  }
+  std::string err;
+  if (!ota_handler_->portal_ota_request_online_install(&err)) {
+    const std::string body = json::build_json([&](JsonObject root) {
+      root["schema"] = "gh.registration.portal-error/1";
+      root["reason"] = err.empty() ? "ota_install_rejected" : err;
+    });
+    return send_json_(request, "409 Conflict", body);
+  }
+  return send_json_(
+      request,
+      "202 Accepted",
+      "{\"schema\":\"gh.registration.portal-result/1\","
+      "\"status\":\"accepted\",\"next\":\"ota_install\"}");
+}
+
+esp_err_t RegistrationPortal::handle_ota_upload_manifest_(httpd_req_t *request) {
+  if (!request_is_local_(request)) {
+    return send_json_(
+        request,
+        "403 Forbidden",
+        "{\"schema\":\"gh.registration.portal-error/1\","
+        "\"reason\":\"source_not_local\"}");
+  }
+  if (ota_handler_ == nullptr) {
+    return send_json_(
+        request,
+        "503 Service Unavailable",
+        "{\"schema\":\"gh.registration.portal-error/1\","
+        "\"reason\":\"ota_unavailable\"}");
+  }
+  if (request->content_len <= 0 ||
+      static_cast<std::size_t>(request->content_len) > kMaxOtaManifestBodyBytes) {
+    return send_json_(
+        request,
+        "400 Bad Request",
+        "{\"schema\":\"gh.registration.portal-error/1\","
+        "\"reason\":\"manifest_size_invalid\"}");
+  }
+  std::string body(static_cast<std::size_t>(request->content_len), '\0');
+  std::size_t offset = 0;
+  while (offset < body.size()) {
+    const int received = httpd_req_recv(
+        request, body.data() + offset, body.size() - offset);
+    if (received <= 0) {
+      return send_json_(
+          request,
+          "400 Bad Request",
+          "{\"schema\":\"gh.registration.portal-error/1\","
+          "\"reason\":\"manifest_read_failed\"}");
+    }
+    offset += static_cast<std::size_t>(received);
+  }
+
+  JsonDocument document = json::parse_json(body);
+  JsonObjectConst root = document.as<JsonObjectConst>();
+  if (root.isNull() || root.size() != 4U ||
+      !root["schema"].is<const char *>() ||
+      !root["token"].is<const char *>() ||
+      !root["release_json_b64"].is<const char *>() ||
+      !root["release_sig_b64"].is<const char *>()) {
+    return send_json_(
+        request,
+        "400 Bad Request",
+        "{\"schema\":\"gh.registration.portal-error/1\","
+        "\"reason\":\"manifest_payload_invalid\"}");
+  }
+  const char *schema = root["schema"].as<const char *>();
+  const char *token = root["token"].as<const char *>();
+  if (schema == nullptr || token == nullptr ||
+      std::strcmp(schema, "gh.registration.portal-action/1") != 0 ||
+      !constant_time_equal(token, scan_token_)) {
+    return send_json_(
+        request,
+        "403 Forbidden",
+        "{\"schema\":\"gh.registration.portal-error/1\","
+        "\"reason\":\"scan_session_invalid\"}");
+  }
+
+  std::string session_id;
+  uint32_t expected_size = 0;
+  std::string err;
+  if (!ota_handler_->portal_ota_arm_local_upload(
+          root["release_json_b64"].as<const char *>(),
+          root["release_sig_b64"].as<const char *>(),
+          &session_id,
+          &expected_size,
+          &err)) {
+    const std::string err_body = json::build_json([&](JsonObject obj) {
+      obj["schema"] = "gh.registration.portal-error/1";
+      obj["reason"] = err.empty() ? "manifest_rejected" : err;
+    });
+    return send_json_(request, "400 Bad Request", err_body);
+  }
+
+  const std::string ok_body = json::build_json([&](JsonObject obj) {
+    obj["schema"] = "gh.registration.portal-result/1";
+    obj["status"] = "accepted";
+    obj["session_id"] = session_id;
+    obj["expected_size_bytes"] = expected_size;
+  });
+  return send_json_(request, "200 OK", ok_body);
+}
+
+esp_err_t RegistrationPortal::handle_ota_upload_firmware_(httpd_req_t *request) {
+  if (!request_is_local_(request)) {
+    return send_json_(
+        request,
+        "403 Forbidden",
+        "{\"schema\":\"gh.registration.portal-error/1\","
+        "\"reason\":\"source_not_local\"}");
+  }
+  if (ota_handler_ == nullptr) {
+    return send_json_(
+        request,
+        "503 Service Unavailable",
+        "{\"schema\":\"gh.registration.portal-error/1\","
+        "\"reason\":\"ota_unavailable\"}");
+  }
+  std::string token;
+  std::string session_id;
+  if (!read_header_value_(request, "X-OTA-Token", &token) ||
+      !constant_time_equal(token, scan_token_) ||
+      !read_header_value_(request, "X-OTA-Session", &session_id)) {
+    return send_json_(
+        request,
+        "403 Forbidden",
+        "{\"schema\":\"gh.registration.portal-error/1\","
+        "\"reason\":\"scan_session_invalid\"}");
+  }
+  if (request->content_len <= 0) {
+    return send_json_(
+        request,
+        "400 Bad Request",
+        "{\"schema\":\"gh.registration.portal-error/1\","
+        "\"reason\":\"firmware_size_mismatch\"}");
+  }
+
+  std::string err;
+  const uint32_t total = static_cast<uint32_t>(request->content_len);
+  if (!ota_handler_->portal_ota_begin_firmware_upload(session_id, total, &err)) {
+    const std::string err_body = json::build_json([&](JsonObject obj) {
+      obj["schema"] = "gh.registration.portal-error/1";
+      obj["reason"] = err.empty() ? "upload_begin_failed" : err;
+    });
+    return send_json_(request, "400 Bad Request", err_body);
+  }
+
+  std::vector<uint8_t> chunk(kOtaUploadChunkBytes);
+  uint32_t remaining = total;
+  while (remaining > 0U) {
+    const std::size_t to_read =
+        std::min<std::size_t>(chunk.size(), static_cast<std::size_t>(remaining));
+    const int received = httpd_req_recv(
+        request, reinterpret_cast<char *>(chunk.data()), to_read);
+    if (received <= 0) {
+      if (received == HTTPD_SOCK_ERR_TIMEOUT) {
+        continue;
+      }
+      ota_handler_->portal_ota_abort_firmware_upload("upload_read_failed");
+      return send_json_(
+          request,
+          "400 Bad Request",
+          "{\"schema\":\"gh.registration.portal-error/1\","
+          "\"reason\":\"upload_read_failed\"}");
+    }
+    if (!ota_handler_->portal_ota_write_firmware_chunk(
+            chunk.data(), static_cast<std::size_t>(received), &err)) {
+      const std::string err_body = json::build_json([&](JsonObject obj) {
+        obj["schema"] = "gh.registration.portal-error/1";
+        obj["reason"] = err.empty() ? "upload_write_failed" : err;
+      });
+      return send_json_(request, "400 Bad Request", err_body);
+    }
+    remaining -= static_cast<uint32_t>(received);
+  }
+
+  if (!ota_handler_->portal_ota_finish_firmware_upload(&err)) {
+    const std::string err_body = json::build_json([&](JsonObject obj) {
+      obj["schema"] = "gh.registration.portal-error/1";
+      obj["reason"] = err.empty() ? "upload_finish_failed" : err;
+    });
+    return send_json_(request, "400 Bad Request", err_body);
+  }
+
+  return send_json_(
+      request,
+      "200 OK",
+      "{\"schema\":\"gh.registration.portal-result/1\","
+      "\"status\":\"rebooting\"}");
 }
 
 esp_err_t RegistrationPortal::register_page_handler_(
@@ -1166,6 +1703,31 @@ esp_err_t RegistrationPortal::retry_handler_(
   auto *self =
       static_cast<RegistrationPortal *>(request->user_ctx);
   return self == nullptr ? ESP_FAIL : self->handle_retry_(request);
+}
+
+esp_err_t RegistrationPortal::ota_status_handler_(httpd_req_t *request) {
+  auto *self = static_cast<RegistrationPortal *>(request->user_ctx);
+  return self == nullptr ? ESP_FAIL : self->handle_ota_status_(request);
+}
+
+esp_err_t RegistrationPortal::ota_check_handler_(httpd_req_t *request) {
+  auto *self = static_cast<RegistrationPortal *>(request->user_ctx);
+  return self == nullptr ? ESP_FAIL : self->handle_ota_check_(request);
+}
+
+esp_err_t RegistrationPortal::ota_install_online_handler_(httpd_req_t *request) {
+  auto *self = static_cast<RegistrationPortal *>(request->user_ctx);
+  return self == nullptr ? ESP_FAIL : self->handle_ota_install_online_(request);
+}
+
+esp_err_t RegistrationPortal::ota_upload_manifest_handler_(httpd_req_t *request) {
+  auto *self = static_cast<RegistrationPortal *>(request->user_ctx);
+  return self == nullptr ? ESP_FAIL : self->handle_ota_upload_manifest_(request);
+}
+
+esp_err_t RegistrationPortal::ota_upload_firmware_handler_(httpd_req_t *request) {
+  auto *self = static_cast<RegistrationPortal *>(request->user_ctx);
+  return self == nullptr ? ESP_FAIL : self->handle_ota_upload_firmware_(request);
 }
 
 }  // namespace esphome::greenhouse_n3w_core

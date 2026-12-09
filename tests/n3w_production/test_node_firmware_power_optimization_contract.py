@@ -27,8 +27,9 @@ def test_intuitive_entry_filename_version_bump_and_changelog() -> None:
 
     target = text(NODE_TARGET)
     changelog = text(CHANGELOG)
-    assert 'project_version: "F1.0-RC2-N3W-TARGET-0.2"' in target
+    assert 'project_version: "F1.0-RC2-N3W-TARGET-0.3"' in target
     assert 'battery_low_threshold: "-1.00"' in target
+    assert "F1.0-RC2-N3W-TARGET-0.3" in changelog
     assert "F1.0-RC2-N3W-TARGET-0.2" in changelog
     assert "greenhouse_c6_node.yml" in changelog
 

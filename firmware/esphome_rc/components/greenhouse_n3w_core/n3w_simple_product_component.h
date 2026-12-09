@@ -22,6 +22,7 @@
 #include "n3w_lab_diagnostics.h"
 #endif
 #include "n3w_direct_recovery_policy.h"
+#include "n3w_node_ota_esp32.h"
 #include "n3w_recovery_exit_policy.h"
 #include "n3w_registration_bootstrap_client.h"
 #include "n3w_registration_bootstrap_transport.h"
@@ -56,7 +57,8 @@ class SimpleProductComponent : public Component,
                                public SimplePairingClientNetwork,
                                public SimplePairingClientRandom,
                                public RegistrationPortalRandom,
-                               public RegistrationPortalState {
+                               public RegistrationPortalState,
+                               public RegistrationPortalOtaHandler {
   enum class RadioOwnership : uint8_t {
     DIRECT_WIFI = 0,
     RELAY_ESPNOW,
@@ -70,6 +72,28 @@ class SimpleProductComponent : public Component,
   void set_activation_enabled(bool enabled) { activation_enabled_ = enabled; }
   void set_pairing_firmware_version(const std::string &value) {
     pairing_client_.set_firmware_version(value);
+    node_ota_identity_.fw_version = value;
+  }
+  void set_ota_hardware_model(const std::string &value) {
+    node_ota_identity_.hardware_model = value;
+  }
+  void set_ota_fw_build_seq(uint32_t value) {
+    node_ota_identity_.fw_build_seq = value;
+  }
+  void set_ota_public_key_hex(const std::string &hex) {
+    (void) node_ota_identity_.set_public_key_hex(hex);
+  }
+  void set_ota_channel_base_url(const std::string &url) {
+    if (!url.empty()) node_ota_identity_.channel_base_url = url;
+  }
+  void set_ota_low_battery_guard(std::function<bool()> cb) {
+    node_ota_engine_.set_low_battery_guard(std::move(cb));
+  }
+  void set_ota_pre_ota_safety_hook(std::function<void()> cb) {
+    node_ota_engine_.set_pre_ota_safety_hook(std::move(cb));
+  }
+  void set_ota_unix_time_provider(std::function<int64_t()> cb) {
+    node_ota_engine_.set_unix_time_provider(std::move(cb));
   }
   void set_boot_session_store(BootSessionStore *store) {
     pairing_client_.set_boot_session_store(store);
@@ -242,6 +266,39 @@ class SimpleProductComponent : public Component,
       const std::string &request_json,
       int *status_code,
       std::string *response_json) override;
+
+  // Node OTA status & RegistrationPortalOtaHandler.
+  bool maintenance_display_ready() const {
+    return provisioned() &&
+           maintenance_portal_active_ &&
+           registration_portal_.running() &&
+           !registration_portal_.qr_payload().empty();
+  }
+  std::string maintenance_qr_payload() const {
+    return maintenance_display_ready() ? registration_portal_.qr_payload() : std::string{};
+  }
+  bool node_ota_in_progress() const {
+    return node_ota_engine_.ota_in_progress();
+  }
+  RegistrationPortalOtaStatusView portal_ota_status() const override;
+  bool portal_ota_request_check(std::string *error_code) override;
+  bool portal_ota_request_online_install(std::string *error_code) override;
+  bool portal_ota_arm_local_upload(
+      const std::string &release_json_b64,
+      const std::string &release_sig_b64,
+      std::string *session_id,
+      uint32_t *expected_size_bytes,
+      std::string *error_code) override;
+  bool portal_ota_begin_firmware_upload(
+      const std::string &session_id,
+      uint32_t content_len,
+      std::string *error_code) override;
+  bool portal_ota_write_firmware_chunk(
+      const uint8_t *data,
+      std::size_t len,
+      std::string *error_code) override;
+  bool portal_ota_finish_firmware_upload(std::string *error_code) override;
+  void portal_ota_abort_firmware_upload(const std::string &error_code) override;
 
  protected:
   struct RxSlot {
@@ -515,10 +572,21 @@ class SimpleProductComponent : public Component,
   std::atomic<uint8_t> tx_completion_write_{0};
   std::atomic<uint8_t> tx_completion_read_{0};
   std::atomic<uint32_t> tx_completion_dropped_{0};
+  void init_node_ota_();
+  void subscribe_node_ota_mqtt_();
+  void advance_node_ota_();
+  void advance_maintenance_portal_();
+
   std::array<RxSlot, kRxRingSlots> rx_ring_{};
   std::atomic<uint8_t> rx_write_{0};
   std::atomic<uint8_t> rx_read_{0};
   std::atomic<uint32_t> rx_dropped_{0};
+  NodeOtaIdentity node_ota_identity_{};
+  NodeOtaEsp32Engine node_ota_engine_{};
+  NodeOtaOfflineMaintenancePolicy offline_maintenance_policy_{};
+  bool node_ota_mqtt_subscribed_{false};
+  bool maintenance_portal_active_{false};
+  uint64_t next_maintenance_portal_retry_ms_{0};
 };
 
 }  // namespace esphome::greenhouse_n3w_core

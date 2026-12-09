@@ -11,14 +11,68 @@ greenhouse_n3w_core:
   id: n3w_product_core
   product_runtime: true
   firmware_version: "${project_version}"
+  hardware_model: "${n3w_hardware_model}"
+  fw_build_seq: ${n3w_fw_build_seq}
+  ota_public_key_hex: "${node_ota_public_key_hex}"
+  ota_channel_url: "${node_ota_channel_url}"
+
+esphome:
+  on_boot:
+    - priority: 600
+      then:
+        - lambda: |-
+            id(n3w_product_core).set_ota_low_battery_guard([]() -> bool {
+              if (id(main_power).state) return false;
+              if (id(low_battery_mode)) return true;
+              if (id(battery_voltage).has_state() &&
+                  std::isfinite(id(battery_voltage).state) &&
+                  id(battery_voltage).state > 0.5f &&
+                  id(battery_voltage).state < 3.40f) {
+                return true;
+              }
+              return false;
+            });
+            id(n3w_product_core).set_ota_pre_ota_safety_hook([]() {
+              id(status_led_switch).turn_off();
+              id(soil_power_down).execute();
+            });
+            id(n3w_product_core).set_ota_unix_time_provider([]() -> int64_t {
+              const auto now = id(system_time).now();
+              return now.is_valid() ? static_cast<int64_t>(now.timestamp) : 0;
+            });
 
 interval:
   - interval: 4s
     then:
       - lambda: |-
           static bool provisioned_synced = false;
+          static std::string last_registration_payload;
           const bool provisioned = id(n3w_product_core).provisioned();
           if (provisioned && provisioned_synced) {
+            const bool maint_ready =
+                id(wifi_component).is_connected() &&
+                id(n3w_product_core).maintenance_display_ready();
+            if (!maint_ready) {
+              if (id(n3w_maintenance_qr_ready)) {
+                id(n3w_maintenance_qr_ready) = false;
+                if (id(display_page) == 4 && !id(low_battery_mode)) {
+                  id(lcd).update();
+                }
+              }
+              return;
+            }
+            const std::string maint_payload =
+                id(n3w_product_core).maintenance_qr_payload();
+            if (!maint_payload.empty() && maint_payload != last_registration_payload) {
+              id(pairing_qr).set_value(maint_payload);
+              last_registration_payload = maint_payload;
+            }
+            if (!id(n3w_maintenance_qr_ready)) {
+              id(n3w_maintenance_qr_ready) = true;
+              if (id(display_page) == 4 && !id(low_battery_mode)) {
+                id(lcd).update();
+              }
+            }
             return;
           }
 
@@ -34,11 +88,13 @@ interval:
           if (provisioned) {
             id(n3w_registration_qr_ready) = false;
             id(n3w_pairing_display_ready) = false;
+            id(n3w_maintenance_qr_ready) = false;
             provisioned_synced = true;
             return;
           }
 
           provisioned_synced = false;
+          id(n3w_maintenance_qr_ready) = false;
           if (!id(wifi_component).is_connected() ||
               !id(n3w_product_core).registration_display_ready()) {
             id(n3w_registration_qr_ready) = false;
@@ -53,7 +109,6 @@ interval:
             return;
           }
 
-          static std::string last_registration_payload;
           if (payload != last_registration_payload) {
             id(pairing_qr).set_value(payload);
             last_registration_payload = payload;

@@ -119,7 +119,9 @@ SimpleProductComponent::SimpleProductComponent()
           &setup_secret_store_,
           &peer_store_,
           &broker_store_,
-          &ack_store_) {}
+          &ack_store_) {
+  registration_portal_.set_ota_handler(this);
+}
 
 float SimpleProductComponent::get_setup_priority() const {
   return setup_priority::LATE;
@@ -222,6 +224,7 @@ void SimpleProductComponent::setup() {
       mark_failed();
       return;
     }
+    init_node_ota_();
     ESP_LOGI(
         TAG,
         "Provisioned N3-W runtime state loaded for node=%s",
@@ -237,6 +240,7 @@ void SimpleProductComponent::setup() {
     mark_failed();
     return;
   }
+  init_node_ota_();
   ESP_LOGI(
       TAG,
       "Unprovisioned N3-W node ready for local pairing hardware_id=%s pairing_id=%s",
@@ -260,6 +264,13 @@ void SimpleProductComponent::loop() {
   }
 
   const uint64_t portal_now = now_ms();
+  maintenance_portal_active_ = offline_maintenance_policy_.observe(
+      pairing_client_.provisioned(),
+      wifi_now,
+      mqtt_connected(),
+      runtime_.active_relay().has_value(),
+      node_ota_engine_.ota_in_progress(),
+      portal_now);
   const bool portal_success_grace =
       pairing_client_.provisioned() &&
       registration_portal_.running() &&
@@ -269,7 +280,8 @@ void SimpleProductComponent::loop() {
   const bool portal_allowed =
       activation_enabled_ && !is_failed() && !safe_reboot_requested_ &&
       wifi_connected() &&
-      (!pairing_client_.provisioned() || portal_success_grace);
+      (!pairing_client_.provisioned() || portal_success_grace ||
+       maintenance_portal_active_);
   registration_portal_allowed_.store(
       portal_allowed, std::memory_order_release);
   if (!portal_allowed && registration_portal_.running()) {
@@ -293,6 +305,7 @@ void SimpleProductComponent::loop() {
       advance_registration_portal_();
       advance_registration_discovery_();
       advance_registration_bootstrap_();
+      advance_node_ota_();
       return;
     }
   }
@@ -300,6 +313,7 @@ void SimpleProductComponent::loop() {
   if (!mqtt_configured_ && !configure_mqtt_()) return;
   if (!runtime_ready_) {
     (void) start_runtime_if_ready_();
+    advance_node_ota_();
     return;
   }
   // A missing ESP-NOW completion must not wait until the next scheduled Direct
@@ -344,6 +358,7 @@ void SimpleProductComponent::loop() {
   (void) flush_telemetry_queue_(TelemetryPathAccounting::TRANSPORT_ONLY);
   advance_recovery_();
   advance_direct_mqtt_broker_relocation_();
+  advance_node_ota_();
 }
 
 TelemetrySubmitDisposition SimpleProductComponent::submit_telemetry_json(
@@ -457,6 +472,7 @@ bool SimpleProductComponent::configure_mqtt_() {
   mqtt::global_mqtt_client->set_enable_on_boot(true);
   mqtt::global_mqtt_client->enable();
   mqtt_configured_ = true;
+  subscribe_node_ota_mqtt_();
   return true;
 #else
   return false;
