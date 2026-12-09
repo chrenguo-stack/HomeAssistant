@@ -106,6 +106,37 @@ def node_ota_status_subscription(system_id: str) -> str:
     return f"gh/v1/{system_id}/ingress/node/+/ota/status"
 
 
+_NODE_OTA_HA_CONTROL_RE = re.compile(
+    rf"^gh/v1/(?P<system_id>{_ID})/control/node/(?P<node_id>{_ID})/ota$"
+)
+
+
+def parse_node_ota_ha_control_topic(topic: str) -> NodeTelemetryTopic:
+    match = _NODE_OTA_HA_CONTROL_RE.fullmatch(topic)
+    if match is None:
+        raise ValueError(f"Unsupported node OTA HA control topic: {topic}")
+    return NodeTelemetryTopic(
+        system_id=match.group("system_id"),
+        node_id=match.group("node_id"),
+    )
+
+
+def node_ota_ha_control_topic(system_id: str, node_id: str) -> str:
+    return f"gh/v1/{system_id}/control/node/{node_id}/ota"
+
+
+def node_ota_ha_control_subscription(system_id: str) -> str:
+    return f"gh/v1/{system_id}/control/node/+/ota"
+
+
+def node_ota_ha_state_topic(system_id: str, node_id: str) -> str:
+    return f"gh/v1/{system_id}/state/node/{node_id}/ota"
+
+
+def node_ota_ha_attributes_topic(system_id: str, node_id: str) -> str:
+    return f"gh/v1/{system_id}/state/node/{node_id}/ota/attributes"
+
+
 def t1_homeassistant_ota_control_topic(system_id: str) -> str:
     return f"gh/v1/{system_id}/control/t1/homeassistant/ota"
 

@@ -12,6 +12,8 @@ from .mqtt_service import ManagerMqttService
 from .n3w_compact_relay import NodeApplicationKeyProvider
 from .n3w_multi_ingress_router import MultiIngressResult
 from .n3w_phase4_isolated_harness import Phase4IsolatedManagerHarness
+from .node_ota_http import NodeOtaDownloadServer
+from .node_ota_manager import NodeOtaManager
 from .registration import RegistrationRegistry
 from .replay_registry import ReplayRegistry
 from .t1_ota_manager import T1OtaManager
@@ -38,6 +40,8 @@ class N3wSimplifiedIsolatedMqttService(ManagerMqttService):
         replay: ReplayRegistry,
         keys: NodeApplicationKeyProvider,
         ota_manager: T1OtaManager | None = None,
+        node_ota_manager: NodeOtaManager | None = None,
+        node_ota_server: NodeOtaDownloadServer | None = None,
     ) -> None:
         # Keep the original one-line replacement as a Phase 4 source-contract
         # compatibility marker, then independently disable the superseded MQTT
@@ -50,10 +54,14 @@ class N3wSimplifiedIsolatedMqttService(ManagerMqttService):
         source_settings = replace(source_settings, pairing_intake_enabled=False)
         # The outer selector already validated OTA and supplied its runtime bridge.
         source_settings = replace(source_settings, n3w_t1_ota_enabled=False)
-        if ota_manager is None:
-            super().__init__(source_settings)
-        else:
-            super().__init__(source_settings, ota_manager=ota_manager)
+        kwargs: dict[str, Any] = {}
+        if ota_manager is not None:
+            kwargs["ota_manager"] = ota_manager
+        if node_ota_manager is not None:
+            kwargs["node_ota_manager"] = node_ota_manager
+        if node_ota_server is not None:
+            kwargs["node_ota_server"] = node_ota_server
+        super().__init__(source_settings, **kwargs)
         if (
             self.registration_registry is not None
             and self.registration_registry is not registration
@@ -113,6 +121,12 @@ class N3wSimplifiedIsolatedMqttService(ManagerMqttService):
                     canonical_document = outgoing.payload
             if canonical_document is not None:
                 self._publish_discovery(canonical_document)
+                raw_fw = canonical_document.get("fw_version")
+                self._observe_node_ota_telemetry(
+                    str(canonical_document["node_id"]),
+                    fw_version=raw_fw if isinstance(raw_fw, str) else None,
+                    ingress_source=result.source,
+                )
             _LOGGER.info(
                 "Accepted simplified N3-W telemetry source=%s node=%s gateway=%s key=%s",
                 result.source,

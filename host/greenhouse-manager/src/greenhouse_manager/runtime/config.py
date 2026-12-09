@@ -155,6 +155,19 @@ class Settings:
     )
     n3w_t1_ota_socket_path: str = "/run/n3w/t1-ota/ha-ota.sock"
 
+    node_ota_enabled: bool = False
+    node_ota_trust_path: str = "/etc/greenhouse-manager/node-ota/trust.json"
+    node_ota_cache_dir: str = "/var/lib/greenhouse-manager/node-ota/cache"
+    node_ota_db_path: str = "/var/lib/greenhouse-manager/node-ota/state.sqlite3"
+    node_ota_advertised_host: str = "mqtt.greenhouse.local"
+    node_ota_bind_host: str = "0.0.0.0"
+    node_ota_http_port: int = 47115
+    node_ota_tls_cert_file: str | None = None
+    node_ota_tls_key_file: str | None = None
+    node_ota_sync_interval_s: int = 3600
+    node_ota_max_concurrent_jobs: int = 1
+    node_ota_job_timeout_s: int = 600
+
     @classmethod
     def from_env(cls) -> Settings:
         settings = cls(
@@ -329,6 +342,34 @@ class Settings:
                 "GH_N3W_T1_OTA_SOCKET_PATH",
                 "/run/n3w/t1-ota/ha-ota.sock",
             ),
+            node_ota_enabled=_env_bool("GH_NODE_OTA_ENABLED", False),
+            node_ota_trust_path=os.getenv(
+                "GH_NODE_OTA_TRUST_PATH",
+                "/etc/greenhouse-manager/node-ota/trust.json",
+            ),
+            node_ota_cache_dir=os.getenv(
+                "GH_NODE_OTA_CACHE_DIR",
+                "/var/lib/greenhouse-manager/node-ota/cache",
+            ),
+            node_ota_db_path=os.getenv(
+                "GH_NODE_OTA_DB_PATH",
+                "/var/lib/greenhouse-manager/node-ota/state.sqlite3",
+            ),
+            node_ota_advertised_host=os.getenv(
+                "GH_NODE_OTA_ADVERTISED_HOST",
+                os.getenv("GH_N3W_NODE_BROKER_HOST", "mqtt.greenhouse.local"),
+            ),
+            node_ota_bind_host=os.getenv("GH_NODE_OTA_BIND_HOST", "0.0.0.0"),
+            node_ota_http_port=int(os.getenv("GH_NODE_OTA_HTTP_PORT", "47115")),
+            node_ota_tls_cert_file=os.getenv("GH_NODE_OTA_TLS_CERT_FILE") or None,
+            node_ota_tls_key_file=os.getenv("GH_NODE_OTA_TLS_KEY_FILE") or None,
+            node_ota_sync_interval_s=int(
+                os.getenv("GH_NODE_OTA_SYNC_INTERVAL_S", "3600")
+            ),
+            node_ota_max_concurrent_jobs=int(
+                os.getenv("GH_NODE_OTA_MAX_CONCURRENT_JOBS", "1")
+            ),
+            node_ota_job_timeout_s=int(os.getenv("GH_NODE_OTA_JOB_TIMEOUT_S", "600")),
         )
         settings.validate()
         return settings
@@ -686,3 +727,26 @@ class Settings:
                 raise ValueError("N3-W registration, replay, and authorization databases must differ")
             if normalized["GH_N3W_RELAY_KEY_DIR"] in database_paths:
                 raise ValueError("GH_N3W_RELAY_KEY_DIR must not be a database path")
+
+        if self.node_ota_enabled:
+            if not 1 <= self.node_ota_http_port <= 65535:
+                raise ValueError("GH_NODE_OTA_HTTP_PORT must be between 1 and 65535")
+            if not self.node_ota_advertised_host.strip():
+                raise ValueError("GH_NODE_OTA_ADVERTISED_HOST cannot be empty")
+            if not 1 <= self.node_ota_max_concurrent_jobs <= 8:
+                raise ValueError("GH_NODE_OTA_MAX_CONCURRENT_JOBS must be between 1 and 8")
+            if not 60 <= self.node_ota_job_timeout_s <= 3600:
+                raise ValueError("GH_NODE_OTA_JOB_TIMEOUT_S must be between 60 and 3600")
+            if self.node_ota_sync_interval_s < 60:
+                raise ValueError("GH_NODE_OTA_SYNC_INTERVAL_S must be at least 60 seconds")
+            for env_name, raw_path in (
+                ("GH_NODE_OTA_TRUST_PATH", self.node_ota_trust_path),
+                ("GH_NODE_OTA_CACHE_DIR", self.node_ota_cache_dir),
+                ("GH_NODE_OTA_DB_PATH", self.node_ota_db_path),
+            ):
+                if not raw_path.strip() or not Path(raw_path).expanduser().is_absolute():
+                    raise ValueError(f"{env_name} must be an absolute path")
+            if bool(self.node_ota_tls_cert_file) != bool(self.node_ota_tls_key_file):
+                raise ValueError(
+                    "GH_NODE_OTA_TLS_CERT_FILE and GH_NODE_OTA_TLS_KEY_FILE must be set together"
+                )

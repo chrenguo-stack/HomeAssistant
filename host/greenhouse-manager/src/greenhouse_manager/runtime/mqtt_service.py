@@ -16,11 +16,14 @@ import paho.mqtt.client as mqtt
 
 from .config import Settings
 from .ha_discovery import HomeAssistantDiscovery
+from .ha_node_ota import HomeAssistantNodeOtaSurface, parse_node_ota_install_payload
 from .ha_update import HomeAssistantUpdateSurface
 from .history_replay import HistoryReplayProcessor, HistoryReplayResult
 from .history_store import HistoryStore
 from .history_worker import HistoryReplayWorker, HistoryWorkItem
 from .ingest import PublishMessage, TelemetryProcessor
+from .node_ota_http import NodeOtaDownloadServer
+from .node_ota_manager import NodeOtaManager
 from .pairing_intake import (
     PAIRING_HELLO_SUBSCRIPTION,
     PairingHelloProcessor,
@@ -35,8 +38,12 @@ from .topics import (
     diagnostic_topic,
     history_replay_subscription,
     ingress_subscription,
+    node_ota_ha_control_subscription,
+    node_ota_status_subscription,
     parse_canonical_telemetry_topic,
     parse_history_replay_topic,
+    parse_node_ota_ha_control_topic,
+    parse_node_ota_status_topic,
     parse_node_telemetry_topic,
     t1_homeassistant_ota_control_topic,
 )
@@ -69,6 +76,8 @@ class ManagerMqttService:
         settings: Settings,
         *,
         ota_manager: T1OtaManager | None = None,
+        node_ota_manager: NodeOtaManager | None = None,
+        node_ota_server: NodeOtaDownloadServer | None = None,
     ) -> None:
         settings.validate()
         self.settings = settings
@@ -93,6 +102,19 @@ class ManagerMqttService:
             if ota_manager is not None and settings.ha_discovery_enabled
             else None
         )
+        self.node_ota_manager = node_ota_manager
+        self.node_ota_server = node_ota_server
+        self.ha_node_ota = (
+            HomeAssistantNodeOtaSurface(
+                system_id=settings.system_id,
+                prefix=settings.ha_discovery_prefix,
+                device_name_prefix=settings.ha_device_name_prefix,
+                enabled=settings.ha_discovery_enabled,
+            )
+            if node_ota_manager is not None and settings.ha_discovery_enabled
+            else None
+        )
+        self._last_node_ota_sync_mono: float = 0.0
         self.registration_registry: RegistrationRegistry | None = None
         self.pairing_processor: PairingHelloProcessor | None = None
         registration_path = Path(settings.pairing_db_path)
@@ -273,6 +295,38 @@ class ManagerMqttService:
                     outgoing.topic,
                 )
 
+    def _publish_node_ota_surface(self, node_id: str | None = None) -> None:
+        if self.node_ota_manager is None or self.ha_node_ota is None:
+            return
+        node_ids = (node_id,) if node_id is not None else self.node_ota_manager.list_node_ids()
+        for target_id in node_ids:
+            projection = self.node_ota_manager.project_node(target_id)
+            if projection is None:
+                continue
+            for outgoing in self.ha_node_ota.messages(projection):
+                if not self._publish(outgoing):
+                    _LOGGER.warning(
+                        "Deferred Home Assistant node OTA projection node=%s topic=%s",
+                        target_id,
+                        outgoing.topic,
+                    )
+
+    def _observe_node_ota_telemetry(
+        self,
+        node_id: str,
+        *,
+        fw_version: str | None,
+        ingress_source: str,
+    ) -> None:
+        if self.node_ota_manager is None:
+            return
+        self.node_ota_manager.observe_node_telemetry(
+            node_id,
+            fw_version=fw_version,
+            ingress_source=ingress_source,
+        )
+        self._publish_node_ota_surface(node_id)
+
     def _process_retirement_jobs(self) -> None:
         if self.registration_registry is None:
             return
@@ -280,8 +334,14 @@ class ManagerMqttService:
             ready_for_runtime_cleanup_only=True
         ):
             with self._lifecycle_lock:
+                node_ota_retire = (
+                    self.ha_node_ota.retirement_messages(job.node_id)
+                    if self.ha_node_ota is not None
+                    else ()
+                )
                 messages = (
                     *self.discovery.retirement_messages(job.node_id),
+                    *node_ota_retire,
                     *self.processor.retirement_messages(job.node_id),
                 )
             if not all(
@@ -300,6 +360,10 @@ class ManagerMqttService:
             with self._lifecycle_lock:
                 self.processor.clear_node_state(job.node_id)
                 self.discovery.clear_node_cache(job.node_id)
+                if self.ha_node_ota is not None:
+                    self.ha_node_ota.clear_node_cache(job.node_id)
+                if self.node_ota_manager is not None:
+                    self.node_ota_manager.clear_node_state(job.node_id)
             completed = self.registration_registry.mark_runtime_cleanup_complete(
                 job.retirement_id
             )
@@ -348,6 +412,9 @@ class ManagerMqttService:
             topics.append(
                 t1_homeassistant_ota_control_topic(self.settings.system_id)
             )
+        if self.node_ota_manager is not None:
+            topics.append(node_ota_status_subscription(self.settings.system_id))
+            topics.append(node_ota_ha_control_subscription(self.settings.system_id))
         for topic in topics:
             result, _mid = client.subscribe(topic, qos=1)
             if result != mqtt.MQTT_ERR_SUCCESS:
@@ -355,6 +422,7 @@ class ManagerMqttService:
                 continue
             _LOGGER.info("Subscribed to %s", topic)
         self._publish_ota_surface()
+        self._publish_node_ota_surface()
 
     def _on_disconnect(
         self,
@@ -499,8 +567,104 @@ class ManagerMqttService:
         self._publish_ota_surface()
         return True
 
+    def _on_node_ota_message(self, message: mqtt.MQTTMessage) -> bool:
+        if self.node_ota_manager is None:
+            return False
+
+        try:
+            status_topic = parse_node_ota_status_topic(message.topic)
+        except ValueError:
+            status_topic = None
+        if status_topic is not None:
+            if status_topic.system_id != self.settings.system_id:
+                return True
+            if (
+                self.registration_registry is not None
+                and not self.registration_registry.is_node_id_ingress_allowed(
+                    status_topic.node_id
+                )
+            ):
+                _LOGGER.warning(
+                    "Rejected node OTA status for retired or unassigned node=%s",
+                    status_topic.node_id,
+                )
+                return True
+            payload_bytes = (
+                message.payload
+                if isinstance(message.payload, bytes)
+                else bytes(message.payload)
+            )
+            result = self.node_ota_manager.handle_node_status(
+                status_topic.node_id,
+                payload_bytes,
+            )
+            for outgoing in result.messages:
+                self._publish(outgoing)
+            for affected_node in result.affected_nodes:
+                self._publish_node_ota_surface(affected_node)
+            return True
+
+        try:
+            control_topic = parse_node_ota_ha_control_topic(message.topic)
+        except ValueError:
+            control_topic = None
+        if control_topic is None:
+            return False
+        if control_topic.system_id != self.settings.system_id:
+            return True
+        if bool(getattr(message, "retain", False)):
+            _LOGGER.warning(
+                "Rejected retained Home Assistant node OTA trigger node=%s",
+                control_topic.node_id,
+            )
+            return True
+        qos = getattr(message, "qos", None)
+        if type(qos) is not int or qos != 1:
+            _LOGGER.warning(
+                "Rejected non-QoS1 Home Assistant node OTA trigger node=%s",
+                control_topic.node_id,
+            )
+            return True
+
+        payload_bytes = (
+            message.payload
+            if isinstance(message.payload, bytes)
+            else bytes(message.payload)
+        )
+        try:
+            expected_ver, expected_seq = parse_node_ota_install_payload(payload_bytes)
+        except (UnicodeDecodeError, ValueError) as exc:
+            _LOGGER.warning(
+                "Rejected malformed Home Assistant node OTA trigger node=%s err=%s",
+                control_topic.node_id,
+                exc,
+            )
+            return True
+
+        action = self.node_ota_manager.request_node_upgrade(
+            control_topic.node_id,
+            expected_fw_version=expected_ver,
+            expected_fw_build_seq=expected_seq,
+        )
+        for outgoing in action.messages:
+            self._publish(outgoing)
+        for affected_node in action.affected_nodes:
+            self._publish_node_ota_surface(affected_node)
+        if not action.affected_nodes:
+            self._publish_node_ota_surface(control_topic.node_id)
+        _LOGGER.info(
+            "Processed Home Assistant node OTA request node=%s status=%s job=%s reason=%s",
+            control_topic.node_id,
+            action.status,
+            action.job_id,
+            action.reason,
+        )
+        return True
+
     def _on_message(self, client: mqtt.Client, userdata: Any, message: mqtt.MQTTMessage) -> None:
         if self._on_ota_message(message):
+            return
+        if self._on_node_ota_message(message):
             return
 
         if self.pairing_processor is not None and message.topic.startswith("gh/bootstrap/v1/node/"):
@@ -606,6 +770,12 @@ class ManagerMqttService:
                     canonical_document = outgoing.payload
             if canonical_document is not None:
                 self._publish_discovery(canonical_document)
+                raw_fw = canonical_document.get("fw_version")
+                self._observe_node_ota_telemetry(
+                    str(canonical_document["node_id"]),
+                    fw_version=raw_fw if isinstance(raw_fw, str) else None,
+                    ingress_source="direct",
+                )
             _LOGGER.info("Accepted telemetry node=%s key=%s", result.node_id, result.dedup_key)
             return
 
@@ -617,10 +787,30 @@ class ManagerMqttService:
         if result.node_id:
             self._publish_diagnostic(result.node_id, result.reason or "unknown validation error")
 
+    def _tick_node_ota(self) -> None:
+        if self.node_ota_manager is None:
+            return
+        now_mono = time.monotonic()
+        if (
+            self._last_node_ota_sync_mono == 0.0
+            or now_mono - self._last_node_ota_sync_mono >= self.settings.node_ota_sync_interval_s
+        ):
+            self._last_node_ota_sync_mono = now_mono
+            try:
+                self.node_ota_manager.sync_from_remote()
+                self._publish_node_ota_surface()
+            except Exception as exc:
+                _LOGGER.debug("Node OTA remote sync skipped or failed: %s", exc)
+        expired = self.node_ota_manager.expire_stale_jobs()
+        for outgoing in expired.messages:
+            self._publish(outgoing)
+        for affected_node in expired.affected_nodes:
+            self._publish_node_ota_surface(affected_node)
+
     def run(self) -> None:
         _LOGGER.info(
             "Starting greenhouse-manager system_id=%s broker=%s:%d "
-            "ha_discovery=%s pairing_intake=%s history_replay=%s n3w_runtime=%s",
+            "ha_discovery=%s pairing_intake=%s history_replay=%s n3w_runtime=%s node_ota=%s",
             self.settings.system_id,
             self.settings.mqtt_host,
             self.settings.mqtt_port,
@@ -628,11 +818,14 @@ class ManagerMqttService:
             self.settings.pairing_intake_enabled,
             self.settings.history_replay_enabled,
             self.settings.n3w_runtime_enabled,
+            self.node_ota_manager is not None,
         )
         loop_started = False
         try:
             if self.history_worker is not None:
                 self.history_worker.start()
+            if self.node_ota_server is not None:
+                self.node_ota_server.start()
             self.client.connect(
                 self.settings.mqtt_host,
                 self.settings.mqtt_port,
@@ -660,6 +853,7 @@ class ManagerMqttService:
                 self._process_retirement_jobs()
                 if self.ota_manager is not None:
                     self._publish_ota_surface()
+                self._tick_node_ota()
                 with self._lifecycle_lock:
                     stale_messages = self.processor.stale_messages()
                 for message in stale_messages:
@@ -678,6 +872,12 @@ class ManagerMqttService:
             self.client.disconnect()
             if loop_started:
                 self.client.loop_stop()
+            if self.node_ota_server is not None:
+                with suppress(Exception):
+                    self.node_ota_server.close()
+            if self.node_ota_manager is not None:
+                with suppress(Exception):
+                    self.node_ota_manager.close()
             if self.history_worker is not None:
                 self.history_worker.stop()
             if self.history_store is not None:
