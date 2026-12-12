@@ -170,7 +170,7 @@ jobs:
           name: n3w-t1-manager-ota-candidate-${{ env.SOURCE_HEAD }}
           path: ${{ runner.temp }}/r6-manager-ota/
           if-no-files-found: error
-          retention-days: 30
+          retention-days: ${{ github.event_name == 'pull_request' && 3 || github.event_name == 'push' && 7 || 30 }}
 
       - name: Re-download the Manager OTA verification files
         uses: actions/download-artifact@v4
@@ -351,7 +351,7 @@ jobs:
           name: n3w-t1-fresh-exact-arm64-${{ env.SOURCE_HEAD }}
           path: ${{ runner.temp }}/r6-artifact/
           if-no-files-found: error
-          retention-days: 30
+          retention-days: ${{ github.event_name == 'pull_request' && 3 || github.event_name == 'push' && 7 || 30 }}
           compression-level: 0
 
   verify-uploaded-artifact:
