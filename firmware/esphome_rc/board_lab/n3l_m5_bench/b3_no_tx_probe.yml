@@ -1,0 +1,55 @@
+# ==============================================================================
+# N3-L M5 Bench · B2 / B3 No-Antenna Safe Read-Only Probe
+# ==============================================================================
+# SAFE TO FLASH TODAY WITHOUT AN ANTENNA ATTACHED:
+#   - tx_enabled is hardcoded FALSE (schema + C++ runtime interlock).
+#   - Never enters Mode 0, never transmits RF.
+#   - Boots into Mode 2 (9600 8N1) -> reads EWM22M PID & factory regs 00..06
+#     -> immediately switches to Mode 3 Deep Sleep (PA & RX completely OFF).
+#   - Logs AUX, TPS2116 main-power pin (GPIO0), and battery ADC (GPIO1) over USB.
+# ==============================================================================
+
+esphome:
+  name: n3l-m5-b3-notx
+  friendly_name: N3-L M5 B3 No-TX Safe Probe
+  min_version: 2026.4.3
+
+esp32:
+  board: esp32-c6-devkitm-1
+  variant: ESP32C6
+  flash_size: 8MB
+  framework:
+    type: esp-idf
+
+logger:
+  level: INFO
+  hardware_uart: USB_SERIAL_JTAG
+
+external_components:
+  - source:
+      type: local
+      path: components
+    components:
+      - n3l_ewm22m_bench
+
+n3l_ewm22m_bench:
+  role: no_tx_probe
+  tx_enabled: false
+  antenna_attached_50ohm: false
+  uart_num: 1
+  tx_pin: 19
+  rx_pin: 18
+  m0_pin: 10
+  m1_pin: 11
+  aux_pin: 20
+  power_status_pin: 0
+
+sensor:
+  - platform: adc
+    pin: GPIO1
+    name: "M5 Bench Battery Voltage"
+    id: bench_vbat
+    attenuation: 12db
+    update_interval: 10s
+    filters:
+      - multiply: 2.0

@@ -1,0 +1,58 @@
+# ==============================================================================
+# N3-L M5 Bench · B6 Battery Monitoring Node (Board 2 · Mode 3 Sleep · 433.125 MHz)
+# ==============================================================================
+# WARNING (B1 SAFETY RED LINE):
+#   DO NOT FLASH OR POWER THIS FIRMWARE UNTIL A 50-OHM 433 MHZ IPEX ANTENNA
+#   IS FIRMLY ATTACHED TO THE EWM22M-400T22S MODULE!
+# ==============================================================================
+
+esphome:
+  name: n3l-m5-b6-sens
+  friendly_name: N3-L M5 B6 Battery Sensor Node 433MHz
+  min_version: 2026.4.3
+
+esp32:
+  board: esp32-c6-devkitm-1
+  variant: ESP32C6
+  flash_size: 8MB
+  framework:
+    type: esp-idf
+
+logger:
+  level: INFO
+  hardware_uart: USB_SERIAL_JTAG
+
+external_components:
+  - source:
+      type: local
+      path: components
+    components:
+      - n3l_ewm22m_bench
+
+n3l_ewm22m_bench:
+  role: node_sensor
+  tx_enabled: true
+  antenna_attached_50ohm: true
+  uart_num: 1
+  tx_pin: 19
+  rx_pin: 18
+  m0_pin: 10
+  m1_pin: 11
+  aux_pin: 20
+  power_status_pin: 0
+  local_address: 0x0002
+  peer_address: 0x0001
+  net_id: 0x42
+  channel: 23          # 433.125 MHz
+  tx_power_dbm: 10
+  sample_interval_ms: 60000  # Q-V1.2 60s cadence, Mode 3 sleep immediately after TX
+
+sensor:
+  - platform: adc
+    pin: GPIO1
+    name: "M5 Bench Battery Voltage"
+    id: bench_vbat
+    attenuation: 12db
+    update_interval: 60s
+    filters:
+      - multiply: 2.0
