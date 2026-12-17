@@ -40,3 +40,13 @@ esphome run firmware/esphome_rc/board_lab/n3l_m5_bench/b3_no_tx_probe.yml
   esphome run firmware/esphome_rc/board_lab/n3l_m5_bench/b6_node_sensor_433.yml
   ```
   - 配合万用表电流/电压档实测整机休眠与发送态电流及 48～72 h 电池电压曲线。
+
+## 阶段三：三板双网关主备接替（M5-04 · 控制 ≤ 30 s / 监测 ≤ 120 s）
+
+确认 **3 块板均已拧紧 433 MHz 50 Ω IPEX 天线** 后：
+- **Board 1（主网关 `0x0001`）**：`b4_gateway_433.yml`
+- **Board 2（备网关 `0x0003`，`standby_gateway: true`，主网关在线时严格静默零发包）**：`b4_gateway_backup_433.yml`
+- **Board 3（市电控制节点 `0x0002`，主 `0x0001` / 备 `0x0003`）**：`b4_node_control_433.yml`（测完 ≤ 30 s 控制切备后，可刷 `b6_node_sensor_433.yml` 测 ≤ 120 s 监测切备）
+
+观察流程：三板上电稳定后（备网关打印 `STANDBY (silent)`），直接**拔掉主网关 Board 1 电源** → 控制节点在 ~18 s 内自动打印 `NODE SWITCH active_gw 0x0001 -> 0x0003` → 备网关立刻 `ACTIVATED by handover` 并在 ≤ 30 s 内确认首条新控制命令 `EXEC_OK` + 验证跨网关防重放 `REPLAY_GUARD_OK`。
+

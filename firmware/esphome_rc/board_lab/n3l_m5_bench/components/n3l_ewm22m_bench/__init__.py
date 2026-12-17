@@ -25,6 +25,10 @@ CONF_CHANNEL = "channel"
 CONF_TX_POWER_DBM = "tx_power_dbm"
 CONF_SAMPLE_INTERVAL_MS = "sample_interval_ms"
 CONF_CONTROL_INTERVAL_MS = "control_interval_ms"
+CONF_BACKUP_PEER_ADDRESS = "backup_peer_address"
+CONF_STANDBY_GATEWAY = "standby_gateway"
+CONF_PROBE_INTERVAL_MS = "probe_interval_ms"
+CONF_FAILOVER_TIMEOUT_MS = "failover_timeout_ms"
 
 ns = cg.esphome_ns.namespace("n3l_ewm22m_bench")
 N3lEwm22mBench = ns.class_("N3lEwm22mBench", cg.Component)
@@ -59,6 +63,10 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_POWER_STATUS_PIN, default=0): cv.int_range(min=0, max=30),
             cv.Optional(CONF_LOCAL_ADDRESS, default=0x0001): cv.int_range(min=0, max=0xFFFF),
             cv.Optional(CONF_PEER_ADDRESS, default=0x0002): cv.int_range(min=0, max=0xFFFF),
+            cv.Optional(CONF_BACKUP_PEER_ADDRESS, default=0x0000): cv.int_range(
+                min=0, max=0xFFFF
+            ),
+            cv.Optional(CONF_STANDBY_GATEWAY, default=False): cv.boolean,
             cv.Optional(CONF_NET_ID, default=0x42): cv.int_range(min=0, max=0xFF),
             cv.Optional(CONF_CHANNEL, default=23): cv.int_range(min=0, max=83),
             cv.Optional(CONF_TX_POWER_DBM, default=10): cv.one_of(10, 13, 17, 22, int=True),
@@ -67,6 +75,12 @@ CONFIG_SCHEMA = cv.All(
             ),
             cv.Optional(CONF_CONTROL_INTERVAL_MS, default=15000): cv.int_range(
                 min=5000, max=300000
+            ),
+            cv.Optional(CONF_PROBE_INTERVAL_MS, default=8000): cv.int_range(
+                min=3000, max=120000
+            ),
+            cv.Optional(CONF_FAILOVER_TIMEOUT_MS, default=18000): cv.int_range(
+                min=6000, max=180000
             ),
         }
     ).extend(cv.COMPONENT_SCHEMA),
@@ -102,4 +116,10 @@ async def to_code(config: dict) -> None:
     cg.add(var.set_intervals(
         config[CONF_SAMPLE_INTERVAL_MS],
         config[CONF_CONTROL_INTERVAL_MS],
+    ))
+    cg.add(var.set_failover_params(
+        config[CONF_BACKUP_PEER_ADDRESS],
+        config[CONF_STANDBY_GATEWAY],
+        config[CONF_PROBE_INTERVAL_MS],
+        config[CONF_FAILOVER_TIMEOUT_MS],
     ))

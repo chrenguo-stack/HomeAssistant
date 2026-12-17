@@ -42,7 +42,10 @@ n3l_ewm22m_bench:
   power_status_pin: 0
   local_address: 0x0002
   peer_address: 0x0001
+  backup_peer_address: 0x0003
   net_id: 0x42
   channel: 23          # 433.125 MHz
   tx_power_dbm: 10     # Lowest close-range bench power
   sample_interval_ms: 10000
+  probe_interval_ms: 8000
+  failover_timeout_ms: 18000  # Guarantees <= 30s control failover after primary GW loss

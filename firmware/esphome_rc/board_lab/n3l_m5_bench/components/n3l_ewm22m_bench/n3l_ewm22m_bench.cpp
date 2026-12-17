@@ -293,6 +293,11 @@ void N3lEwm22mBench::setup() {
              static_cast<unsigned>(net_id_), static_cast<unsigned>(channel_),
              410.125f + channel_, power_dbm_);
 
+    active_peer_addr_ = peer_addr_;
+    gw_active_ = !standby_gateway_;
+    last_active_gw_rx_ms_ = port_->now_ms();
+    last_probe_ms_ = port_->now_ms();
+
     const Mode run_mode = (role_ == "node_sensor") ? Mode::sleep_3 : Mode::normal_0;
     res = driver_->set_mode(run_mode);
     if (res != EwmResult::ok) {
@@ -300,11 +305,15 @@ void N3lEwm22mBench::setup() {
         return;
     }
     ready_ = true;
-    ESP_LOGI(TAG, "[M5-B4] READY: role=%s mode=%s",
-             role_.c_str(), run_mode == Mode::normal_0 ? "MODE_0_CONTINUOUS" : "MODE_3_SLEEP");
+    ESP_LOGI(TAG, "[M5-B4] READY: role=%s addr=0x%04X active_peer=0x%04X backup_peer=0x%04X standby=%s mode=%s",
+             role_.c_str(), static_cast<unsigned>(local_addr_),
+             static_cast<unsigned>(active_peer_addr_), static_cast<unsigned>(backup_peer_addr_),
+             standby_gateway_ ? "true" : "false",
+             run_mode == Mode::normal_0 ? "MODE_0_CONTINUOUS" : "MODE_3_SLEEP");
 }
 
-bool N3lEwm22mBench::send_signed_frame(char type, const std::uint8_t* payload, std::size_t len) {
+bool N3lEwm22mBench::send_signed_frame_to(std::uint16_t target_addr, char type,
+                                          const std::uint8_t* payload, std::size_t len) {
     if (!ready_ || !driver_ || len > 180) return false;
     std::uint8_t buf[4 + 180 + 16]{};
     buf[0] = 'N';
@@ -314,19 +323,53 @@ bool N3lEwm22mBench::send_signed_frame(char type, const std::uint8_t* payload, s
     if (len > 0) std::memcpy(buf + 4, payload, len);
     if (!compute_tag(buf, 4 + len, buf + 4 + len)) return false;
 
-    const auto r = driver_->send_fixed(peer_addr_, channel_, buf, 4 + len + 16);
+    const auto r = driver_->send_fixed(target_addr, channel_, buf, 4 + len + 16);
     if (r != EwmResult::ok) {
-        ESP_LOGW(TAG, "send_fixed(%c) failed: %s", type, result_str(r));
+        ESP_LOGW(TAG, "send_fixed(%c -> 0x%04X) failed: %s",
+                 type, static_cast<unsigned>(target_addr), result_str(r));
         return false;
     }
     return true;
 }
 
+bool N3lEwm22mBench::send_signed_frame(char type, const std::uint8_t* payload, std::size_t len) {
+    return send_signed_frame_to(active_peer_addr_, type, payload, len);
+}
+
 void N3lEwm22mBench::send_boot_notice() {
-    std::uint8_t p[4]{};
+    std::uint8_t p[8]{};
     put_be32(p, boot_id_);
+    put_be32(p + 4, nvs_cmd_high_water_);
     if (send_signed_frame('R', p, sizeof(p))) {
-        ESP_LOGI(TAG, "[M5-B5] TX boot notice: boot_id=%" PRIu32 " (clock_synced=false)", boot_id_);
+        ESP_LOGI(TAG, "[M5-B5] TX boot notice -> gw=0x%04X boot_id=%" PRIu32 " nvs_hw=%" PRIu32 " (clock_synced=false)",
+                 static_cast<unsigned>(active_peer_addr_), boot_id_, nvs_cmd_high_water_);
+    }
+}
+
+void N3lEwm22mBench::send_probe(std::uint16_t target_addr) {
+    ++probe_seq_;
+    std::uint8_t p[8]{};
+    put_be32(p, boot_id_);
+    put_be32(p + 4, probe_seq_);
+    if (send_signed_frame_to(target_addr, 'P', p, sizeof(p))) {
+        ESP_LOGI(TAG, "[M5-FAILOVER] TX probe -> gw=0x%04X seq=%" PRIu32,
+                 static_cast<unsigned>(target_addr), probe_seq_);
+    }
+}
+
+void N3lEwm22mBench::send_handover(std::uint16_t target_addr) {
+    const std::uint64_t mono_s = port_->now_ms() / 1000ULL;
+    const std::uint64_t est_s = clock_synced_
+        ? (clock_anchor_unix_s_ + (mono_s - clock_anchor_mono_s_))
+        : 0ULL;
+    std::uint8_t p[20]{};
+    put_be32(p, boot_id_);
+    put_be32(p + 4, nvs_cmd_high_water_);
+    put_be32(p + 8, failover_seq_);
+    put_be64(p + 12, est_s);
+    if (send_signed_frame_to(target_addr, 'H', p, sizeof(p))) {
+        ESP_LOGI(TAG, "[M5-FAILOVER] TX handover -> gw=0x%04X boot=%" PRIu32 " nvs_hw=%" PRIu32 " failover_seq=%" PRIu32,
+                 static_cast<unsigned>(target_addr), boot_id_, nvs_cmd_high_water_, failover_seq_);
     }
 }
 
@@ -341,35 +384,47 @@ void N3lEwm22mBench::send_sample() {
     put_be32(p + 4, sample_seq_);
     put_be32(p + 8, static_cast<std::uint32_t>(port_->now_ms() / 1000ULL));
     p[12] = gpio_get_level(static_cast<gpio_num_t>(pwr_st_pin_)) ? 1 : 0;
-    const bool ok = send_signed_frame('S', p, sizeof(p));
+    bool ok = send_signed_frame('S', p, sizeof(p));
+
     if (sleep_after) {
-        driver_->set_mode(Mode::sleep_3);
-        ESP_LOGI(TAG, "[M5-B6] TX sample boot=%" PRIu32 " seq=%" PRIu32 " ok=%d -> back to MODE_3_SLEEP",
-                 boot_id_, sample_seq_, ok ? 1 : 0);
+        if (backup_peer_addr_ != 0) {
+            probe_pong_seen_ = false;
+            send_probe(active_peer_addr_);
+            sensor_wait_state_ = 1;
+            sensor_wait_deadline_ms_ = port_->now_ms() + 2500ULL;
+            ESP_LOGI(TAG, "[M5-B6] TX sample -> gw=0x%04X boot=%" PRIu32 " seq=%" PRIu32 " ok=%d (listening <=2.5s for probe pong)",
+                     static_cast<unsigned>(active_peer_addr_), boot_id_, sample_seq_, ok ? 1 : 0);
+        } else {
+            driver_->set_mode(Mode::sleep_3);
+            ESP_LOGI(TAG, "[M5-B6] TX sample -> gw=0x%04X boot=%" PRIu32 " seq=%" PRIu32 " ok=%d -> back to MODE_3_SLEEP",
+                     static_cast<unsigned>(active_peer_addr_), boot_id_, sample_seq_, ok ? 1 : 0);
+        }
     } else {
-        ESP_LOGI(TAG, "[M5-B4] TX sample boot=%" PRIu32 " seq=%" PRIu32 " ok=%d (MODE_0)",
-                 boot_id_, sample_seq_, ok ? 1 : 0);
+        ESP_LOGI(TAG, "[M5-B4] TX sample -> gw=0x%04X boot=%" PRIu32 " seq=%" PRIu32 " ok=%d (MODE_0)",
+                 static_cast<unsigned>(active_peer_addr_), boot_id_, sample_seq_, ok ? 1 : 0);
     }
 }
 
 void N3lEwm22mBench::send_time_sync(std::uint32_t target_boot) {
     ++sync_seq_;
-    const std::uint64_t unix_s = kBenchEpochBaseS + (port_->now_ms() / 1000ULL);
+    const std::uint32_t wire_sync_seq = (static_cast<std::uint32_t>(local_addr_) << 16u) | (sync_seq_ & 0xFFFFu);
+    const std::uint64_t unix_s = gw_epoch_base_s_ + (port_->now_ms() / 1000ULL);
     std::uint8_t p[18]{};
     put_be32(p, target_boot);
-    put_be32(p + 4, sync_seq_);
+    put_be32(p + 4, wire_sync_seq);
     put_be64(p + 8, unix_s);
     p[16] = 0;
     p[17] = 1; // error_bound = 1 s
     if (send_signed_frame('T', p, sizeof(p))) {
         gw_last_ts1_tx_ms_ = port_->now_ms();
-        ESP_LOGI(TAG, "[M5-B5] GW TX TS1 sync: target_boot=%" PRIu32 " sync_seq=%" PRIu32 " unix_s=%llu err=1s",
-                 target_boot, sync_seq_, static_cast<unsigned long long>(unix_s));
+        ESP_LOGI(TAG, "[M5-B5] GW 0x%04X TX TS1 sync: target_boot=%" PRIu32 " sync_seq=%" PRIu32 " unix_s=%llu err=1s",
+                 static_cast<unsigned>(local_addr_), target_boot, wire_sync_seq,
+                 static_cast<unsigned long long>(unix_s));
     }
 }
 
 void N3lEwm22mBench::send_control_cmd(std::uint32_t cmd_id, bool is_duplicate_probe) {
-    const std::uint64_t now_s = kBenchEpochBaseS + (port_->now_ms() / 1000ULL);
+    const std::uint64_t now_s = gw_epoch_base_s_ + (port_->now_ms() / 1000ULL);
     std::uint8_t p[20]{};
     put_be32(p, cmd_id);
     put_be64(p + 4, now_s - 2);
@@ -379,8 +434,8 @@ void N3lEwm22mBench::send_control_cmd(std::uint32_t cmd_id, bool is_duplicate_pr
         gw_pending_cmd_sent_ms_ = port_->now_ms();
         gw_pending_cmd_acked_ = false;
         if (!is_duplicate_probe) ++gw_cmd_sent_;
-        ESP_LOGI(TAG, "[M5-B4/B5] GW TX CMD id=%" PRIu32 " dup_probe=%d",
-                 cmd_id, is_duplicate_probe ? 1 : 0);
+        ESP_LOGI(TAG, "[M5-B4/B5] GW 0x%04X TX CMD id=%" PRIu32 " dup_probe=%d",
+                 static_cast<unsigned>(local_addr_), cmd_id, is_duplicate_probe ? 1 : 0);
     }
 }
 
@@ -391,8 +446,9 @@ void N3lEwm22mBench::print_rtt_summary() {
     const auto p50 = s[(s.size() * 50 + 99) / 100 - 1];
     const auto p95 = s[(s.size() * 95 + 99) / 100 - 1];
     const auto p99 = s[(s.size() * 99 + 99) / 100 - 1];
-    ESP_LOGI(TAG, "[M5-B4] CTRL STATS: confirmed=%" PRIu32 "/%" PRIu32 " unsynced_nacks=%" PRIu32 " P50=%" PRIu32 "ms P95=%" PRIu32 "ms P99=%" PRIu32 "ms Max=%" PRIu32 "ms",
-             gw_cmd_confirmed_, gw_cmd_sent_, gw_unsynced_nacks_, p50, p95, p99, s.back());
+    ESP_LOGI(TAG, "[M5-B4] GW 0x%04X CTRL STATS: confirmed=%" PRIu32 "/%" PRIu32 " unsynced_nacks=%" PRIu32 " P50=%" PRIu32 "ms P95=%" PRIu32 "ms P99=%" PRIu32 "ms Max=%" PRIu32 "ms",
+             static_cast<unsigned>(local_addr_), gw_cmd_confirmed_, gw_cmd_sent_,
+             gw_unsynced_nacks_, p50, p95, p99, s.back());
 }
 
 void N3lEwm22mBench::poll_rx() {
@@ -435,10 +491,15 @@ void N3lEwm22mBench::handle_frame(char type, const std::uint8_t* p, std::size_t 
             const std::uint32_t seq = get_be32(p + 4);
             const std::uint32_t up = get_be32(p + 8);
             const std::uint8_t pwr = p[12];
+            if (!gw_active_) {
+                gw_active_ = true;
+                ESP_LOGI(TAG, "[M5-FAILOVER] GW 0x%04X ACTIVATED by sensor sample boot=%" PRIu32 " seq=%" PRIu32,
+                         static_cast<unsigned>(local_addr_), b, seq);
+            }
             if (b < gw_last_node_boot_ || (b == gw_last_node_boot_ && seq <= gw_last_sample_seq_)) {
                 ++gw_stale_rejected_;
-                ESP_LOGW(TAG, "[M5-B4] GW REJECT stale/dup sample boot=%" PRIu32 " seq=%" PRIu32 " (stale_rej=%" PRIu32 ")",
-                         b, seq, gw_stale_rejected_);
+                ESP_LOGW(TAG, "[M5-B4] GW 0x%04X REJECT stale/dup sample boot=%" PRIu32 " seq=%" PRIu32 " (stale_rej=%" PRIu32 ")",
+                         static_cast<unsigned>(local_addr_), b, seq, gw_stale_rejected_);
                 return;
             }
             if (b != gw_last_node_boot_ || gw_samples_first_seq_ == 0) {
@@ -450,20 +511,68 @@ void N3lEwm22mBench::handle_frame(char type, const std::uint8_t* p, std::size_t 
             ++gw_samples_ok_;
             const std::uint32_t span = (seq >= gw_samples_first_seq_) ? (seq - gw_samples_first_seq_ + 1) : 1;
             const float pct = 100.0f * static_cast<float>(gw_samples_ok_) / static_cast<float>(span);
-            ESP_LOGI(TAG, "[M5-B4] GW RX sample boot=%" PRIu32 " seq=%" PRIu32 " up=%" PRIu32 "s pwr=%u delivery=%" PRIu32 "/%" PRIu32 " (%.2f%%)",
-                     b, seq, up, static_cast<unsigned>(pwr), gw_samples_ok_, span, pct);
-        } else if (type == 'R' && len == 4) {
+            ESP_LOGI(TAG, "[M5-B4] GW 0x%04X RX sample boot=%" PRIu32 " seq=%" PRIu32 " up=%" PRIu32 "s pwr=%u delivery=%" PRIu32 "/%" PRIu32 " (%.2f%%)",
+                     static_cast<unsigned>(local_addr_), b, seq, up,
+                     static_cast<unsigned>(pwr), gw_samples_ok_, span, pct);
+        } else if (type == 'P' && len == 8) {
             const std::uint32_t node_boot = get_be32(p);
+            const std::uint32_t pseq = get_be32(p + 4);
+            if (!gw_active_) {
+                gw_active_ = true;
+                ESP_LOGI(TAG, "[M5-FAILOVER] GW 0x%04X ACTIVATED by probe boot=%" PRIu32 " seq=%" PRIu32,
+                         static_cast<unsigned>(local_addr_), node_boot, pseq);
+            }
+            if (gw_last_node_boot_ == 0) gw_last_node_boot_ = node_boot;
+            std::uint8_t pong[8]{};
+            pong[0] = static_cast<std::uint8_t>((local_addr_ >> 8u) & 0xFFu);
+            pong[1] = static_cast<std::uint8_t>(local_addr_ & 0xFFu);
+            put_be32(pong + 4, pseq);
+            send_signed_frame('Q', pong, sizeof(pong));
+            ESP_LOGI(TAG, "[M5-FAILOVER] GW 0x%04X TX pong seq=%" PRIu32,
+                     static_cast<unsigned>(local_addr_), pseq);
+        } else if (type == 'H' && len == 20) {
+            const std::uint32_t node_boot = get_be32(p);
+            const std::uint32_t inherited_hw = get_be32(p + 4);
+            const std::uint32_t fseq = get_be32(p + 8);
+            const std::uint64_t node_est_s = get_be64(p + 12);
+            gw_active_ = true;
+            gw_last_node_boot_ = node_boot;
+            gw_samples_first_seq_ = 0;
+            gw_samples_ok_ = 0;
+            if (next_cmd_id_ <= inherited_hw) next_cmd_id_ = inherited_hw + 1u;
+            if (inherited_hw > 0) gw_pending_replay_probe_id_ = inherited_hw;
+            if (node_est_s > 0) {
+                const std::uint64_t up_s = port_->now_ms() / 1000ULL;
+                gw_epoch_base_s_ = (node_est_s > up_s) ? (node_est_s - up_s) : kBenchEpochBaseS;
+            }
+            ESP_LOGI(TAG, "[M5-FAILOVER] GW 0x%04X ACTIVATED by handover boot=%" PRIu32 " failover_seq=%" PRIu32 " inherited_hw=%" PRIu32 " next_cmd=%" PRIu32,
+                     static_cast<unsigned>(local_addr_), node_boot, fseq, inherited_hw, next_cmd_id_);
+            // Acknowledge handover with pong, align/send TS1 if node unsynced, then issue immediate first command.
+            std::uint8_t pong[8]{};
+            pong[0] = static_cast<std::uint8_t>((local_addr_ >> 8u) & 0xFFu);
+            pong[1] = static_cast<std::uint8_t>(local_addr_ & 0xFFu);
+            put_be32(pong + 4, fseq);
+            send_signed_frame('Q', pong, sizeof(pong));
+            port_->sleep_ms(300);
+            if (node_est_s == 0) {
+                send_time_sync(node_boot);
+                port_->sleep_ms(500);
+            }
+            last_control_ms_ = port_->now_ms();
+            send_control_cmd(next_cmd_id_++, false);
+        } else if (type == 'R' && (len == 4 || len == 8)) {
+            const std::uint32_t node_boot = get_be32(p);
+            const std::uint32_t node_hw = (len == 8) ? get_be32(p + 4) : 0u;
             const bool is_new_boot = (node_boot != gw_last_node_boot_);
-            ESP_LOGI(TAG, "[M5-B5] GW RX node boot notice boot_id=%" PRIu32 " (new=%d)",
-                     node_boot, is_new_boot ? 1 : 0);
+            gw_active_ = true;
+            if (next_cmd_id_ <= node_hw) next_cmd_id_ = node_hw + 1u;
+            ESP_LOGI(TAG, "[M5-B5] GW 0x%04X RX node boot notice boot_id=%" PRIu32 " node_hw=%" PRIu32 " (new=%d)",
+                     static_cast<unsigned>(local_addr_), node_boot, node_hw, is_new_boot ? 1 : 0);
             if (is_new_boot) {
                 gw_last_node_boot_ = node_boot;
                 gw_last_sample_seq_ = 0;
                 gw_samples_first_seq_ = 0;
                 gw_samples_ok_ = 0;
-                // First send a pre-sync control command to prove fail-closed CLOCK_UNSYNCED rejection,
-                // then send authenticated TS1 time sync after half-duplex turnaround margin.
                 gw_sent_pre_sync_probe_ = true;
                 send_control_cmd(next_cmd_id_++, true);
                 port_->sleep_ms(1000);
@@ -479,16 +588,16 @@ void N3lEwm22mBench::handle_frame(char type, const std::uint8_t* p, std::size_t 
                 if (status == 0) {
                     ++gw_cmd_confirmed_;
                     gw_rtts_ms_.push_back(rtt);
-                    ESP_LOGI(TAG, "[M5-B4] GW RX ACK id=%" PRIu32 " EXEC_OK effects=%" PRIu32 " rtt=%" PRIu32 "ms",
-                             cid, eff, rtt);
-                    if (gw_cmd_confirmed_ % 5 == 0) print_rtt_summary();
+                    ESP_LOGI(TAG, "[M5-B4] GW 0x%04X RX ACK id=%" PRIu32 " EXEC_OK effects=%" PRIu32 " rtt=%" PRIu32 "ms",
+                             static_cast<unsigned>(local_addr_), cid, eff, rtt);
+                    if (gw_cmd_confirmed_ == 1 || gw_cmd_confirmed_ % 5 == 0) print_rtt_summary();
                 } else if (status == 1) {
-                    ESP_LOGI(TAG, "[M5-B5] GW RX ACK id=%" PRIu32 " REPLAY_GUARD_OK effects=%" PRIu32 " (zero repeat!)",
-                             cid, eff);
+                    ESP_LOGI(TAG, "[M5-B5] GW 0x%04X RX ACK id=%" PRIu32 " REPLAY_GUARD_OK effects=%" PRIu32 " (zero repeat!)",
+                             static_cast<unsigned>(local_addr_), cid, eff);
                 } else {
                     ++gw_unsynced_nacks_;
-                    ESP_LOGI(TAG, "[M5-B5] GW RX NACK id=%" PRIu32 " REJECT_CLOCK_UNSYNCED effects=%" PRIu32 " (fail-closed PASS!)",
-                             cid, eff);
+                    ESP_LOGI(TAG, "[M5-B5] GW 0x%04X RX NACK id=%" PRIu32 " REJECT_CLOCK_UNSYNCED effects=%" PRIu32 " (fail-closed PASS!)",
+                             static_cast<unsigned>(local_addr_), cid, eff);
                     const std::uint64_t now = port_->now_ms();
                     if (gw_last_node_boot_ != 0 &&
                         (gw_last_ts1_tx_ms_ == 0 || now - gw_last_ts1_tx_ms_ >= 3000ULL)) {
@@ -498,8 +607,18 @@ void N3lEwm22mBench::handle_frame(char type, const std::uint8_t* p, std::size_t 
                 }
             }
         }
-    } else if (role_ == "node_control") {
-        if (type == 'T' && len == 18) {
+    } else if (role_ == "node_control" || role_ == "node_sensor") {
+        if (type == 'Q' && len == 8) {
+            const std::uint16_t from_gw = static_cast<std::uint16_t>((std::uint16_t(p[0]) << 8u) | p[1]);
+            const std::uint32_t pseq = get_be32(p + 4);
+            if (from_gw == active_peer_addr_) {
+                last_active_gw_rx_ms_ = port_->now_ms();
+                probe_pong_seen_ = true;
+                ESP_LOGI(TAG, "[M5-FAILOVER] NODE RX pong from active_gw=0x%04X seq=%" PRIu32,
+                         static_cast<unsigned>(from_gw), pseq);
+            }
+        } else if (role_ == "node_control" && type == 'T' && len == 18) {
+            last_active_gw_rx_ms_ = port_->now_ms();
             const std::uint32_t tb = get_be32(p);
             const std::uint32_t sseq = get_be32(p + 4);
             const std::uint64_t ux = get_be64(p + 8);
@@ -514,7 +633,8 @@ void N3lEwm22mBench::handle_frame(char type, const std::uint8_t* p, std::size_t 
             clock_synced_ = true;
             ESP_LOGI(TAG, "[M5-B5] NODE TS1 SYNC OK boot=%" PRIu32 " seq=%" PRIu32 " unix_s=%llu",
                      boot_id_, sseq, static_cast<unsigned long long>(ux));
-        } else if (type == 'C' && len == 20) {
+        } else if (role_ == "node_control" && type == 'C' && len == 20) {
+            last_active_gw_rx_ms_ = port_->now_ms();
             const std::uint32_t cid = get_be32(p);
             const std::uint64_t issued_s = get_be64(p + 4);
             const std::uint64_t expires_s = get_be64(p + 12);
@@ -577,8 +697,10 @@ void N3lEwm22mBench::loop() {
 
     if (!boot_summary_printed_ && now >= 5000ULL) {
         boot_summary_printed_ = true;
-        ESP_LOGI(TAG, "[M5-BOOT-SUMMARY] role=%s boot_id=%" PRIu32 " nvs_cmd_hw=%" PRIu32 " tx_enabled=%s",
-                 role_.c_str(), boot_id_, nvs_cmd_high_water_,
+        ESP_LOGI(TAG, "[M5-BOOT-SUMMARY] role=%s addr=0x%04X active_peer=0x%04X backup_peer=0x%04X standby=%s boot_id=%" PRIu32 " nvs_cmd_hw=%" PRIu32 " tx_enabled=%s",
+                 role_.c_str(), static_cast<unsigned>(local_addr_),
+                 static_cast<unsigned>(active_peer_addr_), static_cast<unsigned>(backup_peer_addr_),
+                 standby_gateway_ ? "true" : "false", boot_id_, nvs_cmd_high_water_,
                  (tx_enabled_ && role_ != "no_tx_probe") ? "true" : "false");
         ESP_LOGI(TAG, "[M5-B3] PID: %02X %02X %02X %02X %02X %02X %02X | Raw 00..06: %02X %02X %02X %02X %02X %02X %02X",
                  cached_pid_[0], cached_pid_[1], cached_pid_[2], cached_pid_[3],
@@ -597,40 +719,118 @@ void N3lEwm22mBench::loop() {
     }
 
     poll_rx();
+    const std::uint64_t now2 = port_->now_ms();
 
     if (role_ == "no_tx_probe") {
-        if (now - last_heartbeat_ms_ >= 10000ULL) {
-            last_heartbeat_ms_ = now;
+        if (now2 - last_heartbeat_ms_ >= 10000ULL) {
+            last_heartbeat_ms_ = now2;
             ESP_LOGI(TAG, "[M5-B2/B3] heartbeat mode=SLEEP_3 aux=%d tps2116_main_pwr=%d uptime_s=%llu tx_blocked=true",
                      port_->read_aux() ? 1 : 0,
                      gpio_get_level(static_cast<gpio_num_t>(pwr_st_pin_)) ? 1 : 0,
-                     static_cast<unsigned long long>(now / 1000ULL));
+                     static_cast<unsigned long long>(now2 / 1000ULL));
         }
         return;
     }
 
-    if (role_ == "node_control" && !clock_synced_ && now >= 5500ULL) {
-        if (last_boot_notice_ms_ == 0 || now - last_boot_notice_ms_ >= 10000ULL) {
-            last_boot_notice_ms_ = now;
-            send_boot_notice();
+    if (role_ == "node_control") {
+        if (!clock_synced_ && now2 >= 5500ULL) {
+            if (last_boot_notice_ms_ == 0 || now2 - last_boot_notice_ms_ >= 10000ULL) {
+                last_boot_notice_ms_ = now2;
+                send_boot_notice();
+            }
+        }
+        // Mains control node dual-gateway health probe & <= 30s failover.
+        if (backup_peer_addr_ != 0 && now2 >= 6000ULL) {
+            const std::uint64_t silence_ms =
+                (now2 > last_active_gw_rx_ms_) ? (now2 - last_active_gw_rx_ms_) : 0ULL;
+            if (silence_ms >= failover_timeout_ms_) {
+                const std::uint16_t old_gw = active_peer_addr_;
+                active_peer_addr_ = (active_peer_addr_ == peer_addr_) ? backup_peer_addr_ : peer_addr_;
+                ++failover_seq_;
+                last_active_gw_rx_ms_ = now2;
+                last_probe_ms_ = now2;
+                ESP_LOGW(TAG, "[M5-FAILOVER] NODE SWITCH active_gw 0x%04X -> 0x%04X (silence=%llums, failover_seq=%" PRIu32 ")",
+                         static_cast<unsigned>(old_gw), static_cast<unsigned>(active_peer_addr_),
+                         static_cast<unsigned long long>(silence_ms), failover_seq_);
+                send_handover(active_peer_addr_);
+            } else if (silence_ms >= probe_interval_ms_ &&
+                       now2 >= last_probe_ms_ && now2 - last_probe_ms_ >= probe_interval_ms_) {
+                last_probe_ms_ = now2;
+                send_probe(active_peer_addr_);
+            }
         }
     }
 
+    if (role_ == "node_sensor" && sensor_wait_state_ != 0) {
+        if (probe_pong_seen_) {
+            if (sensor_wait_state_ == 2) {
+                // Backup gateway confirmed alive: send fresh post-failover sample immediately.
+                ++sample_seq_;
+                std::uint8_t p[13]{};
+                put_be32(p, boot_id_);
+                put_be32(p + 4, sample_seq_);
+                put_be32(p + 8, static_cast<std::uint32_t>(now2 / 1000ULL));
+                p[12] = gpio_get_level(static_cast<gpio_num_t>(pwr_st_pin_)) ? 1 : 0;
+                const bool ok = send_signed_frame('S', p, sizeof(p));
+                ESP_LOGI(TAG, "[M5-FAILOVER] SENSOR post-failover sample -> gw=0x%04X seq=%" PRIu32 " ok=%d",
+                         static_cast<unsigned>(active_peer_addr_), sample_seq_, ok ? 1 : 0);
+            }
+            sensor_wait_state_ = 0;
+            driver_->set_mode(Mode::sleep_3);
+            ESP_LOGI(TAG, "[M5-B6] Probe OK -> back to MODE_3_SLEEP (active_gw=0x%04X)",
+                     static_cast<unsigned>(active_peer_addr_));
+            return;
+        }
+        if (now2 >= sensor_wait_deadline_ms_) {
+            if (sensor_wait_state_ == 1) {
+                const std::uint16_t old_gw = active_peer_addr_;
+                active_peer_addr_ = (active_peer_addr_ == peer_addr_) ? backup_peer_addr_ : peer_addr_;
+                ++failover_seq_;
+                ESP_LOGW(TAG, "[M5-FAILOVER] SENSOR SWITCH active_gw 0x%04X -> 0x%04X (probe_timeout, failover_seq=%" PRIu32 ")",
+                         static_cast<unsigned>(old_gw), static_cast<unsigned>(active_peer_addr_), failover_seq_);
+                probe_pong_seen_ = false;
+                send_probe(active_peer_addr_);
+                sensor_wait_state_ = 2;
+                sensor_wait_deadline_ms_ = now2 + 2500ULL;
+            } else {
+                sensor_wait_state_ = 0;
+                driver_->set_mode(Mode::sleep_3);
+                ESP_LOGW(TAG, "[M5-FAILOVER] SENSOR backup probe timeout -> back to MODE_3_SLEEP");
+            }
+        }
+        return;
+    }
+
     if (role_ == "node_control" || role_ == "node_sensor") {
-        if (now - last_sample_ms_ >= sample_interval_ms_) {
-            last_sample_ms_ = now;
+        if (now2 >= last_sample_ms_ && now2 - last_sample_ms_ >= sample_interval_ms_) {
+            last_sample_ms_ = now2;
             send_sample();
         }
     } else if (role_ == "gateway") {
-        if (gw_last_node_boot_ != 0 && now - last_control_ms_ >= control_interval_ms_) {
-            last_control_ms_ = now;
-            const std::uint32_t prev_id = next_cmd_id_ - 1u;
-            // Every 5th command, replay prev_id once to prove zero duplicate execution on node.
-            if (gw_cmd_sent_ > 1 && (gw_cmd_sent_ % 5 == 0) && gw_last_dup_id_ != prev_id) {
-                gw_last_dup_id_ = prev_id;
-                send_control_cmd(prev_id, true);
+        if (!gw_active_) {
+            if (now2 >= last_heartbeat_ms_ && now2 - last_heartbeat_ms_ >= 15000ULL) {
+                last_heartbeat_ms_ = now2;
+                ESP_LOGI(TAG, "[M5-FAILOVER] GW 0x%04X STANDBY (silent, waiting for failover handover/probe, uptime_s=%llu)",
+                         static_cast<unsigned>(local_addr_),
+                         static_cast<unsigned long long>(now2 / 1000ULL));
+            }
+            return;
+        }
+        if (gw_last_node_boot_ != 0 && now2 >= last_control_ms_ && now2 - last_control_ms_ >= control_interval_ms_) {
+            last_control_ms_ = now2;
+            if (gw_pending_replay_probe_id_ != 0) {
+                const std::uint32_t replay_id = gw_pending_replay_probe_id_;
+                gw_pending_replay_probe_id_ = 0;
+                send_control_cmd(replay_id, true);
             } else {
-                send_control_cmd(next_cmd_id_++, false);
+                const std::uint32_t prev_id = next_cmd_id_ - 1u;
+                // Every 5th command, replay prev_id once to prove zero duplicate execution on node.
+                if (gw_cmd_sent_ > 1 && (gw_cmd_sent_ % 5 == 0) && gw_last_dup_id_ != prev_id) {
+                    gw_last_dup_id_ = prev_id;
+                    send_control_cmd(prev_id, true);
+                } else {
+                    send_control_cmd(next_cmd_id_++, false);
+                }
             }
         }
     }

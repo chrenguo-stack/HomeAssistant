@@ -42,10 +42,11 @@ n3l_ewm22m_bench:
   power_status_pin: 0
   local_address: 0x0002
   peer_address: 0x0001
+  backup_peer_address: 0x0003
   net_id: 0x42
   channel: 23          # 433.125 MHz
   tx_power_dbm: 10
-  sample_interval_ms: 60000  # Q-V1.2 60s cadence, Mode 3 sleep immediately after TX
+  sample_interval_ms: 60000  # Q-V1.2 60s cadence, Mode 3 sleep immediately after TX + <= 120s failover
 
 sensor:
   - platform: adc
