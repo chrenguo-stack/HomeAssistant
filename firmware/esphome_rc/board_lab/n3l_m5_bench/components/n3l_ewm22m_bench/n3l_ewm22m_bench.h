@@ -76,6 +76,11 @@ private:
     std::unique_ptr<EwmPort> port_;
     std::unique_ptr<Ewm22mDriver> driver_;
     bool ready_{false};
+    bool boot_summary_printed_{false};
+    std::array<std::uint8_t, 7> cached_pid_{};
+    std::array<std::uint8_t, 7> cached_raw_regs_{};
+    EwmConfig cached_factory_cfg_{};
+    std::uint64_t last_boot_notice_ms_{0};
 
     // Bench state & metrics
     std::uint64_t last_heartbeat_ms_{0};

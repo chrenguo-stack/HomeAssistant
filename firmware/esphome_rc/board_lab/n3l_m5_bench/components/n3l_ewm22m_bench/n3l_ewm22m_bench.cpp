@@ -230,6 +230,7 @@ void N3lEwm22mBench::setup() {
     std::array<std::uint8_t, 7> pid{};
     res = driver_->read_product_info(pid);
     if (res == EwmResult::ok) {
+        cached_pid_ = pid;
         ESP_LOGI(TAG, "[M5-B3] PID: %02X %02X %02X %02X %02X %02X %02X",
                  pid[0], pid[1], pid[2], pid[3], pid[4], pid[5], pid[6]);
     } else {
@@ -244,6 +245,8 @@ void N3lEwm22mBench::setup() {
         ESP_LOGE(TAG, "[M5-B3] FAIL: read config regs failed: %s", result_str(res));
         return;
     }
+    cached_raw_regs_ = raw;
+    cached_factory_cfg_ = cur;
     ESP_LOGI(TAG, "[M5-B3] Raw regs 00..06: %02X %02X %02X %02X %02X %02X %02X",
              raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6]);
     ESP_LOGI(TAG, "[M5-B3] Decoded: addr=0x%04X net=0x%02X baud=%" PRIu32 " air=%" PRIu32 "bps sub=%uB pwr=%ddBm ch=%u(%.3fMHz) fixed=%d rssi=%d lbt=%d rep=%d",
@@ -299,10 +302,6 @@ void N3lEwm22mBench::setup() {
     ready_ = true;
     ESP_LOGI(TAG, "[M5-B4] READY: role=%s mode=%s",
              role_.c_str(), run_mode == Mode::normal_0 ? "MODE_0_CONTINUOUS" : "MODE_3_SLEEP");
-
-    if (role_ == "node_control") {
-        send_boot_notice();
-    }
 }
 
 bool N3lEwm22mBench::send_signed_frame(char type, const std::uint8_t* payload, std::size_t len) {
@@ -454,16 +453,20 @@ void N3lEwm22mBench::handle_frame(char type, const std::uint8_t* p, std::size_t 
                      b, seq, up, static_cast<unsigned>(pwr), gw_samples_ok_, span, pct);
         } else if (type == 'R' && len == 4) {
             const std::uint32_t node_boot = get_be32(p);
-            ESP_LOGI(TAG, "[M5-B5] GW RX node boot notice boot_id=%" PRIu32, node_boot);
-            gw_last_node_boot_ = node_boot;
-            gw_last_sample_seq_ = 0;
-            gw_samples_first_seq_ = 0;
-            gw_samples_ok_ = 0;
-            // First send a pre-sync control command to prove fail-closed CLOCK_UNSYNCED rejection,
-            // then send authenticated TS1 time sync after brief pause.
-            gw_sent_pre_sync_probe_ = true;
-            send_control_cmd(next_cmd_id_++, true);
-            port_->sleep_ms(600);
+            const bool is_new_boot = (node_boot != gw_last_node_boot_);
+            ESP_LOGI(TAG, "[M5-B5] GW RX node boot notice boot_id=%" PRIu32 " (new=%d)",
+                     node_boot, is_new_boot ? 1 : 0);
+            if (is_new_boot) {
+                gw_last_node_boot_ = node_boot;
+                gw_last_sample_seq_ = 0;
+                gw_samples_first_seq_ = 0;
+                gw_samples_ok_ = 0;
+                // First send a pre-sync control command to prove fail-closed CLOCK_UNSYNCED rejection,
+                // then send authenticated TS1 time sync after half-duplex turnaround margin.
+                gw_sent_pre_sync_probe_ = true;
+                send_control_cmd(next_cmd_id_++, true);
+                port_->sleep_ms(1000);
+            }
             send_time_sync(node_boot);
         } else if (type == 'A' && len == 9) {
             const std::uint32_t cid = get_be32(p);
@@ -564,6 +567,27 @@ void N3lEwm22mBench::loop() {
         return;
     }
 
+    if (!boot_summary_printed_ && now >= 5000ULL) {
+        boot_summary_printed_ = true;
+        ESP_LOGI(TAG, "[M5-BOOT-SUMMARY] role=%s boot_id=%" PRIu32 " nvs_cmd_hw=%" PRIu32 " tx_enabled=%s",
+                 role_.c_str(), boot_id_, nvs_cmd_high_water_,
+                 (tx_enabled_ && role_ != "no_tx_probe") ? "true" : "false");
+        ESP_LOGI(TAG, "[M5-B3] PID: %02X %02X %02X %02X %02X %02X %02X | Raw 00..06: %02X %02X %02X %02X %02X %02X %02X",
+                 cached_pid_[0], cached_pid_[1], cached_pid_[2], cached_pid_[3],
+                 cached_pid_[4], cached_pid_[5], cached_pid_[6],
+                 cached_raw_regs_[0], cached_raw_regs_[1], cached_raw_regs_[2], cached_raw_regs_[3],
+                 cached_raw_regs_[4], cached_raw_regs_[5], cached_raw_regs_[6]);
+        ESP_LOGI(TAG, "[M5-B3] Factory: addr=0x%04X net=0x%02X baud=%" PRIu32 " air=%" PRIu32 "bps sub=%uB pwr=%ddBm ch=%u(%.3fMHz)",
+                 static_cast<unsigned>(cached_factory_cfg_.address),
+                 static_cast<unsigned>(cached_factory_cfg_.net_id),
+                 baud_value(cached_factory_cfg_.baud),
+                 air_rate_bps(cached_factory_cfg_.air_rate),
+                 static_cast<unsigned>(sub_packet_limit(cached_factory_cfg_.sub_packet)),
+                 power_dbm(cached_factory_cfg_.power),
+                 static_cast<unsigned>(cached_factory_cfg_.channel),
+                 410.125f + cached_factory_cfg_.channel);
+    }
+
     poll_rx();
 
     if (role_ == "no_tx_probe") {
@@ -575,6 +599,13 @@ void N3lEwm22mBench::loop() {
                      static_cast<unsigned long long>(now / 1000ULL));
         }
         return;
+    }
+
+    if (role_ == "node_control" && !clock_synced_ && now >= 5500ULL) {
+        if (last_boot_notice_ms_ == 0 || now - last_boot_notice_ms_ >= 10000ULL) {
+            last_boot_notice_ms_ = now;
+            send_boot_notice();
+        }
     }
 
     if (role_ == "node_control" || role_ == "node_sensor") {
