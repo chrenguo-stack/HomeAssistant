@@ -227,6 +227,16 @@ public:
         for (int i = 0; i < 7; ++i) {
             if (resp[3 + i] != (*regs)[i]) return EwmResult::protocol_error;
         }
+        // Explicitly clear write-only CRYPT_H/CRYPT_L (0x07..0x08) to 0x0000 in RAM
+        // so boards with pre-existing CRYPT keys interoperate with factory-fresh boards.
+        if (auto r = wait_aux_high(); r != EwmResult::ok) return r;
+        port_.flush_rx();
+        const std::uint8_t crypt_req[5]{0xC2, 0x07, 0x02, 0x00, 0x00};
+        if (port_.write(crypt_req, sizeof(crypt_req)) != sizeof(crypt_req)) return EwmResult::io_error;
+        std::uint8_t crypt_resp[5]{};
+        if (port_.read(crypt_resp, sizeof(crypt_resp), 300) != sizeof(crypt_resp)) return EwmResult::io_timeout;
+        if (crypt_resp[0] != 0xC1 || crypt_resp[1] != 0x07 || crypt_resp[2] != 0x02)
+            return EwmResult::protocol_error;
         normal_baud_ = baud_value(cfg.baud);
         max_payload_ = sub_packet_limit(cfg.sub_packet);
         return EwmResult::ok;
