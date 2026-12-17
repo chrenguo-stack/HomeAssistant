@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <optional>
 
+namespace esphome {
 namespace n3l_ewm22m_bench {
 
 enum class Mode : std::uint8_t {
@@ -295,3 +296,4 @@ private:
 };
 
 } // namespace n3l_ewm22m_bench
+} // namespace esphome

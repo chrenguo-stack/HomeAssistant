@@ -12,9 +12,6 @@
 namespace esphome {
 namespace n3l_ewm22m_bench {
 
-using ::n3l_ewm22m_bench::Ewm22mDriver;
-using ::n3l_ewm22m_bench::EwmPort;
-
 class N3lEwm22mBench : public Component {
 public:
     void set_role(const std::string& role) { role_ = role; }

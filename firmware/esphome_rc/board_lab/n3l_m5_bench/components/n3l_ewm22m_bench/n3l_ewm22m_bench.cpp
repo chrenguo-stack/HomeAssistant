@@ -12,6 +12,7 @@
 #include <nvs_flash.h>
 
 #include <algorithm>
+#include <cinttypes>
 #include <cstring>
 
 namespace esphome {
@@ -53,8 +54,7 @@ std::uint64_t get_be64(const std::uint8_t* src) {
     return v;
 }
 
-const char* result_str(::n3l_ewm22m_bench::EwmResult r) {
-    using ::n3l_ewm22m_bench::EwmResult;
+const char* result_str(EwmResult r) {
     switch (r) {
         case EwmResult::ok: return "OK";
         case EwmResult::invalid_argument: return "INVALID_ARG";
@@ -199,10 +199,6 @@ bool N3lEwm22mBench::compute_tag(const std::uint8_t* body, std::size_t len,
 }
 
 void N3lEwm22mBench::setup() {
-    using ::n3l_ewm22m_bench::EwmConfig;
-    using ::n3l_ewm22m_bench::EwmResult;
-    using ::n3l_ewm22m_bench::Mode;
-
     // Configure TPS2116 power-status input pin (GPIO0).
     gpio_config_t pwr_cfg{};
     pwr_cfg.pin_bit_mask = (1ULL << pwr_st_pin_);
@@ -215,7 +211,7 @@ void N3lEwm22mBench::setup() {
     load_nvs_state();
 
     const bool allow_tx = tx_enabled_ && role_ != "no_tx_probe";
-    ESP_LOGI(TAG, "=== N3-L M5 Bench Boot === role=%s tx_enabled=%s boot_id=%u nvs_cmd_hw=%u",
+    ESP_LOGI(TAG, "=== N3-L M5 Bench Boot === role=%s tx_enabled=%s boot_id=%" PRIu32 " nvs_cmd_hw=%" PRIu32,
              role_.c_str(), allow_tx ? "true" : "false", boot_id_, nvs_cmd_high_water_);
     ESP_LOGI(TAG, "Pins: UART%d TX=GPIO%d RX=GPIO%d M0=GPIO%d M1=GPIO%d AUX=GPIO%d PWR_ST=GPIO%d",
              uart_num_, tx_pin_, rx_pin_, m0_pin_, m1_pin_, aux_pin_, pwr_st_pin_);
@@ -250,11 +246,11 @@ void N3lEwm22mBench::setup() {
     }
     ESP_LOGI(TAG, "[M5-B3] Raw regs 00..06: %02X %02X %02X %02X %02X %02X %02X",
              raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6]);
-    ESP_LOGI(TAG, "[M5-B3] Decoded: addr=0x%04X net=0x%02X baud=%u air=%ubps sub=%uB pwr=%ddBm ch=%u(%.3fMHz) fixed=%d rssi=%d lbt=%d rep=%d",
-             cur.address, cur.net_id, ::n3l_ewm22m_bench::baud_value(cur.baud),
-             ::n3l_ewm22m_bench::air_rate_bps(cur.air_rate),
-             static_cast<unsigned>(::n3l_ewm22m_bench::sub_packet_limit(cur.sub_packet)),
-             ::n3l_ewm22m_bench::power_dbm(cur.power), cur.channel, 410.125f + cur.channel,
+    ESP_LOGI(TAG, "[M5-B3] Decoded: addr=0x%04X net=0x%02X baud=%" PRIu32 " air=%" PRIu32 "bps sub=%uB pwr=%ddBm ch=%u(%.3fMHz) fixed=%d rssi=%d lbt=%d rep=%d",
+             static_cast<unsigned>(cur.address), static_cast<unsigned>(cur.net_id),
+             baud_value(cur.baud), air_rate_bps(cur.air_rate),
+             static_cast<unsigned>(sub_packet_limit(cur.sub_packet)),
+             power_dbm(cur.power), static_cast<unsigned>(cur.channel), 410.125f + cur.channel,
              cur.fixed_transmission ? 1 : 0, cur.enable_rssi_byte ? 1 : 0,
              cur.enable_lbt ? 1 : 0, cur.repeater_enabled ? 1 : 0);
 
@@ -276,10 +272,10 @@ void N3lEwm22mBench::setup() {
     EwmConfig target{};
     target.address = local_addr_;
     target.net_id = net_id_;
-    target.baud = ::n3l_ewm22m_bench::UartBaud::b38400;
-    target.air_rate = ::n3l_ewm22m_bench::AirRate::r2400;
-    target.sub_packet = ::n3l_ewm22m_bench::SubPacket::b240;
-    target.power = ::n3l_ewm22m_bench::power_from_dbm(power_dbm_);
+    target.baud = UartBaud::b38400;
+    target.air_rate = AirRate::r2400;
+    target.sub_packet = SubPacket::b240;
+    target.power = power_from_dbm(power_dbm_);
     target.channel = channel_;
     target.fixed_transmission = true;
     target.enable_rssi_byte = false;
@@ -290,7 +286,9 @@ void N3lEwm22mBench::setup() {
         return;
     }
     ESP_LOGI(TAG, "[M5-B4] C2 temp config OK: addr=0x%04X peer=0x%04X net=0x%02X ch=%u(%.3fMHz) 38400/2.4k/240B %ddBm fixed=1 LBT=1 rep=0",
-             local_addr_, peer_addr_, net_id_, channel_, 410.125f + channel_, power_dbm_);
+             static_cast<unsigned>(local_addr_), static_cast<unsigned>(peer_addr_),
+             static_cast<unsigned>(net_id_), static_cast<unsigned>(channel_),
+             410.125f + channel_, power_dbm_);
 
     const Mode run_mode = (role_ == "node_sensor") ? Mode::sleep_3 : Mode::normal_0;
     res = driver_->set_mode(run_mode);
@@ -318,7 +316,7 @@ bool N3lEwm22mBench::send_signed_frame(char type, const std::uint8_t* payload, s
     if (!compute_tag(buf, 4 + len, buf + 4 + len)) return false;
 
     const auto r = driver_->send_fixed(peer_addr_, channel_, buf, 4 + len + 16);
-    if (r != ::n3l_ewm22m_bench::EwmResult::ok) {
+    if (r != EwmResult::ok) {
         ESP_LOGW(TAG, "send_fixed(%c) failed: %s", type, result_str(r));
         return false;
     }
@@ -329,15 +327,14 @@ void N3lEwm22mBench::send_boot_notice() {
     std::uint8_t p[4]{};
     put_be32(p, boot_id_);
     if (send_signed_frame('R', p, sizeof(p))) {
-        ESP_LOGI(TAG, "[M5-B5] TX boot notice: boot_id=%u (clock_synced=false)", boot_id_);
+        ESP_LOGI(TAG, "[M5-B5] TX boot notice: boot_id=%" PRIu32 " (clock_synced=false)", boot_id_);
     }
 }
 
 void N3lEwm22mBench::send_sample() {
-    using ::n3l_ewm22m_bench::Mode;
     const bool sleep_after = (role_ == "node_sensor");
     if (sleep_after) {
-        if (driver_->set_mode(Mode::normal_0) != ::n3l_ewm22m_bench::EwmResult::ok) return;
+        if (driver_->set_mode(Mode::normal_0) != EwmResult::ok) return;
     }
     ++sample_seq_;
     std::uint8_t p[13]{};
@@ -348,10 +345,10 @@ void N3lEwm22mBench::send_sample() {
     const bool ok = send_signed_frame('S', p, sizeof(p));
     if (sleep_after) {
         driver_->set_mode(Mode::sleep_3);
-        ESP_LOGI(TAG, "[M5-B6] TX sample boot=%u seq=%u ok=%d -> back to MODE_3_SLEEP",
+        ESP_LOGI(TAG, "[M5-B6] TX sample boot=%" PRIu32 " seq=%" PRIu32 " ok=%d -> back to MODE_3_SLEEP",
                  boot_id_, sample_seq_, ok ? 1 : 0);
     } else {
-        ESP_LOGI(TAG, "[M5-B4] TX sample boot=%u seq=%u ok=%d (MODE_0)",
+        ESP_LOGI(TAG, "[M5-B4] TX sample boot=%" PRIu32 " seq=%" PRIu32 " ok=%d (MODE_0)",
                  boot_id_, sample_seq_, ok ? 1 : 0);
     }
 }
@@ -366,7 +363,7 @@ void N3lEwm22mBench::send_time_sync(std::uint32_t target_boot) {
     p[16] = 0;
     p[17] = 1; // error_bound = 1 s
     if (send_signed_frame('T', p, sizeof(p))) {
-        ESP_LOGI(TAG, "[M5-B5] GW TX TS1 sync: target_boot=%u sync_seq=%u unix_s=%llu err=1s",
+        ESP_LOGI(TAG, "[M5-B5] GW TX TS1 sync: target_boot=%" PRIu32 " sync_seq=%" PRIu32 " unix_s=%llu err=1s",
                  target_boot, sync_seq_, static_cast<unsigned long long>(unix_s));
     }
 }
@@ -382,7 +379,8 @@ void N3lEwm22mBench::send_control_cmd(std::uint32_t cmd_id, bool is_duplicate_pr
         gw_pending_cmd_sent_ms_ = port_->now_ms();
         gw_pending_cmd_acked_ = false;
         if (!is_duplicate_probe) ++gw_cmd_sent_;
-        ESP_LOGI(TAG, "[M5-B4/B5] GW TX CMD id=%u dup_probe=%d", cmd_id, is_duplicate_probe ? 1 : 0);
+        ESP_LOGI(TAG, "[M5-B4/B5] GW TX CMD id=%" PRIu32 " dup_probe=%d",
+                 cmd_id, is_duplicate_probe ? 1 : 0);
     }
 }
 
@@ -393,12 +391,12 @@ void N3lEwm22mBench::print_rtt_summary() {
     const auto p50 = s[(s.size() * 50 + 99) / 100 - 1];
     const auto p95 = s[(s.size() * 95 + 99) / 100 - 1];
     const auto p99 = s[(s.size() * 99 + 99) / 100 - 1];
-    ESP_LOGI(TAG, "[M5-B4] CTRL STATS: confirmed=%u/%u P50=%ums P95=%ums P99=%ums Max=%ums",
+    ESP_LOGI(TAG, "[M5-B4] CTRL STATS: confirmed=%" PRIu32 "/%" PRIu32 " P50=%" PRIu32 "ms P95=%" PRIu32 "ms P99=%" PRIu32 "ms Max=%" PRIu32 "ms",
              gw_cmd_confirmed_, gw_cmd_sent_, p50, p95, p99, s.back());
 }
 
 void N3lEwm22mBench::poll_rx() {
-    if (!ready_ || !driver_ || driver_->mode() != ::n3l_ewm22m_bench::Mode::normal_0) return;
+    if (!ready_ || !driver_ || driver_->mode() != Mode::normal_0) return;
     std::uint8_t tmp[128]{};
     const std::size_t n = driver_->read_bytes(tmp, sizeof(tmp), 0);
     if (n > 0) rx_buf_.insert(rx_buf_.end(), tmp, tmp + n);
@@ -439,7 +437,7 @@ void N3lEwm22mBench::handle_frame(char type, const std::uint8_t* p, std::size_t 
             const std::uint8_t pwr = p[12];
             if (b < gw_last_node_boot_ || (b == gw_last_node_boot_ && seq <= gw_last_sample_seq_)) {
                 ++gw_stale_rejected_;
-                ESP_LOGW(TAG, "[M5-B4] GW REJECT stale/dup sample boot=%u seq=%u (stale_rej=%u)",
+                ESP_LOGW(TAG, "[M5-B4] GW REJECT stale/dup sample boot=%" PRIu32 " seq=%" PRIu32 " (stale_rej=%" PRIu32 ")",
                          b, seq, gw_stale_rejected_);
                 return;
             }
@@ -452,11 +450,11 @@ void N3lEwm22mBench::handle_frame(char type, const std::uint8_t* p, std::size_t 
             ++gw_samples_ok_;
             const std::uint32_t span = (seq >= gw_samples_first_seq_) ? (seq - gw_samples_first_seq_ + 1) : 1;
             const float pct = 100.0f * static_cast<float>(gw_samples_ok_) / static_cast<float>(span);
-            ESP_LOGI(TAG, "[M5-B4] GW RX sample boot=%u seq=%u up=%us pwr=%u delivery=%u/%u (%.2f%%)",
-                     b, seq, up, pwr, gw_samples_ok_, span, pct);
+            ESP_LOGI(TAG, "[M5-B4] GW RX sample boot=%" PRIu32 " seq=%" PRIu32 " up=%" PRIu32 "s pwr=%u delivery=%" PRIu32 "/%" PRIu32 " (%.2f%%)",
+                     b, seq, up, static_cast<unsigned>(pwr), gw_samples_ok_, span, pct);
         } else if (type == 'R' && len == 4) {
             const std::uint32_t node_boot = get_be32(p);
-            ESP_LOGI(TAG, "[M5-B5] GW RX node boot notice boot_id=%u", node_boot);
+            ESP_LOGI(TAG, "[M5-B5] GW RX node boot notice boot_id=%" PRIu32, node_boot);
             gw_last_node_boot_ = node_boot;
             gw_last_sample_seq_ = 0;
             gw_samples_first_seq_ = 0;
@@ -477,12 +475,14 @@ void N3lEwm22mBench::handle_frame(char type, const std::uint8_t* p, std::size_t 
                 if (status == 0) {
                     ++gw_cmd_confirmed_;
                     gw_rtts_ms_.push_back(rtt);
-                    ESP_LOGI(TAG, "[M5-B4] GW RX ACK id=%u EXEC_OK effects=%u rtt=%ums", cid, eff, rtt);
+                    ESP_LOGI(TAG, "[M5-B4] GW RX ACK id=%" PRIu32 " EXEC_OK effects=%" PRIu32 " rtt=%" PRIu32 "ms",
+                             cid, eff, rtt);
                     if (gw_cmd_confirmed_ % 5 == 0) print_rtt_summary();
                 } else if (status == 1) {
-                    ESP_LOGI(TAG, "[M5-B5] GW RX ACK id=%u REPLAY_GUARD_OK effects=%u (zero repeat!)", cid, eff);
+                    ESP_LOGI(TAG, "[M5-B5] GW RX ACK id=%" PRIu32 " REPLAY_GUARD_OK effects=%" PRIu32 " (zero repeat!)",
+                             cid, eff);
                 } else {
-                    ESP_LOGI(TAG, "[M5-B5] GW RX NACK id=%u REJECT_CLOCK_UNSYNCED effects=%u (fail-closed PASS!)",
+                    ESP_LOGI(TAG, "[M5-B5] GW RX NACK id=%" PRIu32 " REJECT_CLOCK_UNSYNCED effects=%" PRIu32 " (fail-closed PASS!)",
                              cid, eff);
                 }
             }
@@ -493,7 +493,7 @@ void N3lEwm22mBench::handle_frame(char type, const std::uint8_t* p, std::size_t 
             const std::uint32_t sseq = get_be32(p + 4);
             const std::uint64_t ux = get_be64(p + 8);
             if (tb != boot_id_ || sseq <= last_sync_seq_rx_) {
-                ESP_LOGW(TAG, "[M5-B5] NODE REJECT TS1 boot=%u(want %u) seq=%u(last %u)",
+                ESP_LOGW(TAG, "[M5-B5] NODE REJECT TS1 boot=%" PRIu32 "(want %" PRIu32 ") seq=%" PRIu32 "(last %" PRIu32 ")",
                          tb, boot_id_, sseq, last_sync_seq_rx_);
                 return;
             }
@@ -501,7 +501,7 @@ void N3lEwm22mBench::handle_frame(char type, const std::uint8_t* p, std::size_t 
             clock_anchor_unix_s_ = ux;
             clock_anchor_mono_s_ = port_->now_ms() / 1000ULL;
             clock_synced_ = true;
-            ESP_LOGI(TAG, "[M5-B5] NODE TS1 SYNC OK boot=%u seq=%u unix_s=%llu",
+            ESP_LOGI(TAG, "[M5-B5] NODE TS1 SYNC OK boot=%" PRIu32 " seq=%" PRIu32 " unix_s=%llu",
                      boot_id_, sseq, static_cast<unsigned long long>(ux));
         } else if (type == 'C' && len == 20) {
             const std::uint32_t cid = get_be32(p);
@@ -516,7 +516,7 @@ void N3lEwm22mBench::handle_frame(char type, const std::uint8_t* p, std::size_t 
                 ++node_unsynced_rejects_;
                 put_be32(ack + 4, node_effects_);
                 ack[8] = 2; // REJECT_CLOCK
-                ESP_LOGW(TAG, "[M5-B5] NODE REJECT cmd_id=%u reason=CLOCK_UNSYNCED effects=%u",
+                ESP_LOGW(TAG, "[M5-B5] NODE REJECT cmd_id=%" PRIu32 " reason=CLOCK_UNSYNCED effects=%" PRIu32,
                          cid, node_effects_);
                 send_signed_frame('A', ack, sizeof(ack));
                 return;
@@ -525,7 +525,7 @@ void N3lEwm22mBench::handle_frame(char type, const std::uint8_t* p, std::size_t 
             if (est_s < issued_s || est_s >= expires_s) {
                 put_be32(ack + 4, node_effects_);
                 ack[8] = 2;
-                ESP_LOGW(TAG, "[M5-B5] NODE REJECT cmd_id=%u reason=OUTSIDE_WINDOW", cid);
+                ESP_LOGW(TAG, "[M5-B5] NODE REJECT cmd_id=%" PRIu32 " reason=OUTSIDE_WINDOW", cid);
                 send_signed_frame('A', ack, sizeof(ack));
                 return;
             }
@@ -533,7 +533,7 @@ void N3lEwm22mBench::handle_frame(char type, const std::uint8_t* p, std::size_t 
                 ++node_replay_rejects_;
                 put_be32(ack + 4, node_effects_);
                 ack[8] = 1; // REPLAY_GUARD
-                ESP_LOGI(TAG, "[M5-B5] NODE REPLAY GUARD blocked cmd_id=%u (nvs_hw=%u, effects=%u)",
+                ESP_LOGI(TAG, "[M5-B5] NODE REPLAY GUARD blocked cmd_id=%" PRIu32 " (nvs_hw=%" PRIu32 ", effects=%" PRIu32 ")",
                          cid, nvs_cmd_high_water_, node_effects_);
                 send_signed_frame('A', ack, sizeof(ack));
                 return;
@@ -543,7 +543,7 @@ void N3lEwm22mBench::handle_frame(char type, const std::uint8_t* p, std::size_t 
             ++node_effects_;
             put_be32(ack + 4, node_effects_);
             ack[8] = 0; // EXEC_OK
-            ESP_LOGI(TAG, "[M5-B4/B5] NODE EXEC cmd_id=%u effects=%u nvs_hw=%u",
+            ESP_LOGI(TAG, "[M5-B4/B5] NODE EXEC cmd_id=%" PRIu32 " effects=%" PRIu32 " nvs_hw=%" PRIu32,
                      cid, node_effects_, nvs_cmd_high_water_);
             send_signed_frame('A', ack, sizeof(ack));
         }
