@@ -1,0 +1,1023 @@
+from __future__ import annotations
+
+import base64
+import re
+import threading
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any, Literal
+
+from .n3l_wire import (
+    CMD_MAX_ARG_LEN,
+    CMD_MAX_WINDOW_S,
+    MAX_SHORT_ADDR,
+    MIN_SHORT_ADDR,
+    TS1_MAX_ERROR_S,
+    TS1_MAX_MAX_AGE_S,
+    TS1_MIN_MAX_AGE_S,
+    ActionCode,
+    CmdAckBody,
+    CmdAckStatus,
+    CmdReqBody,
+    FrameHeader,
+    FrameType,
+    HandoverBody,
+    HandoverReason,
+    TimeSyncBody,
+    encode_frame,
+)
+from .topics import gateway_tx_topic
+
+GATEWAY_HEARTBEAT_INTERVAL_S = 15
+GATEWAY_OFFLINE_TIMEOUT_S = 45
+TS1_DEFAULT_ERROR_S = 2
+TS1_DEFAULT_MAX_AGE_S = 21600
+TS1_DEFAULT_COOLDOWN_S = 15
+TS1_TX_TTL_S = 10
+DEFAULT_LORA_CHANNEL = 23
+
+VALID_LORA_ROLES = frozenset(
+    {"sensor_battery", "control_mains", "mixed_mains", "gateway_mains"}
+)
+CONTROL_CAPABLE_ROLES = frozenset({"control_mains", "mixed_mains"})
+_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,64}$")
+
+
+def _utc_now(now: datetime | None = None) -> datetime:
+    current = now if now is not None else datetime.now(UTC)
+    if current.tzinfo is None:
+        raise ValueError("timestamp must be timezone-aware")
+    return current.astimezone(UTC)
+
+
+def _validate_id(value: str, label: str) -> str:
+    if not isinstance(value, str) or _ID_RE.fullmatch(value) is None:
+        raise ValueError(f"{label} must match [A-Za-z0-9_-]{{3,64}}")
+    return value
+
+
+def _validate_short_addr(addr: int, label: str = "short_addr") -> int:
+    if (
+        not isinstance(addr, int)
+        or isinstance(addr, bool)
+        or not MIN_SHORT_ADDR <= addr <= MAX_SHORT_ADDR
+    ):
+        raise ValueError(f"{label} must be in 1..65534")
+    return addr
+
+
+def _validate_channel(channel: int) -> int:
+    if not isinstance(channel, int) or isinstance(channel, bool) or not 0 <= channel <= 83:
+        raise ValueError("channel must be in 0..83")
+    return channel
+
+
+@dataclass(frozen=True, slots=True)
+class GatewayLease:
+    gateway_id: str
+    system_id: str
+    short_addr: int
+    expires_at: datetime
+    revoked: bool = False
+    channel: int = DEFAULT_LORA_CHANNEL
+
+
+@dataclass(frozen=True, slots=True)
+class GatewayStatusSnapshot:
+    gateway_id: str
+    short_addr: int
+    uptime_s: int
+    accepting_nodes: bool
+    mains_powered: bool
+    radio_healthy: bool
+    active_children: tuple[str, ...]
+    tx_queue_depth: int
+    dropped_frames: int
+    fw_version: str | None
+    last_heartbeat_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class LoraNodeRecord:
+    node_id: str
+    lora_short_addr: int
+    lora_role: str
+    lora_key_epoch: int
+    node_root_key: bytes
+    transport: str = "lora"
+    channel: int = DEFAULT_LORA_CHANNEL
+    last_boot_id: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class NodeRoute:
+    node_id: str
+    active_gateway_id: str
+    path_version: int
+    updated_at: datetime
+    last_handover_reason: HandoverReason | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class DownlinkTxDirective:
+    gateway_id: str
+    topic: str
+    payload: dict[str, Any]
+    frame_bytes: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class InFlightCommand:
+    cmd_id: int
+    node_id: str
+    gateway_id: str
+    path_version: int
+    boot_id: int
+    action_code: int
+    args: bytes
+    issued_unix_s: int
+    expires_unix_s: int
+    tx_id: str
+    status: str
+    ack_status: CmdAckStatus | None = None
+    executed_unix_s: int | None = None
+    cmd_high_water: int | None = None
+    effect_count: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class GatewayHeartbeatResult:
+    status: Literal["accepted", "rejected"]
+    gateway_id: str
+    code: str | None = None
+    snapshot: GatewayStatusSnapshot | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class HandoverResult:
+    status: Literal["accepted", "duplicate", "rejected"]
+    node_id: str
+    gateway_id: str
+    code: str | None = None
+    route: NodeRoute | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CommandDispatchResult:
+    status: Literal["dispatched", "rejected"]
+    node_id: str
+    code: str | None = None
+    command: InFlightCommand | None = None
+    tx: DownlinkTxDirective | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class TimeSyncIssueResult:
+    status: Literal["issued", "cooldown_suppressed", "rejected"]
+    node_id: str
+    code: str | None = None
+    sync_seq: int | None = None
+    tx: DownlinkTxDirective | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CmdAckHandlingResult:
+    status: Literal["accepted", "stale_path", "duplicate", "unknown", "rejected"]
+    node_id: str
+    gateway_id: str
+    cmd_id: int
+    code: str | None = None
+    command: InFlightCommand | None = None
+    ts1_tx: DownlinkTxDirective | None = None
+    ts1_suppressed_by_cooldown: bool = False
+
+
+@dataclass(slots=True)
+class N3lRouterCounters:
+    gateway_lease_rejected: int = 0
+    gateway_heartbeats_accepted: int = 0
+    handovers_accepted: int = 0
+    handovers_duplicate: int = 0
+    handovers_rejected: int = 0
+    commands_dispatched: int = 0
+    commands_rejected: int = 0
+    cmd_ack_accepted: int = 0
+    cmd_ack_stale_path: int = 0
+    cmd_ack_duplicate: int = 0
+    cmd_ack_unknown: int = 0
+    ts1_issued: int = 0
+    ts1_cooldown_suppressed: int = 0
+
+
+class N3lRouter:
+    """Application-layer N3-L gateway lease, single-active-path, command, and TS1 router."""
+
+    def __init__(
+        self,
+        *,
+        system_id: str,
+        gateway_offline_timeout_s: int = GATEWAY_OFFLINE_TIMEOUT_S,
+        ts1_cooldown_s: int = TS1_DEFAULT_COOLDOWN_S,
+    ) -> None:
+        self.system_id = _validate_id(system_id, "system_id")
+        if gateway_offline_timeout_s < 1:
+            raise ValueError("gateway_offline_timeout_s must be positive")
+        if ts1_cooldown_s < 0:
+            raise ValueError("ts1_cooldown_s must be non-negative")
+        self.gateway_offline_timeout_s = gateway_offline_timeout_s
+        self.ts1_cooldown_s = ts1_cooldown_s
+
+        self._lock = threading.RLock()
+        self._leases: dict[str, GatewayLease] = {}
+        self._gw_short_to_id: dict[int, str] = {}
+        self._gw_status: dict[str, GatewayStatusSnapshot] = {}
+
+        self._nodes: dict[str, LoraNodeRecord] = {}
+        self._node_short_to_id: dict[int, str] = {}
+        self._routes: dict[str, NodeRoute] = {}
+
+        self._next_cmd_id: dict[str, int] = {}
+        self._in_flight_cmd: dict[str, InFlightCommand] = {}
+        self._cmd_history: dict[tuple[str, int], InFlightCommand] = {}
+
+        self._next_sync_seq: dict[str, int] = {}
+        self._last_ts1_at: dict[str, datetime] = {}
+
+        self.counters = N3lRouterCounters()
+
+    # ------------------------------------------------------------------
+    # Gateway lease & heartbeat registry (ADR-0012 #3)
+    # ------------------------------------------------------------------
+
+    def register_gateway_lease(self, lease: GatewayLease) -> None:
+        _validate_id(lease.gateway_id, "gateway_id")
+        _validate_id(lease.system_id, "system_id")
+        _validate_short_addr(lease.short_addr, "gateway short_addr")
+        _validate_channel(lease.channel)
+        expires_at = _utc_now(lease.expires_at)
+        normalized = GatewayLease(
+            gateway_id=lease.gateway_id,
+            system_id=lease.system_id,
+            short_addr=lease.short_addr,
+            expires_at=expires_at,
+            revoked=bool(lease.revoked),
+            channel=lease.channel,
+        )
+        with self._lock:
+            if normalized.system_id == self.system_id:
+                existing_node = self._node_short_to_id.get(normalized.short_addr)
+                if existing_node is not None:
+                    raise ValueError(
+                        f"short_addr {normalized.short_addr} already assigned to node {existing_node}"
+                    )
+                existing_gw = self._gw_short_to_id.get(normalized.short_addr)
+                if existing_gw is not None and existing_gw != normalized.gateway_id:
+                    raise ValueError(
+                        f"short_addr {normalized.short_addr} already assigned to gateway {existing_gw}"
+                    )
+                prev = self._leases.get(normalized.gateway_id)
+                if prev is not None and prev.system_id == self.system_id:
+                    self._gw_short_to_id.pop(prev.short_addr, None)
+                self._gw_short_to_id[normalized.short_addr] = normalized.gateway_id
+            self._leases[normalized.gateway_id] = normalized
+
+    def revoke_gateway_lease(self, gateway_id: str) -> None:
+        with self._lock:
+            lease = self._leases.get(gateway_id)
+            if lease is None:
+                raise KeyError(gateway_id)
+            self._leases[gateway_id] = GatewayLease(
+                gateway_id=lease.gateway_id,
+                system_id=lease.system_id,
+                short_addr=lease.short_addr,
+                expires_at=lease.expires_at,
+                revoked=True,
+                channel=lease.channel,
+            )
+
+    def get_gateway_lease(self, gateway_id: str) -> GatewayLease | None:
+        with self._lock:
+            return self._leases.get(gateway_id)
+
+    def authorize_gateway(
+        self,
+        gateway_id: str,
+        *,
+        system_id: str,
+        now: datetime | None = None,
+    ) -> tuple[bool, str | None, GatewayLease | None]:
+        current = _utc_now(now)
+        with self._lock:
+            if system_id != self.system_id:
+                self.counters.gateway_lease_rejected += 1
+                return (False, "gateway_system_mismatch", None)
+            lease = self._leases.get(gateway_id)
+            if lease is None:
+                self.counters.gateway_lease_rejected += 1
+                return (False, "gateway_not_licensed", None)
+            if lease.system_id != self.system_id:
+                self.counters.gateway_lease_rejected += 1
+                return (False, "gateway_system_mismatch", None)
+            if lease.revoked:
+                self.counters.gateway_lease_rejected += 1
+                return (False, "gateway_lease_revoked", None)
+            if current >= lease.expires_at:
+                self.counters.gateway_lease_rejected += 1
+                return (False, "gateway_lease_expired", None)
+            return (True, None, lease)
+
+    def record_gateway_heartbeat(
+        self,
+        *,
+        system_id: str,
+        gateway_id: str,
+        short_addr: int,
+        uptime_s: int,
+        accepting_nodes: bool,
+        mains_powered: bool,
+        radio_healthy: bool,
+        active_children: tuple[str, ...],
+        tx_queue_depth: int = 0,
+        dropped_frames: int = 0,
+        fw_version: str | None = None,
+        now: datetime | None = None,
+    ) -> GatewayHeartbeatResult:
+        current = _utc_now(now)
+        with self._lock:
+            allowed, reason, lease = self.authorize_gateway(
+                gateway_id, system_id=system_id, now=current
+            )
+            if not allowed or lease is None:
+                return GatewayHeartbeatResult(
+                    status="rejected", gateway_id=gateway_id, code=reason
+                )
+            if short_addr != lease.short_addr:
+                self.counters.gateway_lease_rejected += 1
+                return GatewayHeartbeatResult(
+                    status="rejected",
+                    gateway_id=gateway_id,
+                    code="gateway_short_addr_mismatch",
+                )
+            snapshot = GatewayStatusSnapshot(
+                gateway_id=gateway_id,
+                short_addr=short_addr,
+                uptime_s=uptime_s,
+                accepting_nodes=accepting_nodes,
+                mains_powered=mains_powered,
+                radio_healthy=radio_healthy,
+                active_children=tuple(active_children),
+                tx_queue_depth=tx_queue_depth,
+                dropped_frames=dropped_frames,
+                fw_version=fw_version,
+                last_heartbeat_at=current,
+            )
+            self._gw_status[gateway_id] = snapshot
+            self.counters.gateway_heartbeats_accepted += 1
+            return GatewayHeartbeatResult(
+                status="accepted", gateway_id=gateway_id, snapshot=snapshot
+            )
+
+    def get_gateway_status(self, gateway_id: str) -> GatewayStatusSnapshot | None:
+        with self._lock:
+            return self._gw_status.get(gateway_id)
+
+    def is_gateway_online(self, gateway_id: str, *, now: datetime | None = None) -> bool:
+        current = _utc_now(now)
+        with self._lock:
+            lease = self._leases.get(gateway_id)
+            if (
+                lease is None
+                or lease.system_id != self.system_id
+                or lease.revoked
+                or current >= lease.expires_at
+            ):
+                return False
+            status = self._gw_status.get(gateway_id)
+            if status is None or not status.radio_healthy:
+                return False
+            elapsed = (current - status.last_heartbeat_at).total_seconds()
+            return elapsed < self.gateway_offline_timeout_s
+
+    def detect_offline_gateways(self, *, now: datetime | None = None) -> tuple[str, ...]:
+        current = _utc_now(now)
+        with self._lock:
+            offline: list[str] = []
+            for gw_id, lease in self._leases.items():
+                if lease.system_id != self.system_id:
+                    continue
+                if not self.is_gateway_online(gw_id, now=current):
+                    offline.append(gw_id)
+            offline.sort()
+            return tuple(offline)
+
+    # ------------------------------------------------------------------
+    # LoRa node registry (ADR-0012 #1 / #2)
+    # ------------------------------------------------------------------
+
+    def register_node(self, record: LoraNodeRecord) -> None:
+        _validate_id(record.node_id, "node_id")
+        _validate_short_addr(record.lora_short_addr, "lora_short_addr")
+        _validate_channel(record.channel)
+        if record.transport != "lora":
+            raise ValueError("N3-L node registry requires transport='lora'")
+        if record.lora_role not in VALID_LORA_ROLES or record.lora_role == "gateway_mains":
+            raise ValueError(f"Unsupported child node lora_role: {record.lora_role}")
+        if (
+            not isinstance(record.lora_key_epoch, int)
+            or isinstance(record.lora_key_epoch, bool)
+            or record.lora_key_epoch < 1
+        ):
+            raise ValueError("lora_key_epoch must be >= 1")
+        if not isinstance(record.node_root_key, bytes) or len(record.node_root_key) != 32:
+            raise ValueError("node_root_key must be 32 bytes")
+        if record.last_boot_id is not None and (
+            not isinstance(record.last_boot_id, int)
+            or isinstance(record.last_boot_id, bool)
+            or record.last_boot_id < 1
+        ):
+            raise ValueError("last_boot_id must be >= 1")
+
+        with self._lock:
+            existing_gw = self._gw_short_to_id.get(record.lora_short_addr)
+            if existing_gw is not None:
+                raise ValueError(
+                    f"lora_short_addr {record.lora_short_addr} already assigned to gateway {existing_gw}"
+                )
+            existing_node = self._node_short_to_id.get(record.lora_short_addr)
+            if existing_node is not None and existing_node != record.node_id:
+                raise ValueError(
+                    f"lora_short_addr {record.lora_short_addr} already assigned to node {existing_node}"
+                )
+            prev = self._nodes.get(record.node_id)
+            if prev is not None:
+                self._node_short_to_id.pop(prev.lora_short_addr, None)
+            self._nodes[record.node_id] = record
+            self._node_short_to_id[record.lora_short_addr] = record.node_id
+
+    def get_node(self, node_id: str) -> LoraNodeRecord | None:
+        with self._lock:
+            return self._nodes.get(node_id)
+
+    def get_node_by_short_addr(self, short_addr: int) -> LoraNodeRecord | None:
+        with self._lock:
+            node_id = self._node_short_to_id.get(short_addr)
+            return self._nodes.get(node_id) if node_id is not None else None
+
+    def update_node_boot_id(self, node_id: str, boot_id: int) -> None:
+        if not isinstance(boot_id, int) or isinstance(boot_id, bool) or boot_id < 1:
+            return
+        with self._lock:
+            node = self._nodes.get(node_id)
+            if node is None:
+                return
+            if node.last_boot_id is None or boot_id > node.last_boot_id:
+                self._nodes[node_id] = LoraNodeRecord(
+                    node_id=node.node_id,
+                    lora_short_addr=node.lora_short_addr,
+                    lora_role=node.lora_role,
+                    lora_key_epoch=node.lora_key_epoch,
+                    node_root_key=node.node_root_key,
+                    transport=node.transport,
+                    channel=node.channel,
+                    last_boot_id=boot_id,
+                )
+
+    # ------------------------------------------------------------------
+    # Single-active-path routing table & failover handover (ADR-0012 #4)
+    # ------------------------------------------------------------------
+
+    def get_route(self, node_id: str) -> NodeRoute | None:
+        with self._lock:
+            return self._routes.get(node_id)
+
+    def bind_node_path(
+        self,
+        *,
+        node_id: str,
+        gateway_id: str,
+        path_version: int = 1,
+        now: datetime | None = None,
+    ) -> NodeRoute:
+        current = _utc_now(now)
+        if not isinstance(path_version, int) or isinstance(path_version, bool) or path_version < 1:
+            raise ValueError("path_version must be >= 1")
+        with self._lock:
+            if node_id not in self._nodes:
+                raise KeyError(f"Unknown LoRa node: {node_id}")
+            allowed, reason, _lease = self.authorize_gateway(
+                gateway_id, system_id=self.system_id, now=current
+            )
+            if not allowed:
+                raise ValueError(f"Gateway not authorized: {reason}")
+            existing = self._routes.get(node_id)
+            if existing is not None and path_version <= existing.path_version:
+                raise ValueError("path_version must strictly advance over existing route")
+            route = NodeRoute(
+                node_id=node_id,
+                active_gateway_id=gateway_id,
+                path_version=path_version,
+                updated_at=current,
+                last_handover_reason=HandoverReason.INITIAL_BIND,
+            )
+            self._routes[node_id] = route
+            return route
+
+    def accept_handover(
+        self,
+        *,
+        node_id: str,
+        gateway_id: str,
+        header: FrameHeader,
+        body: HandoverBody,
+        now: datetime | None = None,
+    ) -> HandoverResult:
+        current = _utc_now(now)
+        with self._lock:
+            allowed, reason, lease = self.authorize_gateway(
+                gateway_id, system_id=self.system_id, now=current
+            )
+            if not allowed or lease is None:
+                self.counters.handovers_rejected += 1
+                return HandoverResult(
+                    status="rejected", node_id=node_id, gateway_id=gateway_id, code=reason
+                )
+            node = self._nodes.get(node_id)
+            if node is None:
+                self.counters.handovers_rejected += 1
+                return HandoverResult(
+                    status="rejected",
+                    node_id=node_id,
+                    gateway_id=gateway_id,
+                    code="unknown_lora_node",
+                )
+            if header.src_short != node.lora_short_addr:
+                self.counters.handovers_rejected += 1
+                return HandoverResult(
+                    status="rejected",
+                    node_id=node_id,
+                    gateway_id=gateway_id,
+                    code="src_short_mismatch",
+                )
+            if header.dst_short != lease.short_addr:
+                self.counters.handovers_rejected += 1
+                return HandoverResult(
+                    status="rejected",
+                    node_id=node_id,
+                    gateway_id=gateway_id,
+                    code="handover_dst_gateway_mismatch",
+                )
+
+            self.update_node_boot_id(node_id, header.boot_id)
+
+            existing = self._routes.get(node_id)
+            if existing is not None:
+                if body.new_path_version < existing.path_version:
+                    self.counters.handovers_rejected += 1
+                    return HandoverResult(
+                        status="rejected",
+                        node_id=node_id,
+                        gateway_id=gateway_id,
+                        code="stale_path_version",
+                        route=existing,
+                    )
+                if body.new_path_version == existing.path_version:
+                    if existing.active_gateway_id == gateway_id:
+                        self.counters.handovers_duplicate += 1
+                        return HandoverResult(
+                            status="duplicate",
+                            node_id=node_id,
+                            gateway_id=gateway_id,
+                            code="duplicate_handover",
+                            route=existing,
+                        )
+                    self.counters.handovers_rejected += 1
+                    return HandoverResult(
+                        status="rejected",
+                        node_id=node_id,
+                        gateway_id=gateway_id,
+                        code="path_version_conflict",
+                        route=existing,
+                    )
+
+            new_route = NodeRoute(
+                node_id=node_id,
+                active_gateway_id=gateway_id,
+                path_version=body.new_path_version,
+                updated_at=current,
+                last_handover_reason=body.reason,
+            )
+            self._routes[node_id] = new_route
+
+            pending = self._in_flight_cmd.get(node_id)
+            if pending is not None and pending.status == "pending":
+                superseded = InFlightCommand(
+                    cmd_id=pending.cmd_id,
+                    node_id=pending.node_id,
+                    gateway_id=pending.gateway_id,
+                    path_version=pending.path_version,
+                    boot_id=pending.boot_id,
+                    action_code=pending.action_code,
+                    args=pending.args,
+                    issued_unix_s=pending.issued_unix_s,
+                    expires_unix_s=pending.expires_unix_s,
+                    tx_id=pending.tx_id,
+                    status="superseded",
+                )
+                self._cmd_history[(node_id, pending.cmd_id)] = superseded
+                self._in_flight_cmd.pop(node_id, None)
+
+            self.counters.handovers_accepted += 1
+            return HandoverResult(
+                status="accepted",
+                node_id=node_id,
+                gateway_id=gateway_id,
+                route=new_route,
+            )
+
+    # ------------------------------------------------------------------
+    # Authorized single-in-flight command dispatcher & CMD_ACK tracking
+    # ------------------------------------------------------------------
+
+    def get_in_flight_command(self, node_id: str) -> InFlightCommand | None:
+        with self._lock:
+            return self._in_flight_cmd.get(node_id)
+
+    def get_command(self, node_id: str, cmd_id: int) -> InFlightCommand | None:
+        with self._lock:
+            return self._cmd_history.get((node_id, cmd_id))
+
+    def _active_route_and_lease(
+        self, node_id: str, *, now: datetime
+    ) -> tuple[LoraNodeRecord | None, NodeRoute | None, GatewayLease | None, str | None]:
+        node = self._nodes.get(node_id)
+        if node is None:
+            return (None, None, None, "unknown_lora_node")
+        route = self._routes.get(node_id)
+        if route is None:
+            return (node, None, None, "no_active_route")
+        allowed, reason, lease = self.authorize_gateway(
+            route.active_gateway_id, system_id=self.system_id, now=now
+        )
+        if not allowed or lease is None:
+            return (node, route, None, reason)
+        if not self.is_gateway_online(route.active_gateway_id, now=now):
+            return (node, route, lease, "active_gateway_offline")
+        return (node, route, lease, None)
+
+    def dispatch_command(
+        self,
+        *,
+        node_id: str,
+        action_code: int,
+        args: bytes = b"",
+        window_s: int = CMD_MAX_WINDOW_S,
+        boot_id: int | None = None,
+        now: datetime | None = None,
+    ) -> CommandDispatchResult:
+        current = _utc_now(now)
+        now_unix_s = int(current.timestamp())
+        with self._lock:
+            if (
+                not isinstance(window_s, int)
+                or isinstance(window_s, bool)
+                or not 1 <= window_s <= CMD_MAX_WINDOW_S
+            ):
+                self.counters.commands_rejected += 1
+                return CommandDispatchResult(
+                    status="rejected", node_id=node_id, code="cmd_window_out_of_range"
+                )
+            if not isinstance(args, bytes) or len(args) > CMD_MAX_ARG_LEN:
+                self.counters.commands_rejected += 1
+                return CommandDispatchResult(
+                    status="rejected", node_id=node_id, code="invalid_cmd_args"
+                )
+
+            node, route, lease, err = self._active_route_and_lease(node_id, now=current)
+            if err is not None or node is None or route is None or lease is None:
+                self.counters.commands_rejected += 1
+                return CommandDispatchResult(status="rejected", node_id=node_id, code=err)
+
+            if (
+                action_code == int(ActionCode.RELAY_SET)
+                and node.lora_role not in CONTROL_CAPABLE_ROLES
+            ):
+                self.counters.commands_rejected += 1
+                return CommandDispatchResult(
+                    status="rejected", node_id=node_id, code="node_role_not_control_capable"
+                )
+
+            target_boot_id = boot_id if boot_id is not None else node.last_boot_id
+            if target_boot_id is None or target_boot_id < 1:
+                self.counters.commands_rejected += 1
+                return CommandDispatchResult(
+                    status="rejected", node_id=node_id, code="node_boot_id_unknown"
+                )
+
+            pending = self._in_flight_cmd.get(node_id)
+            if pending is not None and pending.status == "pending":
+                if now_unix_s > pending.expires_unix_s:
+                    expired_cmd = InFlightCommand(
+                        cmd_id=pending.cmd_id,
+                        node_id=pending.node_id,
+                        gateway_id=pending.gateway_id,
+                        path_version=pending.path_version,
+                        boot_id=pending.boot_id,
+                        action_code=pending.action_code,
+                        args=pending.args,
+                        issued_unix_s=pending.issued_unix_s,
+                        expires_unix_s=pending.expires_unix_s,
+                        tx_id=pending.tx_id,
+                        status="expired",
+                    )
+                    self._cmd_history[(node_id, pending.cmd_id)] = expired_cmd
+                    self._in_flight_cmd.pop(node_id, None)
+                else:
+                    self.counters.commands_rejected += 1
+                    return CommandDispatchResult(
+                        status="rejected",
+                        node_id=node_id,
+                        code="command_in_flight",
+                        command=pending,
+                    )
+
+            cmd_id = self._next_cmd_id.get(node_id, 0) + 1
+            self._next_cmd_id[node_id] = cmd_id
+            expires_unix_s = now_unix_s + window_s
+
+            header = FrameHeader(
+                frame_type=FrameType.CMD_REQ,
+                flags=0,
+                src_short=lease.short_addr,
+                dst_short=node.lora_short_addr,
+                key_epoch=node.lora_key_epoch,
+                boot_id=target_boot_id,
+                seq=cmd_id,
+            )
+            body = CmdReqBody(
+                path_version=route.path_version,
+                issued_unix_s=now_unix_s,
+                expires_unix_s=expires_unix_s,
+                action_code=action_code,
+                args=args,
+            )
+            frame_bytes = encode_frame(
+                header=header,
+                body=body,
+                system_id=self.system_id,
+                root_key=node.node_root_key,
+            )
+
+            tx_id = f"cmd-{node.lora_short_addr:04x}-{cmd_id}"
+            tx_payload: dict[str, Any] = {
+                "schema": "gh.lora.tx/1",
+                "tx_id": tx_id,
+                "target_node_id": node.node_id,
+                "target_short_addr": node.lora_short_addr,
+                "channel": lease.channel,
+                "path_version": route.path_version,
+                "expires_at_s": expires_unix_s,
+                "kind": "cmd_req",
+                "frame_b64": base64.b64encode(frame_bytes).decode("ascii"),
+            }
+            command = InFlightCommand(
+                cmd_id=cmd_id,
+                node_id=node.node_id,
+                gateway_id=route.active_gateway_id,
+                path_version=route.path_version,
+                boot_id=target_boot_id,
+                action_code=action_code,
+                args=args,
+                issued_unix_s=now_unix_s,
+                expires_unix_s=expires_unix_s,
+                tx_id=tx_id,
+                status="pending",
+            )
+            self._in_flight_cmd[node.node_id] = command
+            self._cmd_history[(node.node_id, cmd_id)] = command
+            self.counters.commands_dispatched += 1
+
+            directive = DownlinkTxDirective(
+                gateway_id=route.active_gateway_id,
+                topic=gateway_tx_topic(self.system_id, route.active_gateway_id),
+                payload=tx_payload,
+                frame_bytes=frame_bytes,
+            )
+            return CommandDispatchResult(
+                status="dispatched",
+                node_id=node.node_id,
+                command=command,
+                tx=directive,
+            )
+
+    def handle_cmd_ack(
+        self,
+        *,
+        node_id: str,
+        gateway_id: str,
+        header: FrameHeader,
+        body: CmdAckBody,
+        now: datetime | None = None,
+    ) -> CmdAckHandlingResult:
+        current = _utc_now(now)
+        cmd_id = header.seq
+        with self._lock:
+            node = self._nodes.get(node_id)
+            if node is None:
+                return CmdAckHandlingResult(
+                    status="rejected",
+                    node_id=node_id,
+                    gateway_id=gateway_id,
+                    cmd_id=cmd_id,
+                    code="unknown_lora_node",
+                )
+            self.update_node_boot_id(node_id, header.boot_id)
+
+            route = self._routes.get(node_id)
+            if route is not None and body.path_version < route.path_version:
+                self.counters.cmd_ack_stale_path += 1
+                return CmdAckHandlingResult(
+                    status="stale_path",
+                    node_id=node_id,
+                    gateway_id=gateway_id,
+                    cmd_id=cmd_id,
+                    code="stale_path_version",
+                )
+
+            record = self._cmd_history.get((node_id, cmd_id))
+            if record is None:
+                self.counters.cmd_ack_unknown += 1
+                return CmdAckHandlingResult(
+                    status="unknown",
+                    node_id=node_id,
+                    gateway_id=gateway_id,
+                    cmd_id=cmd_id,
+                    code="unknown_cmd_id",
+                )
+            if record.ack_status is not None:
+                self.counters.cmd_ack_duplicate += 1
+                return CmdAckHandlingResult(
+                    status="duplicate",
+                    node_id=node_id,
+                    gateway_id=gateway_id,
+                    cmd_id=cmd_id,
+                    code="duplicate_cmd_ack",
+                    command=record,
+                )
+            if body.path_version != record.path_version:
+                self.counters.cmd_ack_stale_path += 1
+                return CmdAckHandlingResult(
+                    status="stale_path",
+                    node_id=node_id,
+                    gateway_id=gateway_id,
+                    cmd_id=cmd_id,
+                    code="cmd_path_version_mismatch",
+                    command=record,
+                )
+
+            updated = InFlightCommand(
+                cmd_id=record.cmd_id,
+                node_id=record.node_id,
+                gateway_id=record.gateway_id,
+                path_version=record.path_version,
+                boot_id=record.boot_id,
+                action_code=record.action_code,
+                args=record.args,
+                issued_unix_s=record.issued_unix_s,
+                expires_unix_s=record.expires_unix_s,
+                tx_id=record.tx_id,
+                status=body.status.name.lower(),
+                ack_status=body.status,
+                executed_unix_s=body.executed_unix_s,
+                cmd_high_water=body.cmd_high_water,
+                effect_count=body.effect_count,
+            )
+            self._cmd_history[(node_id, cmd_id)] = updated
+            current_in_flight = self._in_flight_cmd.get(node_id)
+            if current_in_flight is not None and current_in_flight.cmd_id == cmd_id:
+                self._in_flight_cmd.pop(node_id, None)
+            self.counters.cmd_ack_accepted += 1
+
+            ts1_tx: DownlinkTxDirective | None = None
+            suppressed = False
+            if body.status is CmdAckStatus.REJECT_CLOCK_UNSYNCED:
+                ts1_result = self.issue_time_sync(
+                    node_id=node_id,
+                    boot_id=header.boot_id,
+                    enforce_cooldown=True,
+                    now=current,
+                )
+                if ts1_result.status == "issued":
+                    ts1_tx = ts1_result.tx
+                elif ts1_result.status == "cooldown_suppressed":
+                    suppressed = True
+
+            return CmdAckHandlingResult(
+                status="accepted",
+                node_id=node_id,
+                gateway_id=gateway_id,
+                cmd_id=cmd_id,
+                command=updated,
+                ts1_tx=ts1_tx,
+                ts1_suppressed_by_cooldown=suppressed,
+            )
+
+    # ------------------------------------------------------------------
+    # TS1 authenticated time-sync issuer with anti-storm cooldown
+    # ------------------------------------------------------------------
+
+    def issue_time_sync(
+        self,
+        *,
+        node_id: str,
+        boot_id: int | None = None,
+        error_s: int = TS1_DEFAULT_ERROR_S,
+        max_age_s: int = TS1_DEFAULT_MAX_AGE_S,
+        enforce_cooldown: bool = False,
+        now: datetime | None = None,
+    ) -> TimeSyncIssueResult:
+        current = _utc_now(now)
+        now_unix_s = int(current.timestamp())
+        with self._lock:
+            if not 0 <= error_s <= TS1_MAX_ERROR_S:
+                return TimeSyncIssueResult(
+                    status="rejected", node_id=node_id, code="invalid_error_s"
+                )
+            if not TS1_MIN_MAX_AGE_S <= max_age_s <= TS1_MAX_MAX_AGE_S:
+                return TimeSyncIssueResult(
+                    status="rejected", node_id=node_id, code="invalid_max_age_s"
+                )
+            node, route, lease, err = self._active_route_and_lease(node_id, now=current)
+            if err is not None or node is None or route is None or lease is None:
+                return TimeSyncIssueResult(status="rejected", node_id=node_id, code=err)
+
+            if enforce_cooldown and self.ts1_cooldown_s > 0:
+                last_at = self._last_ts1_at.get(node_id)
+                if (
+                    last_at is not None
+                    and (current - last_at).total_seconds() < self.ts1_cooldown_s
+                ):
+                    self.counters.ts1_cooldown_suppressed += 1
+                    return TimeSyncIssueResult(
+                        status="cooldown_suppressed",
+                        node_id=node_id,
+                        code="ts1_cooldown_active",
+                    )
+
+            target_boot_id = boot_id if boot_id is not None else node.last_boot_id
+            if target_boot_id is None or target_boot_id < 1:
+                return TimeSyncIssueResult(
+                    status="rejected", node_id=node_id, code="node_boot_id_unknown"
+                )
+
+            sync_seq = self._next_sync_seq.get(node_id, 0) + 1
+            self._next_sync_seq[node_id] = sync_seq
+
+            header = FrameHeader(
+                frame_type=FrameType.TIME_SYNC,
+                flags=0,
+                src_short=lease.short_addr,
+                dst_short=node.lora_short_addr,
+                key_epoch=node.lora_key_epoch,
+                boot_id=target_boot_id,
+                seq=sync_seq,
+            )
+            body = TimeSyncBody(
+                path_version=route.path_version,
+                unix_s=now_unix_s,
+                error_s=error_s,
+                max_age_s=max_age_s,
+            )
+            frame_bytes = encode_frame(
+                header=header,
+                body=body,
+                system_id=self.system_id,
+                root_key=node.node_root_key,
+            )
+
+            tx_id = f"ts1-{node.lora_short_addr:04x}-{sync_seq}"
+            tx_payload: dict[str, Any] = {
+                "schema": "gh.lora.tx/1",
+                "tx_id": tx_id,
+                "target_node_id": node.node_id,
+                "target_short_addr": node.lora_short_addr,
+                "channel": lease.channel,
+                "path_version": route.path_version,
+                "expires_at_s": now_unix_s + TS1_TX_TTL_S,
+                "kind": "time_sync",
+                "frame_b64": base64.b64encode(frame_bytes).decode("ascii"),
+            }
+            self._last_ts1_at[node_id] = current
+            self.counters.ts1_issued += 1
+
+            directive = DownlinkTxDirective(
+                gateway_id=route.active_gateway_id,
+                topic=gateway_tx_topic(self.system_id, route.active_gateway_id),
+                payload=tx_payload,
+                frame_bytes=frame_bytes,
+            )
+            return TimeSyncIssueResult(
+                status="issued",
+                node_id=node_id,
+                sync_seq=sync_seq,
+                tx=directive,
+            )

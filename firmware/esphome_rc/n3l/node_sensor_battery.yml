@@ -1,0 +1,85 @@
+# N3-L Battery-Powered Monitoring Node (Mode 3 idle sleep -> Mode 0 wake/TX -> Mode 3 sleep, Q-V1.2).
+# Non-production M6 template: no secrets, no real MACs, keys provisioned via Wi-Fi direct registration.
+
+substitutions:
+  device_name: "gh-n3l-node-sensor"
+  system_id: "gh_n3l_template"
+  short_addr: "4"
+  primary_gw_short: "1"
+  backup_gw_short: "3"
+  lora_channel: "23"
+  lora_net_id: "0"
+
+esphome:
+  name: ${device_name}
+  friendly_name: "Greenhouse N3-L Battery Sensor Node"
+  min_version: 2026.4.3
+
+esp32:
+  board: esp32-c6-devkitc-1
+  variant: ESP32C6
+  flash_size: 8MB
+  cpu_frequency: 80MHz
+  framework:
+    type: esp-idf
+    sdkconfig_options:
+      CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG: "y"
+      CONFIG_ESP_CONSOLE_SECONDARY_NONE: "y"
+      CONFIG_ESP_MAIN_TASK_STACK_SIZE: "16384"
+
+logger:
+  level: INFO
+  hardware_uart: USB_SERIAL_JTAG
+
+external_components:
+  - source:
+      type: local
+      path: ../components
+    components:
+      - greenhouse_n3l_core
+      - greenhouse_n3l_node
+
+greenhouse_n3l_core: {}
+
+binary_sensor:
+  - platform: gpio
+    id: pwr_st_sensor
+    name: "Mains Power Present"
+    pin:
+      number: GPIO0
+      mode:
+        input: true
+
+sensor:
+  - platform: adc
+    id: vbat_adc_sensor
+    name: "Battery Voltage"
+    pin: GPIO1
+    attenuation: 12db
+    update_interval: 45s
+
+# Confirmed ESP32-C6 board pinout:
+# UART1 TX=GPIO19, RX=GPIO18, M0=GPIO10, M1=GPIO11, AUX=GPIO20, PWR_ST=GPIO0, VBAT_ADC=GPIO1
+# Mode 2 C2 boot apply -> Mode 3 deep sleep idle (never Mode 1 WOR), 10 dBm default, failover <= 120 s.
+greenhouse_n3l_node:
+  id: n3l_node
+  system_id: ${system_id}
+  short_addr: ${short_addr}
+  role: sensor_battery
+  primary_gw_short: ${primary_gw_short}
+  backup_gw_short: ${backup_gw_short}
+  key_epoch: 1
+  channel: ${lora_channel}
+  net_id: ${lora_net_id}
+  tx_power_dbm: 10
+  telem_period: 45s
+  telem_jitter: 5s
+  probe_interval: 30s
+  uart_port: 1
+  tx_pin: 19
+  rx_pin: 18
+  m0_pin: 10
+  m1_pin: 11
+  aux_pin: 20
+  pwr_st_sensor_id: pwr_st_sensor
+  vbat_sensor_id: vbat_adc_sensor

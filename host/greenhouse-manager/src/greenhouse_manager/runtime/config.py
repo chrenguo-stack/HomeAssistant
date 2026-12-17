@@ -167,6 +167,7 @@ class Settings:
     node_ota_sync_interval_s: int = 3600
     node_ota_max_concurrent_jobs: int = 1
     node_ota_job_timeout_s: int = 600
+    n3l_enabled: bool = False
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -370,6 +371,7 @@ class Settings:
                 os.getenv("GH_NODE_OTA_MAX_CONCURRENT_JOBS", "1")
             ),
             node_ota_job_timeout_s=int(os.getenv("GH_NODE_OTA_JOB_TIMEOUT_S", "600")),
+            n3l_enabled=_env_bool("GREENHOUSE_N3L_ENABLED", False),
         )
         settings.validate()
         return settings

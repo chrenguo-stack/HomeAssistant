@@ -147,3 +147,58 @@ def t1_homeassistant_ota_state_topic(system_id: str) -> str:
 
 def t1_homeassistant_ota_attributes_topic(system_id: str) -> str:
     return f"gh/v1/{system_id}/state/t1/homeassistant/ota/attributes"
+
+
+_GATEWAY_FRAME_RE = re.compile(
+    rf"^gh/v1/(?P<system_id>{_ID})/ingress/gateway/(?P<gateway_id>{_ID})/(?P<node_id>{_ID})/frame$"
+)
+_GATEWAY_STATUS_RE = re.compile(
+    rf"^gh/v1/(?P<system_id>{_ID})/ingress/gateway/(?P<gateway_id>{_ID})/status$"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class GatewayFrameTopic:
+    system_id: str
+    gateway_id: str
+    node_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class GatewayStatusTopic:
+    system_id: str
+    gateway_id: str
+
+
+def gateway_frame_subscription(system_id: str) -> str:
+    return f"gh/v1/{system_id}/ingress/gateway/+/+/frame"
+
+
+def gateway_status_subscription(system_id: str) -> str:
+    return f"gh/v1/{system_id}/ingress/gateway/+/status"
+
+
+def parse_gateway_frame_topic(topic: str) -> GatewayFrameTopic:
+    match = _GATEWAY_FRAME_RE.fullmatch(topic)
+    if match is None:
+        raise ValueError(f"Unsupported gateway frame topic: {topic}")
+    return GatewayFrameTopic(
+        system_id=match.group("system_id"),
+        gateway_id=match.group("gateway_id"),
+        node_id=match.group("node_id"),
+    )
+
+
+def parse_gateway_status_topic(topic: str) -> GatewayStatusTopic:
+    match = _GATEWAY_STATUS_RE.fullmatch(topic)
+    if match is None:
+        raise ValueError(f"Unsupported gateway status topic: {topic}")
+    return GatewayStatusTopic(
+        system_id=match.group("system_id"),
+        gateway_id=match.group("gateway_id"),
+    )
+
+
+def gateway_tx_topic(system_id: str, gateway_id: str) -> str:
+    return f"gh/v1/{system_id}/out/gateway/{gateway_id}/tx"
+

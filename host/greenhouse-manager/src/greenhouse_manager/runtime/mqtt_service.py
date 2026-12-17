@@ -22,6 +22,8 @@ from .history_replay import HistoryReplayProcessor, HistoryReplayResult
 from .history_store import HistoryStore
 from .history_worker import HistoryReplayWorker, HistoryWorkItem
 from .ingest import PublishMessage, TelemetryProcessor
+from .n3l_ingress import N3lIngressCoordinator, peek_gateway_frame_schema
+from .n3l_router import N3lRouter
 from .node_ota_http import NodeOtaDownloadServer
 from .node_ota_manager import NodeOtaManager
 from .pairing_intake import (
@@ -36,11 +38,15 @@ from .t1_ota_manager import OtaControlError, T1OtaManager
 from .topics import (
     canonical_telemetry_subscription,
     diagnostic_topic,
+    gateway_frame_subscription,
+    gateway_status_subscription,
     history_replay_subscription,
     ingress_subscription,
     node_ota_ha_control_subscription,
     node_ota_status_subscription,
     parse_canonical_telemetry_topic,
+    parse_gateway_frame_topic,
+    parse_gateway_status_topic,
     parse_history_replay_topic,
     parse_node_ota_ha_control_topic,
     parse_node_ota_status_topic,
@@ -78,6 +84,7 @@ class ManagerMqttService:
         ota_manager: T1OtaManager | None = None,
         node_ota_manager: NodeOtaManager | None = None,
         node_ota_server: NodeOtaDownloadServer | None = None,
+        n3l_ingress: N3lIngressCoordinator | None = None,
     ) -> None:
         settings.validate()
         self.settings = settings
@@ -87,6 +94,17 @@ class ManagerMqttService:
             dedup_capacity=settings.dedup_capacity,
             stale_after_s=settings.stale_after_s,
         )
+        self.n3l_ingress: N3lIngressCoordinator | None = None
+        if settings.n3l_enabled:
+            if n3l_ingress is not None:
+                if n3l_ingress.system_id != settings.system_id:
+                    raise ValueError("n3l_ingress system_id does not match manager system_id")
+                self.n3l_ingress = n3l_ingress
+            else:
+                self.n3l_ingress = N3lIngressCoordinator(
+                    router=N3lRouter(system_id=settings.system_id),
+                    processor=self.processor,
+                )
         self.discovery = HomeAssistantDiscovery(
             system_id=settings.system_id,
             prefix=settings.ha_discovery_prefix,
@@ -415,6 +433,9 @@ class ManagerMqttService:
         if self.node_ota_manager is not None:
             topics.append(node_ota_status_subscription(self.settings.system_id))
             topics.append(node_ota_ha_control_subscription(self.settings.system_id))
+        if self.settings.n3l_enabled and self.n3l_ingress is not None:
+            topics.append(gateway_frame_subscription(self.settings.system_id))
+            topics.append(gateway_status_subscription(self.settings.system_id))
         for topic in topics:
             result, _mid = client.subscribe(topic, qos=1)
             if result != mqtt.MQTT_ERR_SUCCESS:
@@ -661,10 +682,99 @@ class ManagerMqttService:
         )
         return True
 
+    def _on_n3l_message(self, message: mqtt.MQTTMessage) -> bool:
+        if not self.settings.n3l_enabled or self.n3l_ingress is None:
+            return False
+
+        try:
+            status_topic = parse_gateway_status_topic(message.topic)
+        except ValueError:
+            status_topic = None
+        if status_topic is not None:
+            if status_topic.system_id != self.settings.system_id:
+                return True
+            with self._lifecycle_lock:
+                status_result = self.n3l_ingress.process_gateway_status(
+                    message.topic,
+                    message.payload,
+                )
+            if status_result.status == "accepted":
+                _LOGGER.debug(
+                    "Accepted N3-L gateway status gateway=%s",
+                    status_result.gateway_id,
+                )
+            else:
+                _LOGGER.warning(
+                    "Rejected N3-L gateway status gateway=%s code=%s",
+                    status_result.gateway_id,
+                    status_result.code,
+                )
+            return True
+
+        try:
+            frame_topic = parse_gateway_frame_topic(message.topic)
+        except ValueError:
+            frame_topic = None
+        if frame_topic is None:
+            return False
+        if peek_gateway_frame_schema(message.payload) == "gh.relay/2":
+            return False
+        if frame_topic.system_id != self.settings.system_id:
+            return True
+
+        with self._lifecycle_lock:
+            result = self.n3l_ingress.process_gateway_frame(
+                message.topic,
+                message.payload,
+            )
+
+        canonical_document: dict[str, Any] | None = None
+        for outgoing in result.messages:
+            self._publish(outgoing)
+            if outgoing.topic.endswith("/telemetry") and isinstance(outgoing.payload, dict):
+                canonical_document = outgoing.payload
+
+        if canonical_document is not None:
+            self._publish_discovery(canonical_document)
+            raw_fw = canonical_document.get("fw_version")
+            self._observe_node_ota_telemetry(
+                str(canonical_document["node_id"]),
+                fw_version=raw_fw if isinstance(raw_fw, str) else None,
+                ingress_source="relay",
+            )
+
+        if result.status == "accepted":
+            _LOGGER.info(
+                "Accepted N3-L frame type=%s gateway=%s node=%s key=%s",
+                result.frame_type,
+                result.gateway_id,
+                result.node_id,
+                result.dedup_key,
+            )
+        elif result.status == "duplicate":
+            _LOGGER.debug(
+                "Ignored duplicate N3-L frame type=%s gateway=%s node=%s code=%s",
+                result.frame_type,
+                result.gateway_id,
+                result.node_id,
+                result.code,
+            )
+        else:
+            _LOGGER.warning(
+                "Rejected N3-L frame type=%s gateway=%s node=%s code=%s",
+                result.frame_type,
+                result.gateway_id,
+                result.node_id,
+                result.code,
+            )
+        return True
+
     def _on_message(self, client: mqtt.Client, userdata: Any, message: mqtt.MQTTMessage) -> None:
         if self._on_ota_message(message):
             return
         if self._on_node_ota_message(message):
+            return
+        if self._on_n3l_message(message):
             return
 
         if self.pairing_processor is not None and message.topic.startswith("gh/bootstrap/v1/node/"):

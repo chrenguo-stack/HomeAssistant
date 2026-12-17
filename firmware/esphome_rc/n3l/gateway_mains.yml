@@ -1,0 +1,82 @@
+# ==============================================================================
+# Greenhouse N3-L Mains LoRa Gateway (ESP32-C6 + EWM22M-400T22S)
+# ==============================================================================
+# SAFETY RED LINE:
+#   Attach a 50-ohm 433 MHz IPEX antenna before powering or flashing this board.
+# SECURITY:
+#   Never commit real Wi-Fi/MQTT credentials, MAC addresses, or cluster_link_key.
+#   Gateways NEVER hold any node_root_key (ADR-0012 #3 / #6).
+# ==============================================================================
+
+substitutions:
+  gateway_name: n3l-gateway-mains
+  friendly_name: Greenhouse N3-L Mains Gateway
+  system_id: gh_lab_01
+  gateway_id: gw_n3l_01
+  local_short_addr: "0x0001"
+  net_id: "0x42"
+  channel: "23"          # 433.125 MHz (410.125 + 23)
+  tx_power_dbm: "10"     # M5 iron rule: default 10 dBm until M7 droop characterization
+  standby_gateway: "false"
+  accepting_nodes: "true"
+  fw_version: n3l-m6-dev
+
+esphome:
+  name: ${gateway_name}
+  friendly_name: ${friendly_name}
+  min_version: 2026.4.3
+
+esp32:
+  board: esp32-c6-devkitm-1
+  variant: ESP32C6
+  flash_size: 8MB
+  framework:
+    type: esp-idf
+
+logger:
+  level: INFO
+  hardware_uart: USB_SERIAL_JTAG
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+mqtt:
+  broker: !secret mqtt_broker
+  port: !secret mqtt_port
+  username: !secret mqtt_username
+  password: !secret mqtt_password
+  discovery: false
+
+external_components:
+  - source:
+      type: local
+      path: ../components
+    components:
+      - greenhouse_n3l_core
+      - greenhouse_n3l_gateway
+
+greenhouse_n3l_core: {}
+
+greenhouse_n3l_gateway:
+  system_id: ${system_id}
+  gateway_id: ${gateway_id}
+  fw_version: ${fw_version}
+  uart_num: 1
+  tx_pin: 19
+  rx_pin: 18
+  m0_pin: 10
+  m1_pin: 11
+  aux_pin: 20
+  local_short_addr: ${local_short_addr}
+  net_id: ${net_id}
+  channel: ${channel}
+  tx_power_dbm: ${tx_power_dbm}
+  standby_gateway: ${standby_gateway}
+  accepting_nodes: ${accepting_nodes}
+  mains_powered: true
+  heartbeat_interval_ms: 15000
+  max_children: 20
+  max_tx_queue: 16
+  max_tx_queue_per_child: 4
+  cluster_link_key_hex: !secret n3l_cluster_link_key_hex
