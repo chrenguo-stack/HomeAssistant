@@ -362,6 +362,7 @@ void N3lEwm22mBench::send_time_sync(std::uint32_t target_boot) {
     p[16] = 0;
     p[17] = 1; // error_bound = 1 s
     if (send_signed_frame('T', p, sizeof(p))) {
+        gw_last_ts1_tx_ms_ = port_->now_ms();
         ESP_LOGI(TAG, "[M5-B5] GW TX TS1 sync: target_boot=%" PRIu32 " sync_seq=%" PRIu32 " unix_s=%llu err=1s",
                  target_boot, sync_seq_, static_cast<unsigned long long>(unix_s));
     }
@@ -390,8 +391,8 @@ void N3lEwm22mBench::print_rtt_summary() {
     const auto p50 = s[(s.size() * 50 + 99) / 100 - 1];
     const auto p95 = s[(s.size() * 95 + 99) / 100 - 1];
     const auto p99 = s[(s.size() * 99 + 99) / 100 - 1];
-    ESP_LOGI(TAG, "[M5-B4] CTRL STATS: confirmed=%" PRIu32 "/%" PRIu32 " P50=%" PRIu32 "ms P95=%" PRIu32 "ms P99=%" PRIu32 "ms Max=%" PRIu32 "ms",
-             gw_cmd_confirmed_, gw_cmd_sent_, p50, p95, p99, s.back());
+    ESP_LOGI(TAG, "[M5-B4] CTRL STATS: confirmed=%" PRIu32 "/%" PRIu32 " unsynced_nacks=%" PRIu32 " P50=%" PRIu32 "ms P95=%" PRIu32 "ms P99=%" PRIu32 "ms Max=%" PRIu32 "ms",
+             gw_cmd_confirmed_, gw_cmd_sent_, gw_unsynced_nacks_, p50, p95, p99, s.back());
 }
 
 void N3lEwm22mBench::poll_rx() {
@@ -485,8 +486,15 @@ void N3lEwm22mBench::handle_frame(char type, const std::uint8_t* p, std::size_t 
                     ESP_LOGI(TAG, "[M5-B5] GW RX ACK id=%" PRIu32 " REPLAY_GUARD_OK effects=%" PRIu32 " (zero repeat!)",
                              cid, eff);
                 } else {
+                    ++gw_unsynced_nacks_;
                     ESP_LOGI(TAG, "[M5-B5] GW RX NACK id=%" PRIu32 " REJECT_CLOCK_UNSYNCED effects=%" PRIu32 " (fail-closed PASS!)",
                              cid, eff);
+                    const std::uint64_t now = port_->now_ms();
+                    if (gw_last_node_boot_ != 0 &&
+                        (gw_last_ts1_tx_ms_ == 0 || now - gw_last_ts1_tx_ms_ >= 3000ULL)) {
+                        port_->sleep_ms(300);
+                        send_time_sync(gw_last_node_boot_);
+                    }
                 }
             }
         }

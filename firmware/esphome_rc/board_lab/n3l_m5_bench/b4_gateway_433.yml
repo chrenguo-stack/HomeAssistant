@@ -45,4 +45,4 @@ n3l_ewm22m_bench:
   net_id: 0x42
   channel: 23          # 433.125 MHz (410.125 + 23)
   tx_power_dbm: 10     # Start with lowest bench power (10 dBm)
-  control_interval_ms: 15000
+  control_interval_ms: 17300  # Coprime with 10000ms sample period to avoid LCM=30s lock-step collisions

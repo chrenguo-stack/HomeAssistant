@@ -114,6 +114,8 @@ private:
     std::uint32_t gw_last_dup_id_{0};
     std::uint32_t gw_cmd_confirmed_{0};
     std::uint32_t gw_cmd_sent_{0};
+    std::uint32_t gw_unsynced_nacks_{0};
+    std::uint64_t gw_last_ts1_tx_ms_{0};
     std::vector<std::uint32_t> gw_rtts_ms_;
 
     // Stream frame parser buffer: magic "NL"(2) + type(1) + len(1) + payload(len) + tag(16)
