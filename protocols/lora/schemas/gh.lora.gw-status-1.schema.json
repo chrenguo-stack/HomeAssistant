@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://greenhouse.local/schemas/gh.lora.gw-status-1.schema.json",
+  "title": "Greenhouse N3-L Gateway Status Heartbeat v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "gateway_id",
+    "short_addr",
+    "uptime_s",
+    "accepting_nodes",
+    "mains_powered",
+    "radio_healthy",
+    "active_children"
+  ],
+  "properties": {
+    "schema": {
+      "const": "gh.lora.gw-status/1"
+    },
+    "gateway_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{3,64}$"
+    },
+    "short_addr": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65534
+    },
+    "uptime_s": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "accepting_nodes": {
+      "type": "boolean"
+    },
+    "mains_powered": {
+      "type": "boolean"
+    },
+    "radio_healthy": {
+      "type": "boolean"
+    },
+    "active_children": {
+      "type": "array",
+      "maxItems": 20,
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_-]{3,64}$"
+      }
+    },
+    "tx_queue_depth": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 64
+    },
+    "dropped_frames": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "fw_version": {
+      "type": "string",
+      "maxLength": 64
+    }
+  }
+}

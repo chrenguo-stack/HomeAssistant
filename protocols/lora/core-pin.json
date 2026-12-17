@@ -1,0 +1,38 @@
+{
+  "schema": "gh.n3l.core-pin/1",
+  "pinned_at": "2026-12-17",
+  "upstream_repo": "chrenguo-stack/Greenhouse-LoRa-Core",
+  "upstream_branch": "docs/m5-two-board-bench-progress",
+  "upstream_pr": 49,
+  "upstream_commit": "563ab22c550ef457c48c30e5567cbe4c441b91c3",
+  "upstream_ci_run_id": 50072856088,
+  "profile": "Q-V1.2",
+  "synced_files": [
+    {
+      "upstream_path": "include/greenhouse_lora/ewm22m.hpp",
+      "local_path": "firmware/esphome_rc/components/greenhouse_n3l_core/greenhouse_lora/ewm22m.hpp",
+      "sha256": "59c71dc1632c58c203c536cd01c6a28a340ff7759f98a9d91219332c6c936492"
+    },
+    {
+      "upstream_path": "src/ewm22m.cpp",
+      "local_path": "firmware/esphome_rc/components/greenhouse_n3l_core/ewm22m.cpp",
+      "sha256": "d39a7672d5caeb28f30fec1b5df8a413ffc255a0e0435e2b1dfdba5fd35f80b7"
+    }
+  ],
+  "m5_hardware_iron_rules": [
+    "Explicitly clear EWM22M CRYPT_H/CRYPT_L (0x07..0x08 = 0x00, 0x00) on every C2 config apply.",
+    "Always enter Mode 2 (M1=1, M0=0, 9600 8N1) on ESP32-C6 boot and reconfigure explicitly; never assume factory RAM defaults.",
+    "Never schedule node telemetry and gateway downlink on fixed harmonic periods; add bounded random jitter and retain CLOCK_UNSYNCED -> automatic TS1 resync.",
+    "Keep 10 dBm TX power default until M7 measures 22 dBm peak rail droop on 5V_RAIL-B and battery boost supply."
+  ],
+  "isolation_boundary": {
+    "public_repo_excludes": [
+      "board_pinout",
+      "netlist_names",
+      "real_mac_or_serial",
+      "esphome_product_configs",
+      "private_credentials_or_evidence"
+    ],
+    "main_merge_authorized": false
+  }
+}
