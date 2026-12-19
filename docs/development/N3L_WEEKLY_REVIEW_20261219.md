@@ -6,6 +6,8 @@
 
 `STATUS=REVIEW_ONLY` · `PHYSICAL_USE_READY=false` · `PRODUCTION_AUTHORITY=false`
 
+[直接查看六项修复参考与回归用例](#7-修复参考)
+
 ## 1. 本周完成到了哪一步
 
 | 交付 | 复核判断 | 管理含义 |
@@ -172,6 +174,122 @@ ESPHome 2026.4.3 对 `gateway_mains.yml`、`node_control_mains.yml`、`node_sens
 | 5 | 维护者单独审阅 R09 和两仓集成顺序 | 核对旁支、合并候选树、对外资料边界及回退。合并、现场验证和发布均需另行决策 |
 
 **本次归档范围**为本报告、[已知问题 KF-179～184](KNOWN_FAILURES_AND_REGRESSION_GUARDS.md)和[结构化复测证据](../test-evidence/index.jsonl)。归档分支以 #840 为父提交，仅供审阅，不应将其整体合入 main。未修改实现、上游 PR、工作流或生产授权。没有新采集的实机原始数据。
+
+## 7. 修复参考
+
+**适用版本**为 [#840 的 3ac2b4b8](https://github.com/chrenguo-stack/HomeAssistant/commit/3ac2b4b8852185ad4688cc3533f5f8778efbbbf1)。以下是供开发者采用的建议。KF-179 的打包方案已做隔离验证，其余五项给出实现思路和验收用例。六项均保持 OPEN。建议每项先在原版上保留失败用例，再用同一输入验证修订版。第 4 节的原始观测结果保持不变。
+
+### KF-179 · 将嵌套头文件显式加入生成项目
+
+ESPHome 2026.4.3 的 `loader.py` 只枚举组件包的直接文件。`writer.py` 同步组件源文件之后，ESP32 平台还会复制显式登记的附加文件。利用这一顺序，可以保留驱动原有的目录结构和两个上游文件的内容。
+
+**参考改法**　将 [greenhouse_n3l_core/__init__.py](https://github.com/chrenguo-stack/HomeAssistant/blob/3ac2b4b8852185ad4688cc3533f5f8778efbbbf1/firmware/esphome_rc/components/greenhouse_n3l_core/__init__.py) 中的导入和 `to_code` 调整如下。第一参数相对生成项目根目录，因此包含 `src/`。第二参数从组件文件自身定位，避免依赖构建机目录。
+
+```python
+from __future__ import annotations
+
+from pathlib import Path
+
+import esphome.config_validation as cv
+from esphome.components.esp32 import add_extra_build_file, include_builtin_idf_component
+
+DEPENDENCIES = ["esp32"]
+CONFIG_SCHEMA = cv.Schema({})
+
+
+async def to_code(config: dict) -> None:
+    include_builtin_idf_component("mbedtls")
+    include_builtin_idf_component("nvs_flash")
+    include_builtin_idf_component("driver")
+    include_builtin_idf_component("esp_timer")
+    add_extra_build_file(
+        "src/esphome/components/greenhouse_n3l_core/greenhouse_lora/ewm22m.hpp",
+        Path(__file__).parent / "greenhouse_lora" / "ewm22m.hpp",
+    )
+```
+
+**隔离验证**　只在临时副本修改以上文件。对网关、市电节点、电池节点分别从空构建目录开始，连续两轮执行 `esphome compile --only-generate <配置文件>`。每轮都用 `cmp` 对比生成树和源树的驱动头文件、实现文件，并在各自生成的 `src` 下执行以下检查。
+
+```sh
+g++ -std=c++17 -I. -fsyntax-only esphome/components/greenhouse_n3l_core/ewm22m.cpp
+```
+
+首次 3/3、再次 3/3 均通过，驱动两文件与 [core-pin.json](https://github.com/chrenguo-stack/HomeAssistant/blob/3ac2b4b8852185ad4688cc3533f5f8778efbbbf1/protocols/lora/core-pin.json) 一致。对照为第 5 节原版缺件结果。记录见 [EV-20261219-007](../test-evidence/index.jsonl)。此检查只覆盖生成树中的驱动，下一步应在固定工具链下完整编译三个目标，检查链接结果和固件摘要。不要用仓库源目录的额外 `-I` 掩盖生成树缺件。
+
+### KF-180 · 把首次新样本发送放回切换当次唤醒
+
+**修改位置**　[run_battery_cycle](https://github.com/chrenguo-stack/HomeAssistant/blob/3ac2b4b8852185ad4688cc3533f5f8778efbbbf1/firmware/esphome_rc/components/greenhouse_n3l_node/n3l_node.cpp#L373-L436)、[commit_handover](https://github.com/chrenguo-stack/HomeAssistant/blob/3ac2b4b8852185ad4688cc3533f5f8778efbbbf1/firmware/esphome_rc/components/greenhouse_n3l_node/n3l_node.cpp#L490-L548) 和 [探测响应处理](https://github.com/chrenguo-stack/HomeAssistant/blob/3ac2b4b8852185ad4688cc3533f5f8778efbbbf1/firmware/esphome_rc/components/greenhouse_n3l_node/n3l_node.cpp#L818-L840)。
+
+1. 在本轮探测前记录是否已向旧网关发送、原活动网关和路径版本。把 `commit_handover` 的实际返回值传给本轮调用者。当前函数先保存路径、后发送交接帧，单看 `active_gw` 已变化会误把发送失败当成成功。
+2. 从已绑定主网关切换且交接帧成功发出后，在 `BatterySleepGuard` 退出前重新取样，使用当前单调时间和新采样序号向新网关发送一次。可增加由组件提供的采样回调，避免把同一份旧读数改序号后重复上报。初始发现或本轮已向新网关发过样本时跳过该分支。
+3. 交接或新样本发送失败时保留明确的失败状态，安排有上限的恢复尝试。禁止无限等待，禁止回退已保存的路径版本。每条退出路径检查无线模组能否回到 Mode 3。
+
+**回归用例**　扩展 [test_m6_05_battery_failover_within_120s](https://github.com/chrenguo-stack/HomeAssistant/blob/3ac2b4b8852185ad4688cc3533f5f8778efbbbf1/firmware/esphome_rc/tests/test_greenhouse_n3l_node.cpp#L527-L590)，保留原 136.950 秒反例。先断言第二次唤醒出现 `HANDOVER → 新 TELEM`，再由网关和 Manager 分别记录首次有效接收及接纳时点。统一以主网关失效为零点，按 Q3 核对备网关首样送达 ≤120 秒，同时报告到 Manager 的总耗时。[现有模拟串口](https://github.com/chrenguo-stack/HomeAssistant/blob/3ac2b4b8852185ad4688cc3533f5f8778efbbbf1/firmware/esphome_rc/tests/test_greenhouse_n3l_node.cpp#L86-L108)读空时不会扣除超时，需让模拟时钟计入探测、忙等待和传输耗时。另测丢交接帧、首样失败和跨周期抖动，记录新增唤醒时长。
+
+### KF-181 · 从正式注册档案恢复三端状态
+
+**建议入口**　沿用 [Wi-Fi 直连注册约定](https://github.com/chrenguo-stack/HomeAssistant/blob/3ac2b4b8852185ad4688cc3533f5f8778efbbbf1/protocols/lora/gh-n3l-mqtt-v1.md#L39-L50)。同一份已验证的注册结果分别提供三端所需字段，先检查系统域、网络号、角色、短地址唯一性和配置版本。
+
+| 位置 | 建议接入方式 | 失败时的行为 |
+| --- | --- | --- |
+| [Manager 工厂](https://github.com/chrenguo-stack/HomeAssistant/blob/3ac2b4b8852185ad4688cc3533f5f8778efbbbf1/host/greenhouse-manager/src/greenhouse_manager/runtime/n3w_manager_runtime_wiring.py#L638-L663) | 功能开启时构建协调器，加载网关租约、节点档案和规范遥测入口。依次调用 `register_gateway_lease`、`register_node`，再按已确认路径调用 [bind_node_path](https://github.com/chrenguo-stack/HomeAssistant/blob/3ac2b4b8852185ad4688cc3533f5f8778efbbbf1/host/greenhouse-manager/src/greenhouse_manager/runtime/n3l_router.py#L493-L520)。将完整对象传给服务 | 缺失或过期租约保持拒绝。已恢复相同路径时不重复绑定，旧版本不得覆盖当前路径。关闭开关时维持 N3-W 原有行为 |
+| [节点启动](https://github.com/chrenguo-stack/HomeAssistant/blob/3ac2b4b8852185ad4688cc3533f5f8778efbbbf1/firmware/esphome_rc/components/greenhouse_n3l_node/n3l_node.cpp#L1014-L1032) | 在构造 `N3lNode` 前完成受保护配置加载和有效性检查，区分未注册、已注册、已撤销 | 对不完整配置停止业务收发并提供可诊断原因。不得将测试材料写入模板或日志 |
+| [网关子节点表](https://github.com/chrenguo-stack/HomeAssistant/blob/3ac2b4b8852185ad4688cc3533f5f8778efbbbf1/firmware/esphome_rc/components/greenhouse_n3l_gateway/n3l_gateway.cpp#L691-L730) | 按已授权映射调用 `register_child`，设置主网关活动、备网关待命。切换与撤销时同步表项和队列 | 旧路径不得重新激活。撤销时调用 `deactivate_child` 并确认排队下行清除。网关不保存节点根密钥 |
+
+**回归用例**　以 [现有 MQTT 测试](https://github.com/chrenguo-stack/HomeAssistant/blob/3ac2b4b8852185ad4688cc3533f5f8778efbbbf1/host/greenhouse-manager/tests/runtime/test_n3l_manager_integration.py#L1056-L1097)为对照，新用例只模拟外部 MQTT 和登记存储，通过正式工厂启动，不直接注入组装完成的协调器。按未注册拒收、登记后接纳、重启恢复、切备、撤销后再次拒收的顺序执行。每个阶段核对活动路径数最多为 1，重复遥测只生成一条规范记录。
+
+### KF-182 · 验证真实读数和动作结果
+
+**采样**　在 [节点组件配置](https://github.com/chrenguo-stack/HomeAssistant/blob/3ac2b4b8852185ad4688cc3533f5f8778efbbbf1/firmware/esphome_rc/components/greenhouse_n3l_node/__init__.py#L88-L124)沿用现有传感器 ID 绑定方式，在 `build_sample` 中读取值、有效性和样本年龄。按[遥测字段表](https://github.com/chrenguo-stack/HomeAssistant/blob/3ac2b4b8852185ad4688cc3533f5f8778efbbbf1/protocols/lora/gh-n3l-wire-v1.md#L67-L87)生成指标，并通过 [Manager 解码](https://github.com/chrenguo-stack/HomeAssistant/blob/3ac2b4b8852185ad4688cc3533f5f8778efbbbf1/host/greenhouse-manager/src/greenhouse_manager/runtime/n3l_wire.py#L867-L895)逐项核对。
+
+| 测试输入 | 节点期望 | Manager 期望 |
+| --- | --- | --- |
+| 温度 23.45 °C、湿度 61% | 位 0、1 置位，质量正常，原始值分别为 2345、6100 | 23.45、61，单位和字段正确 |
+| 温度 −2.50 °C | 有符号原始值 −250 | 保留负号，不能截断为 0 |
+| 已配置传感器预热、过期或故障 | 对应质量码为 1、2、3，原始值为 0 | 值为 `null` 且保留质量，不能显示为真实零值 |
+
+**执行器**　只有控制或混合角色且存在已授权的执行接口时才安装 `set_command_handler`。先核对动作、参数长度、目标通道和允许状态，再沿用[先持久化再调用](https://github.com/chrenguo-stack/HomeAssistant/blob/3ac2b4b8852185ad4688cc3533f5f8778efbbbf1/firmware/esphome_rc/components/greenhouse_n3l_node/n3l_node.cpp#L728-L771)的顺序。协议只给出通用参数范围，通道语义需服从实际设备定义。回调按执行结果返回状态，失败或结果不明不能报告 `EXEC_OK`。
+
+**回归用例**　模拟执行器记录实际调用次数。合法动作一次，重复命令不再调用。未授时、角色不符、参数无效、无回调或持久化失败均为零次。另测回调失败和执行后丢回执，检查不会自动重复动作。实物负载验证需另获授权。
+
+### KF-183 · 持久化发号与未决命令
+
+**修改位置**　[dispatch_command](https://github.com/chrenguo-stack/HomeAssistant/blob/3ac2b4b8852185ad4688cc3533f5f8778efbbbf1/host/greenhouse-manager/src/greenhouse_manager/runtime/n3l_router.py#L667-L747)、[issue_time_sync](https://github.com/chrenguo-stack/HomeAssistant/blob/3ac2b4b8852185ad4688cc3533f5f8778efbbbf1/host/greenhouse-manager/src/greenhouse_manager/runtime/n3l_router.py#L928-L974) 与 [handle_cmd_ack](https://github.com/chrenguo-stack/HomeAssistant/blob/3ac2b4b8852185ad4688cc3533f5f8778efbbbf1/host/greenhouse-manager/src/greenhouse_manager/runtime/n3l_router.py#L812-L898)。可参考 [ReplayRegistry.transaction](https://github.com/chrenguo-stack/HomeAssistant/blob/3ac2b4b8852185ad4688cc3533f5f8778efbbbf1/host/greenhouse-manager/src/greenhouse_manager/runtime/replay_registry.py#L294-L327) 的事务与异常回滚模式，为下行编号独立建表，避免与上行遥测去重混用。
+
+**建议事务顺序**　按 `(system_id, node_id, 编号用途)` 区分命令和授时计数。按节点连续递增，不能因换网关、换路径或节点重启而清零。
+
+```text
+开始写事务并串行化同一节点的分配请求
+  检查授权、路由、未决状态和计数上限
+  分配下一编号并持久化高水位
+  若为控制命令，同时保存编号、目标启动号、路径、原到期时间与未决状态
+提交成功后才允许发布
+收到回执后核对原请求归属，原子更新终态
+```
+
+首次迁移缺少可信历史下界时暂停发号，先核对存量状态。数据库不可用、提交失败或编号耗尽时停止发送并告警。提交后若进程中断，可保留未用编号的空档。重启时按原截止时间处理未决记录，不延长 10 秒窗口，不自动重发结果未知的控制动作。
+
+**回归用例**　用同一数据库发出两组 `1, 2` 后重建服务，两种用途下一编号均应大于 2。再测并发分配、提交前中断、提交后发布前中断、已发布未收回执、旧回执迟到和接近 `uint32` 上限。逐项断言不复用、无重复动作、无错误确认。
+
+### KF-184 · 保留异常存储，阻止计数倒退
+
+**修改位置**　[StateStore 接口](https://github.com/chrenguo-stack/HomeAssistant/blob/3ac2b4b8852185ad4688cc3533f5f8778efbbbf1/firmware/esphome_rc/components/greenhouse_n3l_core/n3l_state_store.h#L10-L31)、[启动计数与单调检查](https://github.com/chrenguo-stack/HomeAssistant/blob/3ac2b4b8852185ad4688cc3533f5f8778efbbbf1/firmware/esphome_rc/components/greenhouse_n3l_core/n3l_state_store.cpp#L12-L41)、[ESP NVS 读写](https://github.com/chrenguo-stack/HomeAssistant/blob/3ac2b4b8852185ad4688cc3533f5f8778efbbbf1/firmware/esphome_rc/components/greenhouse_n3l_core/n3l_state_store.cpp#L66-L121)。建议让加载结果明确区分首次初始化、有效、损坏、不兼容及 I/O 错误，避免调用方把缺失和零值混在一起。
+
+| 条件 | 参考处理 | 验收观察 |
+| --- | --- | --- |
+| 命名空间不存在 | 仅在独立注册状态也确认设备全新时允许初始化 | 已登记设备缺状态时不发业务帧、不执行控制 |
+| 字段缺失、类型错误、格式更新或空间不足 | 检查每次读取的返回值和版本，在完整验证前不覆盖版本字段。移除组件级自动整分区擦除 | 返回可区分的诊断原因，原始数据和其他命名空间不变 |
+| 保存中断或读回不一致 | 将关联状态作为一份带版本和代次的完整记录写入，提交后校验再启用。必要时使用双槽保存迁移前记录 | 不接受字段混合的快照。无法证明高水位未倒退时停控，不能直接选取较旧副本 |
+| 升级、回退或更换配置 | 在写入新格式前校验兼容性，核对 `boot_id`、`cmd_hw`、`sync_seq`、`path_ver` 和 `key_epoch` | 旧固件读不懂新格式时保留数据并停止控制，禁止重置为默认值 |
+
+**回归用例**　用可注入读写错误的存储替身扩展 [冷启动恢复测试](https://github.com/chrenguo-stack/HomeAssistant/blob/3ac2b4b8852185ad4688cc3533f5f8778efbbbf1/firmware/esphome_rc/tests/test_greenhouse_n3l_node.cpp#L837-L902)。在加载、写入、提交、读回和动作回执前分别中断并重启。每次比对高水位、动作次数和无关命名空间的哨兵值。模拟通过后再单独安排 A9 实板升级与回退。
+
+### CI 与后续验收
+
+- **先定位原失败。** 对第 5 节两项空步骤作业，先查 GitHub Annotations、运行器分配及组织策略。日志缺失时保留“原因未证实”，不要据此修改业务逻辑。
+- **补路径覆盖。** 在 [Manager 工作流](https://github.com/chrenguo-stack/HomeAssistant/blob/3ac2b4b8852185ad4688cc3533f5f8778efbbbf1/.github/workflows/greenhouse-manager-ci.yml#L24-L56)及相关固件工作流中分别检查触发器和作业内路径判断。用仅改 `protocols/lora/`、仅改 `greenhouse_n3l_*`、仅改 `n3l/*.yml` 的三个最小差异核对测试选择。至少确保对应契约、主机测试或目标构建会被选中。
+- **补时间与耗电对照。** 网关校时前暂停依赖绝对截止时间的下行，恢复后重新判定排队项。对照测试冷启动、时钟跳变和断网重连。记录实用配置中的采样间隔、探测次数、唤醒时长与送达分母，再评估切备改善的电量成本。
+- **关闭问题时记录版本。** 每项保留修复提交、失败对照、新版执行结果、未覆盖场景与证据 ID。若需撤回候选版本，先停用 N3-L，保留注册与高水位数据，确认旧版本可安全读取后再回退。
 
 ## 附录｜40 个 PR 与固定版本
 
