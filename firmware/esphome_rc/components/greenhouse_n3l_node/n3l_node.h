@@ -14,6 +14,7 @@
 #include "n3l_wire.h"
 #endif
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -360,6 +361,7 @@ public:
     void set_test_relay_switch(esphome::switch_::Switch* sw) { test_relay_switch_ = sw; }
 #endif
 
+    float get_setup_priority() const override { return esphome::setup_priority::LATE; }
     void setup() override;
     void loop() override;
     void dump_config() override;

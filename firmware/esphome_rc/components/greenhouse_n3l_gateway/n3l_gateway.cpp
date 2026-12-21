@@ -1163,7 +1163,7 @@ std::string N3lGateway::fallback_node_id(std::uint16_t short_addr) {
 #include "esphome/core/log.h"
 
 #ifdef USE_MQTT
-#include "esphome/components/mqtt/custom_mqtt_device.h"
+#include "esphome/components/mqtt/mqtt_client.h"
 #endif
 
 #include <ctime>
@@ -1302,42 +1302,52 @@ private:
 };
 
 #ifdef USE_MQTT
-class EspHomeMqttBridge final : public mqtt::CustomMQTTDevice, public greenhouse::n3l::MqttBridge {
+class EspHomeMqttBridge final : public greenhouse::n3l::MqttBridge {
 public:
     void attach_gateway(greenhouse::n3l::N3lGateway* gw) {
         gw_ = gw;
-        if (gw_ != nullptr) {
-            this->subscribe(gw_->tx_subscribe_topic(), &EspHomeMqttBridge::on_tx_message_, 1);
+        subscribed_ = false;
+        ensure_subscribed();
+    }
+
+    void ensure_subscribed() {
+        if (subscribed_ || gw_ == nullptr || mqtt::global_mqtt_client == nullptr) {
+            return;
         }
+        mqtt::global_mqtt_client->subscribe(
+            gw_->tx_subscribe_topic(),
+            [this](const std::string& /*topic*/, const std::string& payload) {
+                if (gw_ != nullptr) {
+                    (void) gw_->handle_mqtt_tx(payload, current_unix_s());
+                }
+            },
+            1);
+        subscribed_ = true;
     }
 
     bool is_connected() const override {
-        return const_cast<EspHomeMqttBridge*>(this)->mqtt::CustomMQTTDevice::is_connected();
+        return mqtt::global_mqtt_client != nullptr && mqtt::global_mqtt_client->is_connected();
     }
 
     bool publish_frame(const std::string& topic, const std::string& payload_json) override {
-        if (!this->mqtt::CustomMQTTDevice::is_connected()) return false;
-        return this->publish(topic, payload_json, 1, false);
+        if (!is_connected()) return false;
+        return mqtt::global_mqtt_client->publish(topic, payload_json, 1, false);
     }
 
     bool publish_gw_status(const std::string& topic, const std::string& payload_json) override {
-        if (!this->mqtt::CustomMQTTDevice::is_connected()) return false;
-        return this->publish(topic, payload_json, 1, false);
+        if (!is_connected()) return false;
+        return mqtt::global_mqtt_client->publish(topic, payload_json, 1, false);
     }
 
 private:
-    void on_tx_message_(const std::string& /*topic*/, const std::string& payload) {
-        if (gw_ != nullptr) {
-            (void) gw_->handle_mqtt_tx(payload, current_unix_s());
-        }
-    }
-
     greenhouse::n3l::N3lGateway* gw_ = nullptr;
+    bool subscribed_ = false;
 };
 #else
 class EspHomeMqttBridge final : public greenhouse::n3l::MqttBridge {
 public:
     void attach_gateway(greenhouse::n3l::N3lGateway*) {}
+    void ensure_subscribed() {}
     bool is_connected() const override { return false; }
     bool publish_frame(const std::string&, const std::string&) override { return false; }
     bool publish_gw_status(const std::string&, const std::string&) override { return false; }
@@ -1400,7 +1410,7 @@ void GreenhouseN3lGatewayComponent::add_authorized_child(std::uint16_t short_add
 }
 
 float GreenhouseN3lGatewayComponent::get_setup_priority() const {
-    return esphome::setup_priority::AFTER_WIFI;
+    return esphome::setup_priority::LATE;
 }
 
 void GreenhouseN3lGatewayComponent::setup() {
@@ -1440,6 +1450,9 @@ void GreenhouseN3lGatewayComponent::setup() {
 void GreenhouseN3lGatewayComponent::loop() {
     if (gateway_ == nullptr || port_ == nullptr) {
         return;
+    }
+    if (mqtt_bridge_ != nullptr) {
+        mqtt_bridge_->ensure_subscribed();
     }
     gateway_->tick(port_->now_ms(), current_unix_s());
 }

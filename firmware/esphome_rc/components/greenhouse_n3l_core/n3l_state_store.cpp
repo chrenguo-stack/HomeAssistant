@@ -5,6 +5,7 @@
 
 #if defined(ESP_PLATFORM)
 #include <nvs.h>
+#include <nvs_flash.h>
 #endif
 
 namespace greenhouse::n3l {
@@ -333,6 +334,10 @@ EspNvsStateStore::EspNvsStateStore(const char* ns) noexcept
 
 StateLoadStatus EspNvsStateStore::load_checked(PersistedState& out) {
     // Never call nvs_flash_erase() from a component: preserve shared NVS and fail closed (KF-184).
+    const esp_err_t init_err = nvs_flash_init();
+    if (init_err != ESP_OK) {
+        return StateLoadStatus::io_error;
+    }
     nvs_handle_t h{};
     const esp_err_t err = nvs_open(ns_, NVS_READONLY, &h);
     if (err == ESP_ERR_NVS_NOT_FOUND) {

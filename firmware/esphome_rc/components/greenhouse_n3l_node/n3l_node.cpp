@@ -1285,6 +1285,7 @@ void GreenhouseN3lNodeComponent::dump_config() {
                   tx_pin_, rx_pin_, m0_pin_, m1_pin_, aux_pin_);
     if (node_ && node_->is_initialized()) {
         const auto& st = node_->persisted_state();
+        (void)st;
         ESP_LOGCONFIG(kTag, "  Boot ID: %u, Path Ver: %u, Active GW: 0x%04X, Cmd HW: %u",
                       static_cast<unsigned>(st.boot_id), static_cast<unsigned>(st.path_ver),
                       static_cast<unsigned>(st.active_gw), static_cast<unsigned>(st.cmd_hw));

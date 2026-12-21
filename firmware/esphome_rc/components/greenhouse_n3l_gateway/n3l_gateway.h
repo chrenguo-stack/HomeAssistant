@@ -230,7 +230,7 @@ class EspHomeMqttBridge;
 class GreenhouseN3lGatewayComponent final : public esphome::Component {
 public:
     GreenhouseN3lGatewayComponent();
-    ~GreenhouseN3lGatewayComponent() override;
+    ~GreenhouseN3lGatewayComponent();
 
     void set_identity(const std::string& system_id, const std::string& gateway_id,
                       const std::string& fw_version);
