@@ -1,3 +1,9 @@
+### 2026-12-14 — KF-178 N3-W 远端 ESP-NOW 子节点无无线授时导致 LCD 右下角常显 `--:--` 及午夜 DLI 不清零（OPEN / DEFERRED：登记留档，待 N3-L 完成后补充开发）
+
+- 源码核实：出货板无带纽扣电池独立外置 RTC，现行 N3-W 远端 ESP-NOW 子节点仅单向上报 `uptime_ms`（由 T1 Manager 打 `received_at`），未实现经中继下发无线授时。
+- 实际影响：① [display.yml](../../firmware/esphome_rc/f1_0_rc2/packages/display.yml#L342-L347) 因 `system_time` 无 SNTP 同步，LCD 右下角持续显示 `--:--`；② [core.yml](../../firmware/esphome_rc/f1_0_rc2/packages/core.yml#L132-L144) 依赖午夜 `00:00:00` 触发的「今日累积光照（DLI）清零与较昨日对比」永不触发；③ 未来扩展远端双向控制时同样缺少绝对时间校准。
+- 处置与排期：按项目负责人决策先开分支标记留档，不打断当前 N3-L 主线，待 N3-L 完成后复用 T1 经中继/网关下发认证授时的设计统一补充开发（详见 [N3W_REMOTE_NODE_TIME_SYNC_DEFERRED_20261214.md](N3W_REMOTE_NODE_TIME_SYNC_DEFERRED_20261214.md)，`TEST_EVIDENCE_IDS=NONE_REQUIRED(design-and-backlog-doc-only)`）。
+
 ### 2026-12-08 — KF-177 双中继强弱 RSSI 优选（F6）在 ESP32-C6 双 AP 实机上连续 3/3 失效（GUARDED：已坐实根因、落地跨阶段弱信号补扫修复并通过实板全套回归）
 
 - 在精确 `main`（`fbf03554`）双 AP（Ch 3 / Ch 8）3 板物理 RF 验收中，`Board-C` 距 `Board-A` 近距无遮挡（50 cm 与 5 cm）、`Board-B` 隔墙条件下，`F6`（含热切换与冷重启）连续 3/3 选出 `Board-B`；`F6-DIAG` 已排除板卡拿反、5 cm 近场饱和与 `Board-C` 中继故障。
