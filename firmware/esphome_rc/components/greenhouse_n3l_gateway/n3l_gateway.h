@@ -23,6 +23,7 @@ namespace greenhouse::n3l {
 inline constexpr std::uint32_t kGatewayHeartbeatIntervalMs = 15000;
 inline constexpr std::size_t kGatewayMaxChildrenLimit = 20;
 inline constexpr std::size_t kGatewayMaxTxQueueLimit = 64;
+inline constexpr std::uint64_t kMinValidUnixTimeS = 1700000000ULL;
 inline constexpr std::uint8_t kProbePongFlagMqttUp = 0x01;
 inline constexpr std::uint8_t kProbePongFlagAccepting = 0x02;
 inline constexpr std::uint8_t kProbePongFlagMains = 0x04;
@@ -127,6 +128,7 @@ enum class TxAcceptResult : std::uint8_t {
     not_active_child,
     queue_full,
     duplicate_tx_id,
+    clock_unsynced,
 };
 
 struct GatewayStats {
@@ -239,6 +241,8 @@ public:
                              std::uint32_t heartbeat_interval_ms, std::size_t max_children,
                              std::size_t max_tx_queue, std::size_t max_tx_queue_per_child);
     void set_cluster_link_key_hex(const std::string& hex);
+    void add_authorized_child(std::uint16_t short_addr, const std::string& node_id, bool active,
+                              std::uint32_t path_version);
 
     void setup() override;
     void loop() override;
@@ -246,6 +250,13 @@ public:
     float get_setup_priority() const override;
 
 private:
+    struct InitialChild {
+        std::uint16_t short_addr = 0;
+        std::string node_id;
+        bool active = false;
+        std::uint32_t path_version = 1;
+    };
+
     int uart_num_ = 1;
     int tx_pin_ = 19;
     int rx_pin_ = 18;
@@ -253,6 +264,7 @@ private:
     int m1_pin_ = 11;
     int aux_pin_ = 20;
     std::string cluster_link_key_hex_;
+    std::vector<InitialChild> initial_children_;
     greenhouse::n3l::N3lGatewayConfig cfg_{};
 
     std::unique_ptr<EspIdfEwmPort> port_;

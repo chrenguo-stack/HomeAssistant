@@ -283,6 +283,14 @@ void test_boot_iron_rules() {
     // Default tx_power must be 10 dBm per M5 iron rule.
     assert(cfg.tx_power == TxPower::dbm10);
 
+    // KF-181: All-zero cluster_link_key MUST fail closed on begin().
+    {
+        N3lGateway zero_key_gw(radio, default_crypto_backend(), mqtt, cfg);
+        assert(!zero_key_gw.begin(1000));
+        assert(!zero_key_gw.initialized());
+    }
+
+    cfg.cluster_link_key.fill(0xA5);
     N3lGateway gw(radio, default_crypto_backend(), mqtt, cfg);
     assert(gw.begin(1000));
     assert(gw.initialized());
@@ -667,6 +675,13 @@ void test_downlink_tx_guards_and_queue_bounds(const std::string& vectors_path) {
     assert(sent.size() == 3 + cmd_wire.size());
     assert(sent[0] == 0x00 && sent[1] == 0x02 && sent[2] == 23);
     assert(std::equal(cmd_wire.begin(), cmd_wire.end(), sent.begin() + 3));
+    // 8b. P2-1: Unsynced gateway clock (< kMinValidUnixTimeS) MUST reject cmd_req fail-closed,
+    //     while still allowing time_sync once synced/before sync as configured.
+    assert(gw.handle_mqtt_tx(
+               make_tx_json("tx-unsynced-cmd", "node_lab_02", 0x0002, 23, 3, 1765980130ULL,
+                            "cmd_req", cmd_wire),
+               120ULL) == TxAcceptResult::clock_unsynced);
+    assert(gw.tx_queue_depth() == 0);
 }
 
 void test_heartbeat_interval_and_schema_fields() {
@@ -680,6 +695,7 @@ void test_heartbeat_interval_and_schema_fields() {
     cfg.fw_version = "n3l-m6-dev";
     cfg.local_short_addr = 0x0001;
     cfg.channel = 23;
+    cfg.cluster_link_key.fill(0x5A);
     cfg.heartbeat_interval_ms = 15000;
 
     N3lGateway gw(radio, default_crypto_backend(), mqtt, cfg);

@@ -81,6 +81,18 @@ CONFIG_SCHEMA = cv.Schema(
         cv.Optional(CONF_MAX_TX_QUEUE, default=16): cv.int_range(min=1, max=64),
         cv.Optional(CONF_MAX_TX_QUEUE_PER_CHILD, default=4): cv.int_range(min=1, max=16),
         cv.Optional(CONF_CLUSTER_LINK_KEY_HEX, default=""): _validate_cluster_link_key_hex,
+        cv.Optional("authorized_children", default=[]): cv.ensure_list(
+            cv.Schema(
+                {
+                    cv.Required("short_addr"): cv.int_range(min=0x0001, max=0xFFFE),
+                    cv.Required("node_id"): _validate_identifier,
+                    cv.Optional("active", default=True): cv.boolean,
+                    cv.Optional("path_version", default=1): cv.int_range(
+                        min=1, max=4294967295
+                    ),
+                }
+            )
+        ),
     }
 ).extend(cv.COMPONENT_SCHEMA)
 
@@ -126,3 +138,12 @@ async def to_code(config: dict) -> None:
     )
     if config[CONF_CLUSTER_LINK_KEY_HEX]:
         cg.add(var.set_cluster_link_key_hex(config[CONF_CLUSTER_LINK_KEY_HEX]))
+    for child in config["authorized_children"]:
+        cg.add(
+            var.add_authorized_child(
+                child["short_addr"],
+                child["node_id"],
+                child["active"],
+                child["path_version"],
+            )
+        )

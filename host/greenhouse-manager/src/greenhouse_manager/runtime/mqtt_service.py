@@ -76,6 +76,22 @@ def _now_text() -> str:
     return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
+def _load_n3l_cluster_link_key(path_text: str | None) -> bytes | None:
+    if not path_text:
+        return None
+    raw_bytes = Path(path_text).expanduser().read_bytes()
+    if len(raw_bytes) == 32:
+        key = raw_bytes
+    else:
+        hex_text = raw_bytes.decode("ascii").strip()
+        if len(hex_text) != 64:
+            raise ValueError("n3l_cluster_link_key_file must contain 32 raw bytes or 64 hex chars")
+        key = bytes.fromhex(hex_text)
+    if not any(key):
+        raise ValueError("n3l_cluster_link_key_file must not be all-zero")
+    return key
+
+
 class ManagerMqttService:
     def __init__(
         self,
@@ -95,16 +111,52 @@ class ManagerMqttService:
             stale_after_s=settings.stale_after_s,
         )
         self.n3l_ingress: N3lIngressCoordinator | None = None
+        self._owned_n3l_router: N3lRouter | None = None
+        self._owned_n3l_replay_registry: object | None = None
         if settings.n3l_enabled:
             if n3l_ingress is not None:
                 if n3l_ingress.system_id != settings.system_id:
                     raise ValueError("n3l_ingress system_id does not match manager system_id")
                 self.n3l_ingress = n3l_ingress
             else:
-                self.n3l_ingress = N3lIngressCoordinator(
-                    router=N3lRouter(system_id=settings.system_id),
-                    processor=self.processor,
+                from .n3w_canonical_ingress import N3wCanonicalIngressCoordinator
+                from .replay_registry import ReplayRegistry
+
+                cluster_link_key = _load_n3l_cluster_link_key(settings.n3l_cluster_link_key_file)
+                n3l_router = N3lRouter(
+                    system_id=settings.system_id,
+                    state_db_path=settings.n3l_state_db_path,
                 )
+                replay_registry: ReplayRegistry | None = None
+                try:
+                    replay_path = settings.n3l_replay_db_path
+                    if replay_path is None and settings.n3l_state_db_path is not None:
+                        replay_path = str(
+                            Path(settings.n3l_state_db_path).with_name("n3l-replay.sqlite3")
+                        )
+                    canonical = None
+                    if replay_path is not None:
+                        replay_registry = ReplayRegistry(replay_path)
+                        canonical = N3wCanonicalIngressCoordinator(
+                            replay_registry=replay_registry,
+                            ingress_allowed=lambda node_id: n3l_router.get_node(node_id)
+                            is not None,
+                        )
+                    self.n3l_ingress = N3lIngressCoordinator(
+                        router=n3l_router,
+                        processor=self.processor,
+                        canonical=canonical,
+                        cluster_link_key=cluster_link_key,
+                    )
+                except Exception:
+                    if replay_registry is not None:
+                        with suppress(Exception):
+                            replay_registry.close()
+                    with suppress(Exception):
+                        n3l_router.close()
+                    raise
+                self._owned_n3l_router = n3l_router
+                self._owned_n3l_replay_registry = replay_registry
         self.discovery = HomeAssistantDiscovery(
             system_id=settings.system_id,
             prefix=settings.ha_discovery_prefix,
@@ -994,3 +1046,9 @@ class ManagerMqttService:
                 self.history_store.close()
             if self.registration_registry is not None:
                 self.registration_registry.close()
+            if self._owned_n3l_replay_registry is not None:
+                with suppress(Exception):
+                    self._owned_n3l_replay_registry.close()  # type: ignore[attr-defined]
+            if self._owned_n3l_router is not None:
+                with suppress(Exception):
+                    self._owned_n3l_router.close()

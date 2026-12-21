@@ -546,6 +546,14 @@ bool N3lGateway::begin(std::uint64_t now_ms) {
     radio_healthy_ = false;
     consecutive_radio_errors_ = 0;
 
+    std::uint8_t key_acc = 0;
+    for (std::uint8_t b : cfg_.cluster_link_key) {
+        key_acc = static_cast<std::uint8_t>(key_acc | b);
+    }
+    if (key_acc == 0) {
+        return false;
+    }
+
     if (!is_valid_n3l_identifier(cfg_.system_id) || !is_valid_n3l_identifier(cfg_.gateway_id) ||
         !is_valid_unicast_short(cfg_.local_short_addr) || cfg_.channel > 83 ||
         cfg_.fw_version.size() > 64) {
@@ -625,6 +633,12 @@ TxAcceptResult N3lGateway::handle_mqtt_tx(std::string_view payload_json,
     if (!parse_lora_tx_json(payload_json, cmd)) {
         ++stats_.dropped_frames;
         return TxAcceptResult::invalid_payload;
+    }
+
+    // P2-1: Refuse absolute-expiry control downlinks while gateway clock is unsynced (< 2023-11).
+    if (cmd.kind == TxKind::cmd_req && now_unix_s < kMinValidUnixTimeS) {
+        ++stats_.dropped_frames;
+        return TxAcceptResult::clock_unsynced;
     }
 
     if (now_unix_s > cmd.expires_at_s) {
@@ -1034,6 +1048,9 @@ void N3lGateway::drain_tx_queue(std::uint64_t now_unix_s) {
     // Even when MQTT is disconnected, prune expired/stale items so they cannot fire later.
     while (!tx_queue_.empty()) {
         const LoraTxCommand& front = tx_queue_.front();
+        if (front.kind == TxKind::cmd_req && now_unix_s < kMinValidUnixTimeS) {
+            return;
+        }
         if (now_unix_s > front.expires_at_s) {
             tx_queue_.pop_front();
             ++stats_.dropped_frames;
@@ -1376,6 +1393,12 @@ void GreenhouseN3lGatewayComponent::set_cluster_link_key_hex(const std::string& 
     cluster_link_key_hex_ = hex;
 }
 
+void GreenhouseN3lGatewayComponent::add_authorized_child(std::uint16_t short_addr,
+                                                         const std::string& node_id, bool active,
+                                                         std::uint32_t path_version) {
+    initial_children_.push_back(InitialChild{short_addr, node_id, active, path_version});
+}
+
 float GreenhouseN3lGatewayComponent::get_setup_priority() const {
     return esphome::setup_priority::AFTER_WIFI;
 }
@@ -1397,9 +1420,16 @@ void GreenhouseN3lGatewayComponent::setup() {
         *radio_, greenhouse::n3l::default_crypto_backend(), *mqtt_bridge_, cfg_);
 
     if (!gateway_->begin(port_->now_ms())) {
-        ESP_LOGE(TAG, "EWM22M Mode 2 C2 config or Mode 0 transition failed");
+        ESP_LOGE(TAG, "EWM22M Mode 2 C2 config or Mode 0 transition failed (or all-zero key)");
         this->mark_failed();
         return;
+    }
+    for (const auto& c : initial_children_) {
+        const bool child_active = cfg_.standby_mode ? false : c.active;
+        if (!gateway_->register_child(c.short_addr, c.node_id, child_active, c.path_version)) {
+            ESP_LOGW(TAG, "Failed to register authorized child short=0x%04x node=%s",
+                     static_cast<unsigned>(c.short_addr), c.node_id.c_str());
+        }
     }
     mqtt_bridge_->attach_gateway(gateway_.get());
     ESP_LOGI(TAG, "N3-L gateway ready: gw=%s short=0x%04x ch=%u standby=%s",
