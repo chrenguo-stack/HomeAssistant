@@ -80,6 +80,14 @@ N3lNode::N3lNode(const NodeConfig& cfg, greenhouse_lora::radio::Ewm22mDriver& ra
                  const CryptoBackend& crypto, StateStore& store)
     : cfg_(cfg), radio_(radio), crypto_(crypto), store_(store) {}
 
+bool is_nonzero_key(const Key32& key) noexcept {
+    std::uint8_t acc = 0;
+    for (std::uint8_t b : key) {
+        acc = static_cast<std::uint8_t>(acc | b);
+    }
+    return acc != 0;
+}
+
 bool N3lNode::validate_config() const noexcept {
     if (!valid_system_id_str(cfg_.system_id)) {
         return false;
@@ -88,6 +96,9 @@ bool N3lNode::validate_config() const noexcept {
         return false;
     }
     if (!valid_role(cfg_.role)) {
+        return false;
+    }
+    if (!is_nonzero_key(cfg_.node_root_key) || !is_nonzero_key(cfg_.cluster_link_key)) {
         return false;
     }
     if (cfg_.initial_key_epoch == 0 || cfg_.channel > kMaxChannel) {
@@ -183,9 +194,9 @@ NodeResult N3lNode::begin(std::uint64_t now_ms) {
         return NodeResult::invalid_config;
     }
 
-    // M6-07: Restore persisted state from n3l_state and monotonically advance boot_id.
+    // M6-07 / KF-184: Restore persisted state from n3l_state and monotonically advance boot_id.
     PersistedState loaded{};
-    if (!advance_boot_id(store_, loaded)) {
+    if (!advance_boot_id(store_, loaded, cfg_.allow_fresh_state_init, &last_state_load_status_)) {
         ++stats_.storage_errors;
         return NodeResult::storage_error;
     }
@@ -404,6 +415,12 @@ NodeResult N3lNode::run_battery_cycle(std::uint64_t now_ms, const TelemetrySampl
         }
     }
 
+    const std::uint16_t pre_gw = state_.active_gw;
+    const std::uint32_t pre_path = state_.path_ver;
+    const std::uint32_t pre_ho_count = stats_.handovers_completed;
+    last_handover_tx_ok_ = false;
+    last_handover_result_ = NodeResult::ok;
+
     NodeResult telem_res = NodeResult::no_active_gateway;
     if (state_.active_gw != kShortUnbound) {
         telem_res = send_telem_locked(now_ms, sample);
@@ -412,24 +429,39 @@ NodeResult N3lNode::run_battery_cycle(std::uint64_t now_ms, const TelemetrySampl
         next_telem_ms_ = now_ms + compute_next_telem_delay_ms();
     }
 
+    std::uint64_t cycle_now_ms = now_ms;
     if (allow_probe && state_.active_gw != kShortUnbound &&
         (now_ms >= next_probe_ms_ || link_state_ == LinkState::discovering_backup)) {
         const bool is_disc = (link_state_ == LinkState::discovering_backup);
         const std::uint16_t dst = is_disc ? kShortBroadcast : state_.active_gw;
-        if (send_probe_ping(now_ms, dst, is_disc) == NodeResult::ok) {
-            drain_rx_and_process(now_ms, timeout_ms);
+        if (send_probe_ping(cycle_now_ms, dst, is_disc) == NodeResult::ok) {
+            drain_rx_and_process(cycle_now_ms, timeout_ms);
             if (probe_pending_) {
-                handle_probe_timeout(now_ms + timeout_ms);
+                cycle_now_ms += timeout_ms;
+                handle_probe_timeout(cycle_now_ms);
             }
             // If active probe missed threshold or active GW reported unhealthy,
             // a broadcast discovery probe was immediately emitted; collect backup PONG now.
             if (probe_pending_ && probe_is_discovery_) {
-                drain_rx_and_process(now_ms + timeout_ms, timeout_ms);
+                drain_rx_and_process(cycle_now_ms, timeout_ms);
                 if (probe_pending_) {
-                    handle_probe_timeout(now_ms + 2ULL * timeout_ms);
+                    cycle_now_ms += timeout_ms;
+                    handle_probe_timeout(cycle_now_ms);
                 }
             }
         }
+    }
+
+    // KF-180: If this wake switched from a previously bound primary GW and HANDOVER TX succeeded,
+    // immediately deliver a fresh TELEM frame to the new backup GW before returning to Mode 3
+    // so first post-failover sample meets the Q3 <= 120 s SLA without waiting for Wake 3.
+    const bool failover_succeeded =
+        (pre_gw != kShortUnbound) && (stats_.handovers_completed > pre_ho_count) &&
+        last_handover_tx_ok_ && (state_.active_gw != pre_gw) && (state_.path_ver > pre_path);
+    if (failover_succeeded) {
+        telem_res = send_telem_locked(cycle_now_ms, sample);
+    } else if (last_handover_result_ != NodeResult::ok) {
+        telem_res = last_handover_result_;
     }
 
     return telem_res;
@@ -489,10 +521,13 @@ NodeResult N3lNode::send_probe_ping(std::uint64_t now_ms, std::uint16_t dst_shor
 
 NodeResult N3lNode::commit_handover(std::uint64_t now_ms, std::uint16_t new_gw,
                                     HandoverReason reason) {
+    last_handover_tx_ok_ = false;
     if (!is_valid_unicast_short(new_gw)) {
+        last_handover_result_ = NodeResult::invalid_config;
         return NodeResult::invalid_config;
     }
     if (state_.path_ver == std::numeric_limits<std::uint32_t>::max()) {
+        last_handover_result_ = NodeResult::storage_error;
         return NodeResult::storage_error;
     }
 
@@ -508,6 +543,7 @@ NodeResult N3lNode::commit_handover(std::uint64_t now_ms, std::uint16_t new_gw,
 
     if (!commit_monotonic_state(store_, state_, next)) {
         ++stats_.storage_errors;
+        last_handover_result_ = NodeResult::storage_error;
         return NodeResult::storage_error;
     }
     state_ = next;
@@ -529,15 +565,28 @@ NodeResult N3lNode::commit_handover(std::uint64_t now_ms, std::uint16_t new_gw,
     std::vector<std::uint8_t> wire;
     if (seal_handover(crypto_, cfg_.system_id, cfg_.cluster_link_key, hdr, body, wire) !=
         WireError::ok) {
+        probe_pending_ = false;
+        probe_is_discovery_ = false;
+        link_state_ = LinkState::discovering_backup;
+        next_probe_ms_ = now_ms + effective_probe_retry_delay_ms();
+        last_handover_result_ = NodeResult::wire_error;
         return NodeResult::wire_error;
     }
     if (radio_.send_fixed(new_gw, cfg_.channel, wire.data(), wire.size()) != EwmResult::ok) {
         ++stats_.radio_errors;
+        probe_pending_ = false;
+        probe_is_discovery_ = false;
+        // Preserve committed monotonic path_ver (never regress), schedule bounded retry.
+        link_state_ = LinkState::discovering_backup;
+        next_probe_ms_ = now_ms + effective_probe_retry_delay_ms();
+        last_handover_result_ = NodeResult::radio_error;
         return NodeResult::radio_error;
     }
 
     ++probe_seq_;
     ++stats_.handovers_completed;
+    last_handover_tx_ok_ = true;
+    last_handover_result_ = NodeResult::ok;
     probe_pending_ = false;
     probe_is_discovery_ = false;
     recovered_active_gw_seen_ = false;
@@ -985,12 +1034,103 @@ void EspIdfEwmPort::flush_rx() {
 
 #endif // ESP_PLATFORM
 
+std::vector<MetricValue> encode_env_metrics(const EnvSensorInputs& inputs) {
+    static constexpr std::array<double, 7> kScales = {
+        100.0, // 0: air_temperature_c
+        100.0, // 1: air_humidity_pct
+        1.0,   // 2: co2_ppm
+        1.0,   // 3: illuminance_lx
+        100.0, // 4: soil_temperature_c
+        100.0, // 5: soil_moisture_pct
+        1.0,   // 6: soil_ec_us_cm
+    };
+    std::vector<MetricValue> out;
+    out.reserve(inputs.slots.size());
+    for (std::size_t i = 0; i < inputs.slots.size(); ++i) {
+        const SensorReading& r = inputs.slots[i];
+        if (!r.configured || r.quality == QualityCode::not_present) {
+            continue;
+        }
+        MetricValue mv{};
+        mv.bit = static_cast<std::uint8_t>(i);
+        if (r.quality != QualityCode::ok) {
+            mv.quality = r.quality;
+            mv.raw = 0;
+            out.push_back(mv);
+            continue;
+        }
+        if (!std::isfinite(r.value)) {
+            mv.quality = QualityCode::fault;
+            mv.raw = 0;
+            out.push_back(mv);
+            continue;
+        }
+        const double scaled = r.value * kScales[i];
+        const double lo = static_cast<double>(std::numeric_limits<std::int32_t>::min());
+        const double hi = static_cast<double>(std::numeric_limits<std::int32_t>::max());
+        if (!std::isfinite(scaled) || scaled < lo || scaled > hi) {
+            mv.quality = QualityCode::fault;
+            mv.raw = 0;
+            out.push_back(mv);
+            continue;
+        }
+        const long long rounded = std::llround(scaled);
+        if (rounded < static_cast<long long>(std::numeric_limits<std::int32_t>::min()) ||
+            rounded > static_cast<long long>(std::numeric_limits<std::int32_t>::max())) {
+            mv.quality = QualityCode::fault;
+            mv.raw = 0;
+            out.push_back(mv);
+            continue;
+        }
+        mv.quality = QualityCode::ok;
+        mv.raw = static_cast<std::int32_t>(rounded);
+        out.push_back(mv);
+    }
+    return out;
+}
+
 } // namespace greenhouse::n3l
 
 #if defined(N3L_HAS_ESPHOME_COMPONENT)
 namespace esphome::greenhouse_n3l_node {
 
 static const char* const kTag = "greenhouse_n3l_node";
+
+namespace {
+
+int hex_nibble(char c) noexcept {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+bool parse_hex_key32(const std::string& hex, greenhouse::n3l::Key32& out) noexcept {
+    if (hex.size() != 64) {
+        return false;
+    }
+    greenhouse::n3l::Key32 tmp{};
+    for (std::size_t i = 0; i < 32; ++i) {
+        const int hi = hex_nibble(hex[i * 2]);
+        const int lo = hex_nibble(hex[i * 2 + 1]);
+        if (hi < 0 || lo < 0) {
+            return false;
+        }
+        tmp[i] = static_cast<std::uint8_t>((hi << 4) | lo);
+    }
+    out = tmp;
+    return true;
+}
+
+void wipe_string(std::string& s) noexcept {
+    volatile char* p = s.empty() ? nullptr : &s[0];
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        p[i] = '\0';
+    }
+    s.clear();
+}
+
+} // namespace
 
 void GreenhouseN3lNodeComponent::set_tx_power_dbm(std::uint8_t dbm) {
     using greenhouse_lora::radio::TxPower;
@@ -1013,6 +1153,25 @@ void GreenhouseN3lNodeComponent::set_tx_power_dbm(std::uint8_t dbm) {
 
 void GreenhouseN3lNodeComponent::setup() {
     using namespace greenhouse::n3l;
+    if (!node_root_key_hex_.empty()) {
+        const bool ok = parse_hex_key32(node_root_key_hex_, cfg_.node_root_key);
+        wipe_string(node_root_key_hex_);
+        if (!ok) {
+            ESP_LOGE(kTag, "Invalid node_root_key_hex (expected 64 hex chars)");
+            this->mark_failed();
+            return;
+        }
+    }
+    if (!cluster_link_key_hex_.empty()) {
+        const bool ok = parse_hex_key32(cluster_link_key_hex_, cfg_.cluster_link_key);
+        wipe_string(cluster_link_key_hex_);
+        if (!ok) {
+            ESP_LOGE(kTag, "Invalid cluster_link_key_hex (expected 64 hex chars)");
+            this->mark_failed();
+            return;
+        }
+    }
+
     port_ = std::make_unique<EspIdfEwmPort>(uart_port_, tx_pin_, rx_pin_, m0_pin_, m1_pin_,
                                             aux_pin_);
     if (!port_->init_hardware()) {
@@ -1023,9 +1182,40 @@ void GreenhouseN3lNodeComponent::setup() {
     radio_ = std::make_unique<greenhouse_lora::radio::Ewm22mDriver>(*port_);
     store_ = std::make_unique<EspNvsStateStore>(kNvsNamespace);
     node_ = std::make_unique<N3lNode>(cfg_, *radio_, default_crypto_backend(), *store_);
+#if defined(N3L_HAS_ESPHOME_SWITCH)
+    if (test_relay_switch_ != nullptr && !node_->is_battery_role()) {
+        auto* sw = test_relay_switch_;
+        node_->set_command_handler(
+            [sw](std::uint32_t /*cmd_id*/, std::uint16_t action_code,
+                 const std::vector<std::uint8_t>& args) -> CmdStatusCode {
+                if (action_code == kActionNoopPing) {
+                    return CmdStatusCode::exec_ok;
+                }
+                if (action_code != kActionRelaySet) {
+                    return CmdStatusCode::reject_invalid_action;
+                }
+                std::uint8_t target = 0;
+                if (args.size() == 1 && (args[0] == 0 || args[0] == 1)) {
+                    target = args[0];
+                } else if (args.size() == 2 && args[0] == 0 && (args[1] == 0 || args[1] == 1)) {
+                    target = args[1];
+                } else {
+                    return CmdStatusCode::reject_invalid_action;
+                }
+                if (target == 1) {
+                    sw->turn_on();
+                } else {
+                    sw->turn_off();
+                }
+                return CmdStatusCode::exec_ok;
+            });
+    }
+#endif
     const NodeResult res = node_->begin(port_->now_ms());
     if (res != NodeResult::ok) {
-        ESP_LOGE(kTag, "N3lNode::begin failed (err=%u)", static_cast<unsigned>(res));
+        ESP_LOGE(kTag, "N3lNode::begin failed (err=%u, state_status=%u)",
+                 static_cast<unsigned>(res),
+                 static_cast<unsigned>(node_->last_state_load_status()));
         this->mark_failed();
         return;
     }
@@ -1046,6 +1236,24 @@ greenhouse::n3l::TelemetrySample GreenhouseN3lNodeComponent::build_sample() cons
         s.vbat_mv = static_cast<std::uint16_t>(
             std::min(mv, static_cast<float>(std::numeric_limits<std::uint16_t>::max())));
     }
+    greenhouse::n3l::EnvSensorInputs env_inputs{};
+    for (std::size_t i = 0; i < env_sensors_.size(); ++i) {
+        esphome::sensor::Sensor* sensor_ptr = env_sensors_[i];
+        if (sensor_ptr == nullptr) {
+            continue;
+        }
+        auto& slot = env_inputs.slots[i];
+        slot.configured = true;
+        if (!sensor_ptr->has_state()) {
+            slot.quality = greenhouse::n3l::QualityCode::warming;
+        } else if (!std::isfinite(sensor_ptr->state)) {
+            slot.quality = greenhouse::n3l::QualityCode::fault;
+        } else {
+            slot.quality = greenhouse::n3l::QualityCode::ok;
+            slot.value = static_cast<double>(sensor_ptr->state);
+        }
+    }
+    s.metrics = greenhouse::n3l::encode_env_metrics(env_inputs);
 #endif
     return s;
 }

@@ -1,10 +1,18 @@
 #pragma once
 
-#include "../greenhouse_n3l_core/greenhouse_lora/ewm22m.hpp"
-#include "../greenhouse_n3l_core/n3l_clock.h"
-#include "../greenhouse_n3l_core/n3l_crypto.h"
-#include "../greenhouse_n3l_core/n3l_state_store.h"
-#include "../greenhouse_n3l_core/n3l_wire.h"
+#if __has_include("esphome/components/greenhouse_n3l_core/greenhouse_lora/ewm22m.hpp")
+#include "esphome/components/greenhouse_n3l_core/greenhouse_lora/ewm22m.hpp"
+#include "esphome/components/greenhouse_n3l_core/n3l_clock.h"
+#include "esphome/components/greenhouse_n3l_core/n3l_crypto.h"
+#include "esphome/components/greenhouse_n3l_core/n3l_state_store.h"
+#include "esphome/components/greenhouse_n3l_core/n3l_wire.h"
+#else
+#include "greenhouse_lora/ewm22m.hpp"
+#include "n3l_clock.h"
+#include "n3l_crypto.h"
+#include "n3l_state_store.h"
+#include "n3l_wire.h"
+#endif
 
 #include <cstdint>
 #include <functional>
@@ -21,6 +29,10 @@
 #if __has_include("esphome/components/sensor/sensor.h")
 #include "esphome/components/sensor/sensor.h"
 #define N3L_HAS_ESPHOME_SENSOR 1
+#endif
+#if __has_include("esphome/components/switch/switch.h")
+#include "esphome/components/switch/switch.h"
+#define N3L_HAS_ESPHOME_SWITCH 1
 #endif
 #define N3L_HAS_ESPHOME_COMPONENT 1
 #endif
@@ -99,6 +111,9 @@ struct NodeConfig {
     // Optional extra entropy mixed with (short_addr, boot_id) for jitter PRNG.
     std::uint32_t rng_seed = 0;
 
+    // KF-184: Set false for already-provisioned devices so missing NVS never resets high-water.
+    bool allow_fresh_state_init = true;
+
     ClockPolicy clock_policy{};
 };
 
@@ -108,6 +123,21 @@ struct TelemetrySample {
     std::uint8_t battery_pct = 255;
     std::vector<MetricValue> metrics;
 };
+
+// Portable environmental sensor adapter input (bit 0..6 per gh-n3l-wire-v1.md, KF-182).
+struct SensorReading {
+    bool configured = false;
+    QualityCode quality = QualityCode::not_present;
+    double value = 0.0;
+};
+
+struct EnvSensorInputs {
+    std::array<SensorReading, 7> slots{};
+};
+
+// Scales valid readings (x100 for temp/hum/soil_temp/soil_moist, x1 for co2/lux/soil_ec),
+// preserves signed negative values (e.g. -2.50 C -> -250), and sanitizes non-ok/NaN to raw=0.
+[[nodiscard]] std::vector<MetricValue> encode_env_metrics(const EnvSensorInputs& inputs);
 
 struct NodeStats {
     std::uint32_t telem_sent = 0;
@@ -186,6 +216,10 @@ public:
         return last_telem_delay_ms_;
     }
     [[nodiscard]] greenhouse_lora::radio::Mode radio_mode() const noexcept { return radio_.mode(); }
+    [[nodiscard]] StateLoadStatus last_state_load_status() const noexcept {
+        return last_state_load_status_;
+    }
+    [[nodiscard]] NodeResult last_handover_result() const noexcept { return last_handover_result_; }
 
 private:
     bool validate_config() const noexcept;
@@ -222,6 +256,9 @@ private:
     CommandHandler cmd_handler_;
 
     PersistedState state_{};
+    StateLoadStatus last_state_load_status_ = StateLoadStatus::not_found_fresh;
+    NodeResult last_handover_result_ = NodeResult::ok;
+    bool last_handover_tx_ok_ = false;
     NodeClock clock_{1, 0, {}};
     StreamFrameExtractor extractor_{512};
     NodeStats stats_{};
@@ -306,11 +343,21 @@ public:
     }
     void set_node_root_key(const greenhouse::n3l::Key32& key) { cfg_.node_root_key = key; }
     void set_cluster_link_key(const greenhouse::n3l::Key32& key) { cfg_.cluster_link_key = key; }
+    void set_node_root_key_hex(const std::string& hex) { node_root_key_hex_ = hex; }
+    void set_cluster_link_key_hex(const std::string& hex) { cluster_link_key_hex_ = hex; }
 #if defined(N3L_HAS_ESPHOME_BINARY_SENSOR)
     void set_pwr_st_sensor(esphome::binary_sensor::BinarySensor* s) { pwr_st_sensor_ = s; }
 #endif
 #if defined(N3L_HAS_ESPHOME_SENSOR)
     void set_vbat_sensor(esphome::sensor::Sensor* s) { vbat_sensor_ = s; }
+    void set_env_sensor(std::uint8_t bit, esphome::sensor::Sensor* s) {
+        if (bit < env_sensors_.size()) {
+            env_sensors_[bit] = s;
+        }
+    }
+#endif
+#if defined(N3L_HAS_ESPHOME_SWITCH)
+    void set_test_relay_switch(esphome::switch_::Switch* sw) { test_relay_switch_ = sw; }
 #endif
 
     void setup() override;
@@ -323,6 +370,8 @@ private:
     greenhouse::n3l::TelemetrySample build_sample() const;
 
     greenhouse::n3l::NodeConfig cfg_{};
+    std::string node_root_key_hex_;
+    std::string cluster_link_key_hex_;
     int uart_port_ = 1;
     int tx_pin_ = 19;
     int rx_pin_ = 18;
@@ -334,6 +383,10 @@ private:
 #endif
 #if defined(N3L_HAS_ESPHOME_SENSOR)
     esphome::sensor::Sensor* vbat_sensor_ = nullptr;
+    std::array<esphome::sensor::Sensor*, 7> env_sensors_{};
+#endif
+#if defined(N3L_HAS_ESPHOME_SWITCH)
+    esphome::switch_::Switch* test_relay_switch_ = nullptr;
 #endif
     std::unique_ptr<greenhouse::n3l::EspIdfEwmPort> port_;
     std::unique_ptr<greenhouse_lora::radio::Ewm22mDriver> radio_;

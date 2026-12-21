@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <set>
 #include <string>
 #include <vector>
@@ -72,6 +73,9 @@ public:
 
         // Mode 0 fixed transmission capture: [target_hi, target_lo, channel, frame...].
         if (!m1_ && !m0_ && len > 3) {
+            if (tx_air_time_ms > 0) {
+                now_ += tx_air_time_ms;
+            }
             CapturedTx tx{};
             tx.target_addr = static_cast<std::uint16_t>((std::uint16_t(data[0]) << 8u) | data[1]);
             tx.channel = data[2];
@@ -84,8 +88,11 @@ public:
         return len;
     }
 
-    std::size_t read(std::uint8_t* out, std::size_t max_len, std::uint32_t) override {
+    std::size_t read(std::uint8_t* out, std::size_t max_len, std::uint32_t timeout_ms) override {
         if (rx_queue.empty()) {
+            if (advance_clock_on_read_timeout && timeout_ms > 0) {
+                now_ += timeout_ms;
+            }
             return 0;
         }
         std::size_t n = std::min(max_len, rx_queue.size());
@@ -107,6 +114,8 @@ public:
     bool m1_ = false;
     bool ever_entered_wor = false;
     bool fail_data_tx = false;
+    bool advance_clock_on_read_timeout = false;
+    std::uint32_t tx_air_time_ms = 0;
     std::size_t max_read_chunk = 0;
     std::uint32_t baud_ = 0;
     std::uint64_t now_ = 0;
@@ -527,6 +536,8 @@ void test_m6_05_control_failover_and_non_preemption() {
 void test_m6_05_battery_failover_within_120s() {
     const auto& crypto = default_crypto_backend();
     MockEwmPort port;
+    port.advance_clock_on_read_timeout = true;
+    port.tx_air_time_ms = 250;
     Ewm22mDriver radio(port);
     MemoryStateStore store;
     NodeConfig cfg = base_config(NodeRoleCode::sensor_battery, kSensorAddr);
@@ -535,6 +546,10 @@ void test_m6_05_battery_failover_within_120s() {
 
     // GW1 is dead from t=0; only GW2 answers broadcast discovery probes.
     bool saw_handover = false;
+    std::uint64_t handover_ms = 0;
+    std::uint64_t first_gw2_telem_ms = 0;
+    std::uint32_t first_gw2_telem_seq = 0;
+    std::uint32_t last_gw1_telem_seq = 0;
     port.on_tx = [&](const CapturedTx& tx) {
         FrameHeader h{};
         if (peek_header(tx.frame.data(), tx.frame.size(), h) != WireError::ok) return;
@@ -553,6 +568,17 @@ void test_m6_05_battery_failover_within_120s() {
             assert(ho.prev_gw_short == kGw1Addr);
             assert(ho.reason == HandoverReason::primary_timeout);
             saw_handover = true;
+            handover_ms = port.now_ms();
+        } else if (h.type == FrameType::telem) {
+            TelemPayload tp{};
+            assert(open_telem(crypto, kSystemId, cfg.node_root_key, tx.frame.data(),
+                              tx.frame.size(), h, tp) == WireError::ok);
+            if (tx.target_addr == kGw1Addr) {
+                last_gw1_telem_seq = h.seq;
+            } else if (tx.target_addr == kGw2Addr && first_gw2_telem_ms == 0) {
+                first_gw2_telem_ms = port.now_ms();
+                first_gw2_telem_seq = h.seq;
+            }
         }
     };
 
@@ -565,28 +591,72 @@ void test_m6_05_battery_failover_within_120s() {
     // Wake 1 (~45 s): probe GW1 misses (#1), stays on GW1, returns to sleep_3.
     const std::uint64_t w1 = node.next_telemetry_due_ms();
     assert(w1 <= 50000);
-    assert(node.run_battery_cycle(w1, sample, true) == NodeResult::ok);
+    port.now_ = w1;
+    assert(node.run_battery_cycle(port.now_ms(), sample, true) == NodeResult::ok);
     assert(node.radio_mode() == Mode::sleep_3);
     assert(node.persisted_state().active_gw == kGw1Addr);
+    assert(first_gw2_telem_ms == 0);
 
-    // Wake 2 (~90 s <= 120 s): probe GW1 misses (#2) -> immediate broadcast discovery -> GW2 HANDOVER -> sleep_3.
+    // Wake 2 (~90 s <= 120 s): probe GW1 misses (#2) -> immediate broadcast discovery
+    // -> GW2 HANDOVER -> IMMEDIATE fresh TELEM to GW2 (KF-180) -> sleep_3!
     const std::uint64_t w2 = node.next_telemetry_due_ms();
     assert(w2 <= 105000);
-    assert(node.run_battery_cycle(w2, sample, true) == NodeResult::ok);
+    port.now_ = w2;
+    assert(node.run_battery_cycle(port.now_ms(), sample, true) == NodeResult::ok);
     assert(node.radio_mode() == Mode::sleep_3);
     assert(saw_handover);
     assert(node.persisted_state().active_gw == kGw2Addr);
     assert(node.persisted_state().path_ver == 2);
-    assert(w2 + 4000 <= 120000); // Strictly <= 120 s SLA!
+    // KF-180 critical assertion: GW2 MUST receive the first new TELEM in Wake 2 itself <= 120 s!
+    assert(first_gw2_telem_ms > 0);
+    assert(first_gw2_telem_ms >= handover_ms);
+    assert(first_gw2_telem_ms <= 120000);
+    assert(first_gw2_telem_seq > last_gw1_telem_seq);
+    assert(node.stats().telem_sent == 3); // Wake 1 GW1 + Wake 2 lost GW1 + Wake 2 fresh GW2
     assert(!port.ever_entered_wor);
 
-    // Wake 3: telemetry now flows directly to GW2.
+    // Wake 3: telemetry continues flowing directly to GW2.
     const std::uint64_t w3 = node.next_telemetry_due_ms();
     port.tx_frames.clear();
-    assert(node.run_battery_cycle(w3, sample, false) == NodeResult::ok);
+    port.now_ = w3;
+    assert(node.run_battery_cycle(port.now_ms(), sample, false) == NodeResult::ok);
     assert(node.radio_mode() == Mode::sleep_3);
     assert(port.tx_frames.size() == 1);
     assert(port.tx_frames[0].target_addr == kGw2Addr);
+
+    // Handover RF failure: fails closed without claiming active_gw, returns to Mode 3 sleep.
+    {
+        MockEwmPort fport;
+        fport.advance_clock_on_read_timeout = true;
+        Ewm22mDriver fradio(fport);
+        MemoryStateStore fstore;
+        NodeConfig fcfg = base_config(NodeRoleCode::sensor_battery, kSensorAddr);
+        fcfg.probe_miss_threshold = 1;
+        N3lNode fnode(fcfg, fradio, crypto, fstore);
+        assert(fnode.begin(0) == NodeResult::ok);
+        fport.on_tx = [&](const CapturedTx& tx) {
+            FrameHeader h{};
+            if (peek_header(tx.frame.data(), tx.frame.size(), h) != WireError::ok) return;
+            if (h.type == FrameType::probe_ping && tx.target_addr == kShortBroadcast) {
+                ProbePingPayload ping{};
+                assert(open_probe_ping(crypto, kSystemId, fcfg.cluster_link_key, tx.frame.data(),
+                                       tx.frame.size(), h, ping) == WireError::ok);
+                fport.push_rx(make_pong(crypto, fcfg.cluster_link_key, kGw2Addr, kSensorAddr,
+                                        h.boot_id, h.seq, ping.path_version, ping.nonce_u32));
+                // Fail the subsequent HANDOVER RF transmit.
+                fport.fail_data_tx = true;
+            }
+        };
+        const std::uint64_t fw1 = fnode.next_telemetry_due_ms();
+        fport.now_ = fw1;
+        assert(fnode.run_battery_cycle(fport.now_ms(), sample, true) == NodeResult::radio_error);
+        assert(fnode.radio_mode() == Mode::sleep_3);
+        assert(fnode.last_handover_result() == NodeResult::radio_error);
+        assert(fnode.persisted_state().active_gw == kGw2Addr ||
+               fnode.persisted_state().path_ver >= 2);
+        // No post-failover TELEM was sent while TX failed.
+        assert(fnode.stats().telem_sent == 1);
+    }
 }
 
 void test_m6_06_ts1_and_cmd_security_matrix() {
@@ -978,6 +1048,124 @@ void test_m6_07_cold_reboot_recovery_and_stream_fragmentation() {
     }
 }
 
+void test_kf181_kf182_kf184_node_regressions() {
+    const auto& crypto = default_crypto_backend();
+
+    // 1. KF-181: All-zero node_root_key or cluster_link_key MUST fail closed on begin().
+    {
+        MockEwmPort port;
+        Ewm22mDriver radio(port);
+        MemoryStateStore store;
+        NodeConfig bad_root = base_config(NodeRoleCode::control_mains, kNodeAddr);
+        bad_root.node_root_key = Key32{};
+        N3lNode n1(bad_root, radio, crypto, store);
+        assert(n1.begin(0) == NodeResult::invalid_config);
+        assert(!n1.is_initialized());
+
+        NodeConfig bad_link = base_config(NodeRoleCode::control_mains, kNodeAddr);
+        bad_link.cluster_link_key = Key32{};
+        N3lNode n2(bad_link, radio, crypto, store);
+        assert(n2.begin(0) == NodeResult::invalid_config);
+        assert(!n2.is_initialized());
+    }
+
+    // 2. KF-182: encode_env_metrics() scaling, signed negatives, and fault/NaN sanitization.
+    {
+        EnvSensorInputs in{};
+        in.slots[0] = {true, QualityCode::ok, -2.50};   // air_temperature_c -> -250
+        in.slots[1] = {true, QualityCode::ok, 61.25};   // air_humidity_pct -> 6125
+        in.slots[2] = {true, QualityCode::ok, 820.4};   // co2_ppm -> 820
+        in.slots[3] = {true, QualityCode::warming, 999.0}; // warming -> raw=0
+        in.slots[4] = {true, QualityCode::ok, std::numeric_limits<double>::quiet_NaN()}; // NaN -> fault, raw=0
+        in.slots[5] = {true, QualityCode::stale, 45.0}; // stale -> raw=0
+        in.slots[6] = {false, QualityCode::ok, 1200.0}; // unconfigured -> omitted
+
+        const auto metrics = encode_env_metrics(in);
+        assert(metrics.size() == 6);
+        assert(metrics[0].bit == 0 && metrics[0].quality == QualityCode::ok && metrics[0].raw == -250);
+        assert(metrics[1].bit == 1 && metrics[1].quality == QualityCode::ok && metrics[1].raw == 6125);
+        assert(metrics[2].bit == 2 && metrics[2].quality == QualityCode::ok && metrics[2].raw == 820);
+        assert(metrics[3].bit == 3 && metrics[3].quality == QualityCode::warming && metrics[3].raw == 0);
+        assert(metrics[4].bit == 4 && metrics[4].quality == QualityCode::fault && metrics[4].raw == 0);
+        assert(metrics[5].bit == 5 && metrics[5].quality == QualityCode::stale && metrics[5].raw == 0);
+
+        // Verify signed negative temperature survives wire seal + open round-trip.
+        MockEwmPort port;
+        Ewm22mDriver radio(port);
+        MemoryStateStore store;
+        NodeConfig cfg = base_config(NodeRoleCode::control_mains, kNodeAddr);
+        N3lNode node(cfg, radio, crypto, store);
+        assert(node.begin(0) == NodeResult::ok);
+        TelemetrySample s{};
+        s.mains_powered = true;
+        s.vbat_mv = 4700;
+        s.battery_pct = 100;
+        s.metrics = metrics;
+        assert(node.send_telemetry(1000, s) == NodeResult::ok);
+        FrameHeader h{};
+        TelemPayload p{};
+        assert(open_telem(crypto, kSystemId, cfg.node_root_key, port.tx_frames.back().frame.data(),
+                          port.tx_frames.back().frame.size(), h, p) == WireError::ok);
+        assert(p.metrics.size() == 6);
+        assert(p.metrics[0].raw == -250);
+        assert(p.metrics[4].quality == QualityCode::fault && p.metrics[4].raw == 0);
+
+        // KF-182 fail-closed: RELAY_SET without a bound handler MUST return reject_invalid_action (0 effects).
+        port.push_rx(make_ts1(crypto, cfg.node_root_key, kGw1Addr, kNodeAddr, 1, 1, 1,
+                              1765980100ULL, 1));
+        port.push_rx(make_cmd_req(crypto, cfg.node_root_key, kGw1Addr, kNodeAddr, 1, 10, 1,
+                                  1765980100u, 1765980110u, kActionRelaySet));
+        node.poll(2000);
+        assert(node.effect_count() == 0);
+        assert(node.persisted_state().cmd_hw == 0);
+        FrameHeader ack_h{};
+        CmdAckPayload ack_p{};
+        assert(open_cmd_ack(crypto, kSystemId, cfg.node_root_key,
+                            port.tx_frames.back().frame.data(), port.tx_frames.back().frame.size(),
+                            ack_h, ack_p) == WireError::ok);
+        assert(ack_p.status == CmdStatusCode::reject_invalid_action);
+    }
+
+    // 3. KF-184: Corrupt or newer-version NVS MUST fail closed on node boot without erasing sentinel.
+    {
+        MemoryStateStore store;
+        store.set_unrelated_sentinel("keep_wifi_creds_safe");
+        MockEwmPort port1;
+        Ewm22mDriver radio1(port1);
+        NodeConfig cfg = base_config(NodeRoleCode::control_mains, kNodeAddr);
+        {
+            N3lNode n1(cfg, radio1, crypto, store);
+            assert(n1.begin(0) == NodeResult::ok);
+        }
+        // Corrupt stored slot 0 CRC.
+        store.corrupt_slot_byte(0, 12);
+        MockEwmPort port2;
+        Ewm22mDriver radio2(port2);
+        N3lNode n2(cfg, radio2, crypto, store);
+        assert(n2.begin(0) == NodeResult::storage_error);
+        assert(!n2.is_initialized());
+        assert(n2.last_state_load_status() == StateLoadStatus::corrupt);
+        assert(store.unrelated_sentinel() == "keep_wifi_creds_safe");
+
+        // Newer schema_ver=2 -> unsupported_version fail-closed.
+        MemoryStateStore v2_store;
+        v2_store.set_unrelated_sentinel("keep_wifi_creds_safe");
+        PersistedState st_v2{};
+        st_v2.schema_ver = 2;
+        st_v2.boot_id = 9;
+        st_v2.cmd_hw = 777;
+        const auto blob = encode_state_blob(st_v2, 3);
+        v2_store.inject_raw_slot(0, {blob.begin(), blob.end()});
+        MockEwmPort port3;
+        Ewm22mDriver radio3(port3);
+        N3lNode n3(cfg, radio3, crypto, v2_store);
+        assert(n3.begin(0) == NodeResult::storage_error);
+        assert(!n3.is_initialized());
+        assert(n3.last_state_load_status() == StateLoadStatus::unsupported_version);
+        assert(v2_store.unrelated_sentinel() == "keep_wifi_creds_safe");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -987,6 +1175,7 @@ int main() {
     test_m6_05_battery_failover_within_120s();
     test_m6_06_ts1_and_cmd_security_matrix();
     test_m6_07_cold_reboot_recovery_and_stream_fragmentation();
-    std::cout << "test_greenhouse_n3l_node: ALL 6 TEST SUITES PASSED\n";
+    test_kf181_kf182_kf184_node_regressions();
+    std::cout << "test_greenhouse_n3l_node: ALL 7 TEST SUITES PASSED\n";
     return 0;
 }

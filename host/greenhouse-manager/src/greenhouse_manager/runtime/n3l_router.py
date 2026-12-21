@@ -5,8 +5,15 @@ import re
 import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Literal
 
+from .n3l_store import (
+    MAX_UINT32,
+    N3lSequenceExhaustedError,
+    N3lSqliteStore,
+    N3lStorageError,
+)
 from .n3l_wire import (
     CMD_MAX_ARG_LEN,
     CMD_MAX_WINDOW_S,
@@ -218,14 +225,22 @@ class N3lRouter:
         system_id: str,
         gateway_offline_timeout_s: int = GATEWAY_OFFLINE_TIMEOUT_S,
         ts1_cooldown_s: int = TS1_DEFAULT_COOLDOWN_S,
+        state_db_path: str | Path | None = None,
+        store: N3lSqliteStore | None = None,
     ) -> None:
         self.system_id = _validate_id(system_id, "system_id")
         if gateway_offline_timeout_s < 1:
             raise ValueError("gateway_offline_timeout_s must be positive")
         if ts1_cooldown_s < 0:
             raise ValueError("ts1_cooldown_s must be non-negative")
+        if state_db_path is not None and store is not None:
+            raise ValueError("Specify either state_db_path or store, not both")
         self.gateway_offline_timeout_s = gateway_offline_timeout_s
         self.ts1_cooldown_s = ts1_cooldown_s
+        self._owns_store = state_db_path is not None
+        self._store: N3lSqliteStore | None = (
+            N3lSqliteStore(state_db_path) if state_db_path is not None else store
+        )
 
         self._lock = threading.RLock()
         self._leases: dict[str, GatewayLease] = {}
@@ -244,6 +259,88 @@ class N3lRouter:
         self._last_ts1_at: dict[str, datetime] = {}
 
         self.counters = N3lRouterCounters()
+
+        if self._store is not None:
+            self._restore_from_store()
+
+    def close(self) -> None:
+        with self._lock:
+            if self._owns_store and self._store is not None:
+                self._store.close()
+                self._store = None
+
+    def _restore_from_store(self) -> None:
+        assert self._store is not None
+        for row in self._store.load_gateway_leases(self.system_id):
+            lease = GatewayLease(
+                gateway_id=str(row["gateway_id"]),
+                system_id=str(row["system_id"]),
+                short_addr=int(row["short_addr"]),  # type: ignore[arg-type]
+                expires_at=row["expires_at"],  # type: ignore[arg-type]
+                revoked=bool(row["revoked"]),
+                channel=int(row["channel"]),  # type: ignore[arg-type]
+            )
+            self._leases[lease.gateway_id] = lease
+            self._gw_short_to_id[lease.short_addr] = lease.gateway_id
+
+        for row in self._store.load_nodes(self.system_id):
+            rec = LoraNodeRecord(
+                node_id=str(row["node_id"]),
+                lora_short_addr=int(row["lora_short_addr"]),  # type: ignore[arg-type]
+                lora_role=str(row["lora_role"]),
+                lora_key_epoch=int(row["lora_key_epoch"]),  # type: ignore[arg-type]
+                node_root_key=row["node_root_key"],  # type: ignore[arg-type]
+                channel=int(row["channel"]),  # type: ignore[arg-type]
+                last_boot_id=row["last_boot_id"],  # type: ignore[arg-type]
+            )
+            self._nodes[rec.node_id] = rec
+            self._node_short_to_id[rec.lora_short_addr] = rec.node_id
+
+        for row in self._store.load_routes(self.system_id):
+            reason_raw = row["last_handover_reason"]
+            route = NodeRoute(
+                node_id=str(row["node_id"]),
+                active_gateway_id=str(row["active_gateway_id"]),
+                path_version=int(row["path_version"]),  # type: ignore[arg-type]
+                updated_at=row["updated_at"],  # type: ignore[arg-type]
+                last_handover_reason=(
+                    HandoverReason(int(reason_raw)) if reason_raw is not None else None  # type: ignore[arg-type]
+                ),
+            )
+            self._routes[route.node_id] = route
+
+        for (node_id, purpose), high_water in self._store.load_sequences(self.system_id).items():
+            if purpose == "cmd_id":
+                self._next_cmd_id[node_id] = high_water
+            elif purpose == "sync_seq":
+                self._next_sync_seq[node_id] = high_water
+
+        for row in self._store.load_commands(self.system_id):
+            ack_raw = row["ack_status"]
+            cmd = InFlightCommand(
+                cmd_id=int(row["cmd_id"]),  # type: ignore[arg-type]
+                node_id=str(row["node_id"]),
+                gateway_id=str(row["gateway_id"]),
+                path_version=int(row["path_version"]),  # type: ignore[arg-type]
+                boot_id=int(row["boot_id"]),  # type: ignore[arg-type]
+                action_code=int(row["action_code"]),  # type: ignore[arg-type]
+                args=row["args"],  # type: ignore[arg-type]
+                issued_unix_s=int(row["issued_unix_s"]),  # type: ignore[arg-type]
+                expires_unix_s=int(row["expires_unix_s"]),  # type: ignore[arg-type]
+                tx_id=str(row["tx_id"]),
+                status=str(row["status"]),
+                ack_status=(
+                    CmdAckStatus(int(ack_raw)) if ack_raw is not None else None  # type: ignore[arg-type]
+                ),
+                executed_unix_s=row["executed_unix_s"],  # type: ignore[arg-type]
+                cmd_high_water=row["cmd_high_water"],  # type: ignore[arg-type]
+                effect_count=row["effect_count"],  # type: ignore[arg-type]
+            )
+            self._cmd_history[(cmd.node_id, cmd.cmd_id)] = cmd
+            if cmd.cmd_id > self._next_cmd_id.get(cmd.node_id, 0):
+                self._next_cmd_id[cmd.node_id] = cmd.cmd_id
+            if cmd.status == "pending":
+                self._in_flight_cmd[cmd.node_id] = cmd
 
     # ------------------------------------------------------------------
     # Gateway lease & heartbeat registry (ADR-0012 #3)
@@ -279,6 +376,8 @@ class N3lRouter:
                 if prev is not None and prev.system_id == self.system_id:
                     self._gw_short_to_id.pop(prev.short_addr, None)
                 self._gw_short_to_id[normalized.short_addr] = normalized.gateway_id
+            if self._store is not None and normalized.system_id == self.system_id:
+                self._store.save_gateway_lease(normalized)
             self._leases[normalized.gateway_id] = normalized
 
     def revoke_gateway_lease(self, gateway_id: str) -> None:
@@ -286,7 +385,7 @@ class N3lRouter:
             lease = self._leases.get(gateway_id)
             if lease is None:
                 raise KeyError(gateway_id)
-            self._leases[gateway_id] = GatewayLease(
+            revoked_lease = GatewayLease(
                 gateway_id=lease.gateway_id,
                 system_id=lease.system_id,
                 short_addr=lease.short_addr,
@@ -294,6 +393,9 @@ class N3lRouter:
                 revoked=True,
                 channel=lease.channel,
             )
+            if self._store is not None and revoked_lease.system_id == self.system_id:
+                self._store.save_gateway_lease(revoked_lease)
+            self._leases[gateway_id] = revoked_lease
 
     def get_gateway_lease(self, gateway_id: str) -> GatewayLease | None:
         with self._lock:
@@ -430,6 +532,8 @@ class N3lRouter:
             raise ValueError("lora_key_epoch must be >= 1")
         if not isinstance(record.node_root_key, bytes) or len(record.node_root_key) != 32:
             raise ValueError("node_root_key must be 32 bytes")
+        if not any(record.node_root_key):
+            raise ValueError("node_root_key must not be all-zero")
         if record.last_boot_id is not None and (
             not isinstance(record.last_boot_id, int)
             or isinstance(record.last_boot_id, bool)
@@ -449,6 +553,8 @@ class N3lRouter:
                     f"lora_short_addr {record.lora_short_addr} already assigned to node {existing_node}"
                 )
             prev = self._nodes.get(record.node_id)
+            if self._store is not None:
+                self._store.save_node(self.system_id, record)
             if prev is not None:
                 self._node_short_to_id.pop(prev.lora_short_addr, None)
             self._nodes[record.node_id] = record
@@ -471,7 +577,7 @@ class N3lRouter:
             if node is None:
                 return
             if node.last_boot_id is None or boot_id > node.last_boot_id:
-                self._nodes[node_id] = LoraNodeRecord(
+                updated = LoraNodeRecord(
                     node_id=node.node_id,
                     lora_short_addr=node.lora_short_addr,
                     lora_role=node.lora_role,
@@ -481,6 +587,9 @@ class N3lRouter:
                     channel=node.channel,
                     last_boot_id=boot_id,
                 )
+                if self._store is not None:
+                    self._store.save_node(self.system_id, updated)
+                self._nodes[node_id] = updated
 
     # ------------------------------------------------------------------
     # Single-active-path routing table & failover handover (ADR-0012 #4)
@@ -519,6 +628,8 @@ class N3lRouter:
                 updated_at=current,
                 last_handover_reason=HandoverReason.INITIAL_BIND,
             )
+            if self._store is not None:
+                self._store.save_route(self.system_id, route)
             self._routes[node_id] = route
             return route
 
@@ -606,9 +717,8 @@ class N3lRouter:
                 updated_at=current,
                 last_handover_reason=body.reason,
             )
-            self._routes[node_id] = new_route
-
             pending = self._in_flight_cmd.get(node_id)
+            superseded: InFlightCommand | None = None
             if pending is not None and pending.status == "pending":
                 superseded = InFlightCommand(
                     cmd_id=pending.cmd_id,
@@ -623,7 +733,13 @@ class N3lRouter:
                     tx_id=pending.tx_id,
                     status="superseded",
                 )
-                self._cmd_history[(node_id, pending.cmd_id)] = superseded
+            if self._store is not None:
+                self._store.save_route(self.system_id, new_route)
+                if superseded is not None:
+                    self._store.save_command(self.system_id, superseded)
+            self._routes[node_id] = new_route
+            if superseded is not None:
+                self._cmd_history[(node_id, superseded.cmd_id)] = superseded
                 self._in_flight_cmd.pop(node_id, None)
 
             self.counters.handovers_accepted += 1
@@ -714,9 +830,10 @@ class N3lRouter:
                 )
 
             pending = self._in_flight_cmd.get(node_id)
+            expired_prev: InFlightCommand | None = None
             if pending is not None and pending.status == "pending":
                 if now_unix_s > pending.expires_unix_s:
-                    expired_cmd = InFlightCommand(
+                    expired_prev = InFlightCommand(
                         cmd_id=pending.cmd_id,
                         node_id=pending.node_id,
                         gateway_id=pending.gateway_id,
@@ -729,8 +846,6 @@ class N3lRouter:
                         tx_id=pending.tx_id,
                         status="expired",
                     )
-                    self._cmd_history[(node_id, pending.cmd_id)] = expired_cmd
-                    self._in_flight_cmd.pop(node_id, None)
                 else:
                     self.counters.commands_rejected += 1
                     return CommandDispatchResult(
@@ -740,9 +855,48 @@ class N3lRouter:
                         command=pending,
                     )
 
-            cmd_id = self._next_cmd_id.get(node_id, 0) + 1
-            self._next_cmd_id[node_id] = cmd_id
             expires_unix_s = now_unix_s + window_s
+            cur_cmd = self._next_cmd_id.get(node_id, 0)
+            if cur_cmd >= MAX_UINT32:
+                self.counters.commands_rejected += 1
+                return CommandDispatchResult(
+                    status="rejected", node_id=node_id, code="sequence_exhausted"
+                )
+
+            if self._store is not None:
+                try:
+                    cmd_id, tx_id = self._store.reserve_and_record_command(
+                        self.system_id,
+                        node_id=node_id,
+                        gateway_id=route.active_gateway_id,
+                        path_version=route.path_version,
+                        boot_id=target_boot_id,
+                        action_code=action_code,
+                        args=args,
+                        issued_unix_s=now_unix_s,
+                        expires_unix_s=expires_unix_s,
+                        tx_id_prefix=f"cmd-{node.lora_short_addr:04x}",
+                        min_current=cur_cmd,
+                        expired_previous=expired_prev,
+                    )
+                except N3lSequenceExhaustedError:
+                    self.counters.commands_rejected += 1
+                    return CommandDispatchResult(
+                        status="rejected", node_id=node_id, code="sequence_exhausted"
+                    )
+                except N3lStorageError:
+                    self.counters.commands_rejected += 1
+                    return CommandDispatchResult(
+                        status="rejected", node_id=node_id, code="storage_error"
+                    )
+            else:
+                cmd_id = cur_cmd + 1
+                tx_id = f"cmd-{node.lora_short_addr:04x}-{cmd_id}"
+
+            if expired_prev is not None:
+                self._cmd_history[(node_id, expired_prev.cmd_id)] = expired_prev
+                self._in_flight_cmd.pop(node_id, None)
+            self._next_cmd_id[node_id] = cmd_id
 
             header = FrameHeader(
                 frame_type=FrameType.CMD_REQ,
@@ -767,7 +921,6 @@ class N3lRouter:
                 root_key=node.node_root_key,
             )
 
-            tx_id = f"cmd-{node.lora_short_addr:04x}-{cmd_id}"
             tx_payload: dict[str, Any] = {
                 "schema": "gh.lora.tx/1",
                 "tx_id": tx_id,
@@ -891,6 +1044,8 @@ class N3lRouter:
                 cmd_high_water=body.cmd_high_water,
                 effect_count=body.effect_count,
             )
+            if self._store is not None:
+                self._store.save_command(self.system_id, updated)
             self._cmd_history[(node_id, cmd_id)] = updated
             current_in_flight = self._in_flight_cmd.get(node_id)
             if current_in_flight is not None and current_in_flight.cmd_id == cmd_id:
@@ -969,7 +1124,26 @@ class N3lRouter:
                     status="rejected", node_id=node_id, code="node_boot_id_unknown"
                 )
 
-            sync_seq = self._next_sync_seq.get(node_id, 0) + 1
+            cur_sync = self._next_sync_seq.get(node_id, 0)
+            if cur_sync >= MAX_UINT32:
+                return TimeSyncIssueResult(
+                    status="rejected", node_id=node_id, code="sequence_exhausted"
+                )
+            if self._store is not None:
+                try:
+                    sync_seq = self._store.reserve_sequence(
+                        self.system_id, node_id, "sync_seq", min_current=cur_sync
+                    )
+                except N3lSequenceExhaustedError:
+                    return TimeSyncIssueResult(
+                        status="rejected", node_id=node_id, code="sequence_exhausted"
+                    )
+                except N3lStorageError:
+                    return TimeSyncIssueResult(
+                        status="rejected", node_id=node_id, code="storage_error"
+                    )
+            else:
+                sync_seq = cur_sync + 1
             self._next_sync_seq[node_id] = sync_seq
 
             header = FrameHeader(

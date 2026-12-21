@@ -358,6 +358,113 @@ void test_clock_and_state_store() {
     assert(after_reboot.boot_id == 2 && after_reboot.cmd_hw == 8003 && after_reboot.sync_seq == 5);
 }
 
+void test_state_store_fail_closed_dual_slot_kf184() {
+    MemoryStateStore store;
+    const std::string sentinel = "n3w_wifi_creds_untouched_v1";
+    store.set_unrelated_sentinel(sentinel);
+
+    // 1. Fresh store refuses init when allow_fresh_init=false (provisioned node guard).
+    {
+        PersistedState st{};
+        StateLoadStatus status = StateLoadStatus::ok;
+        assert(!advance_boot_id(store, st, /*allow_fresh_init=*/false, &status));
+        assert(status == StateLoadStatus::not_found_fresh);
+        assert(store.save_count() == 0);
+        assert(store.unrelated_sentinel() == sentinel);
+    }
+
+    // 2. Dual-slot alternating writes preserve monotonic high-water marks across boots.
+    PersistedState st{};
+    StateLoadStatus status = StateLoadStatus::io_error;
+    assert(advance_boot_id(store, st, /*allow_fresh_init=*/true, &status));
+    assert(status == StateLoadStatus::not_found_fresh);
+    assert(st.boot_id == 1 && store.last_commit_seq() == 1);
+    assert(!store.raw_slot(0).empty() && store.raw_slot(1).empty());
+
+    PersistedState next = st;
+    next.cmd_hw = 500;
+    next.sync_seq = 9;
+    next.path_ver = 4;
+    next.active_gw = 0x0003;
+    next.backup_gw = 0x0001;
+    assert(commit_monotonic_state(store, st, next));
+    assert(store.last_commit_seq() == 2);
+    assert(!store.raw_slot(0).empty() && !store.raw_slot(1).empty());
+
+    // 3rd commit overwrites slot 0 (commit_seq=3) while slot 1 stays at commit_seq=2.
+    PersistedState next2 = next;
+    next2.cmd_hw = 501;
+    assert(commit_monotonic_state(store, next, next2));
+    assert(store.last_commit_seq() == 3);
+
+    PersistedState loaded{};
+    assert(store.load_checked(loaded) == StateLoadStatus::ok);
+    assert(loaded.boot_id == 1 && loaded.cmd_hw == 501 && loaded.sync_seq == 9 &&
+           loaded.path_ver == 4 && loaded.active_gw == 0x0003);
+
+    // 3. Readback verification failure fails closed without advancing state.
+    store.set_fail_readback(true);
+    PersistedState next3 = next2;
+    next3.cmd_hw = 502;
+    assert(!commit_monotonic_state(store, next2, next3));
+    store.set_fail_readback(false);
+
+    // 4. Read I/O failure returns io_error and refuses boot init.
+    store.set_fail_reads(true);
+    assert(store.load_checked(loaded) == StateLoadStatus::io_error);
+    assert(!advance_boot_id(store, loaded, true, &status));
+    assert(status == StateLoadStatus::io_error);
+    store.set_fail_reads(false);
+
+    // 5. Corrupt CRC in one slot MUST fail closed (never silently fall back or erase NVS).
+    {
+        MemoryStateStore corrupt_store = store;
+        const auto slot0_before = corrupt_store.raw_slot(0);
+        corrupt_store.corrupt_slot_byte(1, 15);
+        const auto slot1_corrupted = corrupt_store.raw_slot(1);
+        PersistedState out{};
+        assert(corrupt_store.load_checked(out) == StateLoadStatus::corrupt);
+        assert(!advance_boot_id(corrupt_store, out, true, &status));
+        assert(status == StateLoadStatus::corrupt);
+        assert(!corrupt_store.save(next2));
+        // Raw slots & unrelated namespace sentinel remain completely untouched.
+        assert(corrupt_store.raw_slot(0) == slot0_before);
+        assert(corrupt_store.raw_slot(1) == slot1_corrupted);
+        assert(corrupt_store.unrelated_sentinel() == sentinel);
+    }
+
+    // 6. Newer schema_ver (A9 upgrade/rollback) MUST return unsupported_version and refuse overwrite.
+    {
+        MemoryStateStore future_store;
+        future_store.set_unrelated_sentinel(sentinel);
+        PersistedState v2 = next2;
+        v2.schema_ver = 2;
+        const auto blob = encode_state_blob(v2, 7);
+        std::vector<std::uint8_t> raw(blob.begin(), blob.end());
+        future_store.inject_raw_slot(0, raw);
+        PersistedState out{};
+        assert(future_store.load_checked(out) == StateLoadStatus::unsupported_version);
+        assert(!advance_boot_id(future_store, out, true, &status));
+        assert(status == StateLoadStatus::unsupported_version);
+        assert(!future_store.save(next2));
+        assert(future_store.raw_slot(0) == raw);
+        assert(future_store.unrelated_sentinel() == sentinel);
+    }
+
+    // 7. Equal commit_seq or regressed counter between slots -> corrupt fail-closed.
+    {
+        MemoryStateStore bad_pair;
+        const auto b0 = encode_state_blob(next2, 5);
+        PersistedState regressed = next2;
+        regressed.cmd_hw = 400; // regressed below 501 despite higher commit_seq
+        const auto b1 = encode_state_blob(regressed, 6);
+        bad_pair.inject_raw_slot(0, {b0.begin(), b0.end()});
+        bad_pair.inject_raw_slot(1, {b1.begin(), b1.end()});
+        PersistedState out{};
+        assert(bad_pair.load_checked(out) == StateLoadStatus::corrupt);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -366,6 +473,7 @@ int main(int argc, char** argv) {
     test_ewm22m_iron_rules();
     test_cross_language_vectors(vectors_path);
     test_clock_and_state_store();
+    test_state_store_fail_closed_dual_slot_kf184();
     std::cout << "PASS: greenhouse_n3l_core host tests + cross-language vectors verified\n";
     return 0;
 }
