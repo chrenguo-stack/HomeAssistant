@@ -1,0 +1,51 @@
+# ==============================================================================
+# N3-L M5 Bench · B4 / B5 Mains Control Node (Board 2 · Mode 0 · 433.125 MHz)
+# ==============================================================================
+# WARNING (B1 SAFETY RED LINE):
+#   DO NOT FLASH OR POWER THIS FIRMWARE UNTIL A 50-OHM 433 MHZ IPEX ANTENNA
+#   IS FIRMLY ATTACHED TO THE EWM22M-400T22S MODULE!
+# ==============================================================================
+
+esphome:
+  name: n3l-m5-b4-ctrl
+  friendly_name: N3-L M5 B4 Control Node 433MHz
+  min_version: 2026.4.3
+
+esp32:
+  board: esp32-c6-devkitm-1
+  variant: ESP32C6
+  flash_size: 8MB
+  framework:
+    type: esp-idf
+
+logger:
+  level: INFO
+  hardware_uart: USB_SERIAL_JTAG
+
+external_components:
+  - source:
+      type: local
+      path: components
+    components:
+      - n3l_ewm22m_bench
+
+n3l_ewm22m_bench:
+  role: node_control
+  tx_enabled: true
+  antenna_attached_50ohm: true
+  uart_num: 1
+  tx_pin: 19
+  rx_pin: 18
+  m0_pin: 10
+  m1_pin: 11
+  aux_pin: 20
+  power_status_pin: 0
+  local_address: 0x0002
+  peer_address: 0x0001
+  backup_peer_address: 0x0003
+  net_id: 0x42
+  channel: 23          # 433.125 MHz
+  tx_power_dbm: 10     # Lowest close-range bench power
+  sample_interval_ms: 10000
+  probe_interval_ms: 8000
+  failover_timeout_ms: 18000  # Guarantees <= 30s control failover after primary GW loss
