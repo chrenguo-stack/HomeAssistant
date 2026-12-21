@@ -684,3 +684,11 @@ class N3lIngressCoordinator:
                 retain=False,
             ),
         )
+
+    def diagnostics_snapshot(self, *, now: datetime | None = None) -> dict[str, Any]:
+        """Return sanitized N3-L diagnostics snapshot without exposing any key material."""
+        with self._lock:
+            snap = self.router.diagnostics_snapshot(now=now)
+            snap["cluster_link_key_configured"] = self.cluster_link_key is not None
+            snap["canonical_replay_enabled"] = self.canonical is not None
+            return snap

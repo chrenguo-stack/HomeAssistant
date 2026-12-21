@@ -214,6 +214,8 @@ class N3lRouterCounters:
     cmd_ack_unknown: int = 0
     ts1_issued: int = 0
     ts1_cooldown_suppressed: int = 0
+    storage_errors: int = 0
+    sequence_exhausted: int = 0
 
 
 class N3lRouter:
@@ -859,6 +861,7 @@ class N3lRouter:
             cur_cmd = self._next_cmd_id.get(node_id, 0)
             if cur_cmd >= MAX_UINT32:
                 self.counters.commands_rejected += 1
+                self.counters.sequence_exhausted += 1
                 return CommandDispatchResult(
                     status="rejected", node_id=node_id, code="sequence_exhausted"
                 )
@@ -881,11 +884,13 @@ class N3lRouter:
                     )
                 except N3lSequenceExhaustedError:
                     self.counters.commands_rejected += 1
+                    self.counters.sequence_exhausted += 1
                     return CommandDispatchResult(
                         status="rejected", node_id=node_id, code="sequence_exhausted"
                     )
                 except N3lStorageError:
                     self.counters.commands_rejected += 1
+                    self.counters.storage_errors += 1
                     return CommandDispatchResult(
                         status="rejected", node_id=node_id, code="storage_error"
                     )
@@ -1126,6 +1131,7 @@ class N3lRouter:
 
             cur_sync = self._next_sync_seq.get(node_id, 0)
             if cur_sync >= MAX_UINT32:
+                self.counters.sequence_exhausted += 1
                 return TimeSyncIssueResult(
                     status="rejected", node_id=node_id, code="sequence_exhausted"
                 )
@@ -1135,10 +1141,12 @@ class N3lRouter:
                         self.system_id, node_id, "sync_seq", min_current=cur_sync
                     )
                 except N3lSequenceExhaustedError:
+                    self.counters.sequence_exhausted += 1
                     return TimeSyncIssueResult(
                         status="rejected", node_id=node_id, code="sequence_exhausted"
                     )
                 except N3lStorageError:
+                    self.counters.storage_errors += 1
                     return TimeSyncIssueResult(
                         status="rejected", node_id=node_id, code="storage_error"
                     )
@@ -1195,3 +1203,68 @@ class N3lRouter:
                 sync_seq=sync_seq,
                 tx=directive,
             )
+
+    def diagnostics_snapshot(self, *, now: datetime | None = None) -> dict[str, Any]:
+        """Return a read-only, secret-free diagnostic snapshot for M6-08 verification."""
+        current = _utc_now(now)
+        with self._lock:
+            gateways: dict[str, dict[str, Any]] = {}
+            for gw_id in sorted(self._leases):
+                lease = self._leases[gw_id]
+                snap = self._gw_status.get(gw_id)
+                gateways[gw_id] = {
+                    "short_addr": lease.short_addr,
+                    "channel": lease.channel,
+                    "revoked": lease.revoked,
+                    "lease_expired": current >= lease.expires_at,
+                    "online": self.is_gateway_online(gw_id, now=current),
+                    "radio_healthy": snap.radio_healthy if snap is not None else None,
+                    "accepting_nodes": snap.accepting_nodes if snap is not None else None,
+                    "tx_queue_depth": snap.tx_queue_depth if snap is not None else 0,
+                    "dropped_frames": snap.dropped_frames if snap is not None else 0,
+                    "fw_version": snap.fw_version if snap is not None else None,
+                }
+
+            nodes: dict[str, dict[str, Any]] = {}
+            for node_id in sorted(self._nodes):
+                rec = self._nodes[node_id]
+                route = self._routes.get(node_id)
+                inflight = self._in_flight_cmd.get(node_id)
+                nodes[node_id] = {
+                    "lora_short_addr": rec.lora_short_addr,
+                    "lora_role": rec.lora_role,
+                    "lora_key_epoch": rec.lora_key_epoch,
+                    "last_boot_id": rec.last_boot_id,
+                    "active_gateway_id": route.active_gateway_id if route is not None else None,
+                    "path_version": route.path_version if route is not None else 0,
+                    "cmd_high_water": self._next_cmd_id.get(node_id, 0),
+                    "sync_seq_high_water": self._next_sync_seq.get(node_id, 0),
+                    "in_flight_cmd_id": inflight.cmd_id if inflight is not None else None,
+                }
+
+            return {
+                "schema": "gh.n3l.diagnostics/1",
+                "system_id": self.system_id,
+                "profile": "Q-V1.2",
+                "wire_version": 1,
+                "storage_backend": "sqlite" if self._store is not None else "memory",
+                "counters": {
+                    "gateway_lease_rejected": self.counters.gateway_lease_rejected,
+                    "gateway_heartbeats_accepted": self.counters.gateway_heartbeats_accepted,
+                    "handovers_accepted": self.counters.handovers_accepted,
+                    "handovers_duplicate": self.counters.handovers_duplicate,
+                    "handovers_rejected": self.counters.handovers_rejected,
+                    "commands_dispatched": self.counters.commands_dispatched,
+                    "commands_rejected": self.counters.commands_rejected,
+                    "cmd_ack_accepted": self.counters.cmd_ack_accepted,
+                    "cmd_ack_stale_path": self.counters.cmd_ack_stale_path,
+                    "cmd_ack_duplicate": self.counters.cmd_ack_duplicate,
+                    "cmd_ack_unknown": self.counters.cmd_ack_unknown,
+                    "ts1_issued": self.counters.ts1_issued,
+                    "ts1_cooldown_suppressed": self.counters.ts1_cooldown_suppressed,
+                    "storage_errors": self.counters.storage_errors,
+                    "sequence_exhausted": self.counters.sequence_exhausted,
+                },
+                "gateways": gateways,
+                "nodes": nodes,
+            }

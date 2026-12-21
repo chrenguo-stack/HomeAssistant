@@ -463,6 +463,30 @@ void test_state_store_fail_closed_dual_slot_kf184() {
         PersistedState out{};
         assert(bad_pair.load_checked(out) == StateLoadStatus::corrupt);
     }
+
+    // 8. A9 compatible upgrade + rollback (schema_ver=1) strictly preserves all high-water marks.
+    {
+        MemoryStateStore upgrade_store = store; // holds boot_id=1, cmd_hw=501, sync_seq=9, path_ver=4
+        // Simulated upgrade boot (v1.0 -> v1.1, schema_ver stays 1)
+        PersistedState upgraded{};
+        assert(advance_boot_id(upgrade_store, upgraded, /*allow_fresh_init=*/false, &status));
+        assert(status == StateLoadStatus::ok);
+        assert(upgraded.boot_id == 2 && upgraded.cmd_hw == 501 && upgraded.sync_seq == 9 &&
+               upgraded.path_ver == 4 && upgraded.active_gw == 0x0003);
+        PersistedState post_upgrade = upgraded;
+        post_upgrade.cmd_hw = 510;
+        post_upgrade.sync_seq = 12;
+        assert(commit_monotonic_state(upgrade_store, upgraded, post_upgrade));
+
+        // Simulated rollback boot (v1.1 -> v1.0, schema_ver=1): high-water MUST NOT regress!
+        PersistedState rolled_back{};
+        assert(advance_boot_id(upgrade_store, rolled_back, /*allow_fresh_init=*/false, &status));
+        assert(status == StateLoadStatus::ok);
+        assert(rolled_back.boot_id == 3 && rolled_back.cmd_hw == 510 &&
+               rolled_back.sync_seq == 12 && rolled_back.path_ver == 4 &&
+               rolled_back.active_gw == 0x0003);
+        assert(upgrade_store.unrelated_sentinel() == sentinel);
+    }
 }
 
 } // namespace
