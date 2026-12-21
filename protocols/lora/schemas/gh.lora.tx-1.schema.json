@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://greenhouse.local/schemas/gh.lora.tx-1.schema.json",
+  "title": "Greenhouse N3-L T1-to-Gateway Downlink TX Command v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "tx_id",
+    "target_node_id",
+    "target_short_addr",
+    "channel",
+    "path_version",
+    "expires_at_s",
+    "kind",
+    "frame_b64"
+  ],
+  "properties": {
+    "schema": {
+      "const": "gh.lora.tx/1"
+    },
+    "tx_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "target_node_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{3,64}$"
+    },
+    "target_short_addr": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65534
+    },
+    "channel": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 83
+    },
+    "path_version": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4294967295
+    },
+    "expires_at_s": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "kind": {
+      "type": "string",
+      "enum": ["cmd_req", "time_sync", "handover"]
+    },
+    "frame_b64": {
+      "type": "string",
+      "minLength": 48,
+      "maxLength": 176
+    }
+  }
+}

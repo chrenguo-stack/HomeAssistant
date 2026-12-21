@@ -167,6 +167,10 @@ class Settings:
     node_ota_sync_interval_s: int = 3600
     node_ota_max_concurrent_jobs: int = 1
     node_ota_job_timeout_s: int = 600
+    n3l_enabled: bool = False
+    n3l_state_db_path: str | None = None
+    n3l_replay_db_path: str | None = None
+    n3l_cluster_link_key_file: str | None = None
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -370,6 +374,10 @@ class Settings:
                 os.getenv("GH_NODE_OTA_MAX_CONCURRENT_JOBS", "1")
             ),
             node_ota_job_timeout_s=int(os.getenv("GH_NODE_OTA_JOB_TIMEOUT_S", "600")),
+            n3l_enabled=_env_bool("GREENHOUSE_N3L_ENABLED", False),
+            n3l_state_db_path=os.getenv("GREENHOUSE_N3L_STATE_DB_PATH") or None,
+            n3l_replay_db_path=os.getenv("GREENHOUSE_N3L_REPLAY_DB_PATH") or None,
+            n3l_cluster_link_key_file=os.getenv("GREENHOUSE_N3L_CLUSTER_LINK_KEY_FILE") or None,
         )
         settings.validate()
         return settings

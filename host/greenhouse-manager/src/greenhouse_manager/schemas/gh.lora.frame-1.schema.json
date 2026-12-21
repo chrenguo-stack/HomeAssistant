@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://greenhouse.local/schemas/gh.lora.frame-1.schema.json",
+  "title": "Greenhouse N3-L Gateway Uplink Frame Envelope v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "gateway_id",
+    "node_id",
+    "rx_ts_ms",
+    "frame_b64"
+  ],
+  "properties": {
+    "schema": {
+      "const": "gh.lora.frame/1"
+    },
+    "gateway_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{3,64}$"
+    },
+    "node_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{3,64}$"
+    },
+    "rx_ts_ms": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "rssi_dbm": {
+      "type": ["integer", "null"],
+      "minimum": -150,
+      "maximum": 20
+    },
+    "channel": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 83
+    },
+    "frame_b64": {
+      "type": "string",
+      "minLength": 48,
+      "maxLength": 176
+    }
+  }
+}

@@ -1,0 +1,255 @@
+{
+  "schema": "gh.n3l.wire-vectors/1",
+  "system_id": "gh_lab_01",
+  "synthetic_test_keys_only": true,
+  "node_root_key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "cluster_link_key_hex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+  "valid_frames": [
+    {
+      "name": "telem_v1_four_metrics",
+      "frame_type": "telem",
+      "key_domain": "node_root",
+      "header": {
+        "type": 1,
+        "flags": 3,
+        "src_short": 2,
+        "dst_short": 1,
+        "key_epoch": 1,
+        "boot_id": 7,
+        "seq": 42
+      },
+      "body": {
+        "uptime_s": 3600,
+        "sampled_unix_s": 1765980000,
+        "vbat_mv": 4680,
+        "battery_pct": 92,
+        "metrics": [
+          {
+            "bit": 0,
+            "quality": 0,
+            "raw": 2345
+          },
+          {
+            "bit": 1,
+            "quality": 0,
+            "raw": 6120
+          },
+          {
+            "bit": 2,
+            "quality": 0,
+            "raw": 820
+          },
+          {
+            "bit": 4,
+            "quality": 1,
+            "raw": 0
+          }
+        ]
+      },
+      "frame_len": 69,
+      "frame_hex": "4e3301010321000200010001000000070000002af5c827b0419774063698b998c54840253e00610613f9947413242460b6ec98f475223606722a03f033b93606637932c634",
+      "frame_b64": "TjMBAQMhAAIAAQABAAAABwAAACr1yCewQZd0BjaYuZjFSEAlPgBhBhP5lHQTJCRgtuyY9HUiNgZyKgPwM7k2BmN5MsY0"
+    },
+    {
+      "name": "cmd_req_v1_relay_set",
+      "frame_type": "cmd_req",
+      "key_domain": "node_root",
+      "header": {
+        "type": 2,
+        "flags": 0,
+        "src_short": 1,
+        "dst_short": 2,
+        "key_epoch": 1,
+        "boot_id": 7,
+        "seq": 8003
+      },
+      "body": {
+        "path_version": 3,
+        "issued_unix_s": 1765980100,
+        "expires_unix_s": 1765980110,
+        "action_code": 16,
+        "args_hex": "0101"
+      },
+      "frame_len": 53,
+      "frame_hex": "4e33010200110001000200010000000700001f4308ad07378aaf4f159b8b920dff223b486a99c9501372b9564550f84b1f1a1243e8",
+      "frame_b64": "TjMBAgARAAEAAgABAAAABwAAH0MIrQc3iq9PFZuLkg3/IjtIapnJUBNyuVZFUPhLHxoSQ+g="
+    },
+    {
+      "name": "cmd_ack_v1_exec_ok",
+      "frame_type": "cmd_ack",
+      "key_domain": "node_root",
+      "header": {
+        "type": 3,
+        "flags": 0,
+        "src_short": 2,
+        "dst_short": 1,
+        "key_epoch": 1,
+        "boot_id": 7,
+        "seq": 8003
+      },
+      "body": {
+        "path_version": 3,
+        "status": 0,
+        "executed_unix_s": 1765980101,
+        "cmd_high_water": 8003,
+        "effect_count": 12
+      },
+      "frame_len": 53,
+      "frame_hex": "4e33010300110002000100010000000700001f43124c6b3b45956c5ac64c630b26baee4cfd8778365e25c538d6880c381bdb00950d",
+      "frame_b64": "TjMBAwARAAIAAQABAAAABwAAH0MSTGs7RZVsWsZMYwsmuu5M/Yd4Nl4lxTjWiAw4G9sAlQ0="
+    },
+    {
+      "name": "time_sync_v1_ts1",
+      "frame_type": "time_sync",
+      "key_domain": "node_root",
+      "header": {
+        "type": 4,
+        "flags": 0,
+        "src_short": 1,
+        "dst_short": 2,
+        "key_epoch": 1,
+        "boot_id": 7,
+        "seq": 5
+      },
+      "body": {
+        "path_version": 3,
+        "unix_s": 1765980095,
+        "error_s": 2,
+        "max_age_s": 21600
+      },
+      "frame_len": 54,
+      "frame_hex": "4e3301040012000100020001000000070000000500000003000000006942b7bf00020000546076643d62e8343738bb65c0bad31a45b1",
+      "frame_b64": "TjMBBAASAAEAAgABAAAABwAAAAUAAAADAAAAAGlCt78AAgAAVGB2ZD1i6DQ3OLtlwLrTGkWx"
+    },
+    {
+      "name": "probe_ping_v1_broadcast",
+      "frame_type": "probe_ping",
+      "key_domain": "cluster_link",
+      "header": {
+        "type": 5,
+        "flags": 0,
+        "src_short": 2,
+        "dst_short": 65535,
+        "key_epoch": 1,
+        "boot_id": 7,
+        "seq": 19
+      },
+      "body": {
+        "path_version": 2,
+        "nonce_u32": 287454020,
+        "role": 2
+      },
+      "frame_len": 45,
+      "frame_hex": "4e33010500090002ffff00010000000700000013000000021122334402eb195376e8ce798b87b747f8e7243196",
+      "frame_b64": "TjMBBQAJAAL//wABAAAABwAAABMAAAACESIzRALrGVN26M55i4e3R/jnJDGW"
+    },
+    {
+      "name": "probe_pong_v1_backup_gw",
+      "frame_type": "probe_pong",
+      "key_domain": "cluster_link",
+      "header": {
+        "type": 6,
+        "flags": 0,
+        "src_short": 3,
+        "dst_short": 2,
+        "key_epoch": 1,
+        "boot_id": 7,
+        "seq": 19
+      },
+      "body": {
+        "path_version": 2,
+        "echo_nonce_u32": 287454020,
+        "gw_status_flags": 7,
+        "load_pct": 25
+      },
+      "frame_len": 46,
+      "frame_hex": "4e330106000a000300020001000000070000001300000002112233440719f27c0fb80a6b5a412338a81aa4643a40",
+      "frame_b64": "TjMBBgAKAAMAAgABAAAABwAAABMAAAACESIzRAcZ8nwPuAprWkEjOKgapGQ6QA=="
+    },
+    {
+      "name": "handover_v1_control_failover",
+      "frame_type": "handover",
+      "key_domain": "cluster_link",
+      "header": {
+        "type": 7,
+        "flags": 0,
+        "src_short": 2,
+        "dst_short": 3,
+        "key_epoch": 1,
+        "boot_id": 7,
+        "seq": 20
+      },
+      "body": {
+        "new_path_version": 3,
+        "prev_gw_short": 1,
+        "reason": 3
+      },
+      "frame_len": 43,
+      "frame_hex": "4e330107000700020003000100000007000000140000000300010323cc95f9e14c438d6699b9813b74903a",
+      "frame_b64": "TjMBBwAHAAIAAwABAAAABwAAABQAAAADAAEDI8yV+eFMQ41mmbmBO3SQOg=="
+    }
+  ],
+  "negative_frames": [
+    {
+      "name": "telem_tampered_tag",
+      "frame_type": "telem",
+      "expected_error": "auth",
+      "frame_hex": "4e3301010321000200010001000000070000002af5c827b0419774063698b998c54840253e00610613f9947413242460b6ec98f475223606722a03f033b93606637932c635"
+    },
+    {
+      "name": "ts1_forged_with_cluster_link_key",
+      "frame_type": "time_sync",
+      "expected_error": "auth",
+      "frame_hex": "4e3301040012000100020001000000070000000600000003000000006942b7bf000200005460325e9145d55f899a24d2106e1faacbe3"
+    },
+    {
+      "name": "cmd_req_window_exceeds_10s",
+      "frame_type": "cmd_req",
+      "expected_error": "payload",
+      "frame_hex": "4e330102000f0001000200010000000700001f44744beb6fd60d80895ae09c697735faa1cb950492a984e75f8db49ce13916b9"
+    },
+    {
+      "name": "telem_fault_quality_with_nonzero_raw",
+      "frame_type": "telem",
+      "expected_error": "payload",
+      "frame_hex": "4e3301010012000200010001000000070000002b46563dfccca8a8cfedbe8c5c9f401e53218ef5b9fa0563405b2bd4dbae54e4e43ab5"
+    }
+  ],
+  "mqtt_examples": {
+    "gh_lora_frame_1": {
+      "schema": "gh.lora.frame/1",
+      "gateway_id": "gw_lab_01",
+      "node_id": "node_lab_02",
+      "rx_ts_ms": 1765980000123,
+      "rssi_dbm": -74,
+      "channel": 23,
+      "frame_b64": "TjMBAQMhAAIAAQABAAAABwAAACr1yCewQZd0BjaYuZjFSEAlPgBhBhP5lHQTJCRgtuyY9HUiNgZyKgPwM7k2BmN5MsY0"
+    },
+    "gh_lora_tx_1": {
+      "schema": "gh.lora.tx/1",
+      "tx_id": "tx-8003-01",
+      "target_node_id": "node_lab_02",
+      "target_short_addr": 2,
+      "channel": 23,
+      "path_version": 3,
+      "expires_at_s": 1765980110,
+      "kind": "cmd_req",
+      "frame_b64": "TjMBAgARAAEAAgABAAAABwAAH0MIrQc3iq9PFZuLkg3/IjtIapnJUBNyuVZFUPhLHxoSQ+g="
+    },
+    "gh_lora_gw_status_1": {
+      "schema": "gh.lora.gw-status/1",
+      "gateway_id": "gw_lab_01",
+      "short_addr": 1,
+      "uptime_s": 7200,
+      "accepting_nodes": true,
+      "mains_powered": true,
+      "radio_healthy": true,
+      "active_children": [
+        "node_lab_02"
+      ],
+      "tx_queue_depth": 0,
+      "dropped_frames": 0,
+      "fw_version": "n3l-m6-dev"
+    }
+  }
+}
