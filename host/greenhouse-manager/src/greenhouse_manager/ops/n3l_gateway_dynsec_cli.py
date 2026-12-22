@@ -17,6 +17,7 @@ from ..runtime.dynsec_api import (
     DynsecProvisioner,
     DynsecTransport,
     PahoDynsecTransport,
+    set_client_password_command,
 )
 from ..runtime.dynsec_plan import (
     GatewayCredentials,
@@ -37,10 +38,12 @@ def _read_secret_file(path_text: str) -> str:
     return value
 
 
-def _write_secret_file_atomic(path_text: str, secret: str) -> None:
+def _stage_secret_file(path_text: str, secret: str) -> tuple[Path, Path]:
     target = Path(path_text).expanduser()
     if not target.is_absolute() or target.is_symlink():
         raise ValueError("password output path must be a regular absolute path")
+    if target.exists() and target.is_dir():
+        raise ValueError("password output path must not be a directory")
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
         prefix=f".{target.name}.",
@@ -54,11 +57,15 @@ def _write_secret_file_atomic(path_text: str, secret: str) -> None:
             handle.write(f"{secret}\n")
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_path, target)
-        os.chmod(target, 0o600)
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
+    return tmp_path, target
+
+
+def _publish_staged_secret(tmp_path: Path, target: Path) -> None:
+    os.replace(tmp_path, target)
+    os.chmod(target, 0o600)
 
 
 @contextmanager
@@ -287,9 +294,31 @@ def main(
                 generation=args.generation,
             )
             credentials = generate_gateway_credentials(plan)
-            with _open_transport() as transport:
-                DynsecProvisioner(transport).provision(plan, credentials)
-            _write_secret_file_atomic(args.password_out, credentials.password)
+            tmp_path, target = _stage_secret_file(
+                args.password_out, credentials.password
+            )
+            keep_staged_for_recovery = False
+            try:
+                with _open_transport() as transport:
+                    provisioner = DynsecProvisioner(transport)
+                    provisioner.provision(plan, credentials)
+                    try:
+                        _publish_staged_secret(tmp_path, target)
+                    except Exception as publish_error:
+                        try:
+                            provisioner.deprovision(plan)
+                        except Exception as rollback_error:
+                            keep_staged_for_recovery = True
+                            raise RuntimeError(
+                                "local secret publish failed and remote rollback failed; "
+                                f"staged 0600 secret retained at {tmp_path}"
+                            ) from rollback_error
+                        raise RuntimeError(
+                            "local secret publish failed; newly authorized gateway rolled back"
+                        ) from publish_error
+            finally:
+                if not keep_staged_for_recovery:
+                    tmp_path.unlink(missing_ok=True)
             _write_json(
                 output,
                 {
@@ -358,16 +387,41 @@ def main(
                 if verify_credentials is not None
                 else lambda creds: _probe_gateway_credentials(args, creds)
             )
-            with _open_transport() as transport:
-                DynsecProvisioner(transport).rotate_password(
-                    current_plan,
-                    current_credentials,
-                    replacement_credentials,
-                    verifier,
-                )
-            _write_secret_file_atomic(
+            tmp_path, target = _stage_secret_file(
                 args.password_out, replacement_credentials.password
             )
+            keep_staged_for_recovery = False
+            try:
+                with _open_transport() as transport:
+                    DynsecProvisioner(transport).rotate_password(
+                        current_plan,
+                        current_credentials,
+                        replacement_credentials,
+                        verifier,
+                    )
+                    try:
+                        _publish_staged_secret(tmp_path, target)
+                    except Exception as publish_error:
+                        try:
+                            transport.execute(
+                                (
+                                    set_client_password_command(
+                                        current_plan, current_credentials
+                                    ),
+                                )
+                            )
+                        except Exception as rollback_error:
+                            keep_staged_for_recovery = True
+                            raise RuntimeError(
+                                "local secret publish failed and remote password rollback failed; "
+                                f"staged 0600 secret retained at {tmp_path}"
+                            ) from rollback_error
+                        raise RuntimeError(
+                            "local secret publish failed; remote gateway password rolled back"
+                        ) from publish_error
+            finally:
+                if not keep_staged_for_recovery:
+                    tmp_path.unlink(missing_ok=True)
             _write_json(
                 output,
                 {
