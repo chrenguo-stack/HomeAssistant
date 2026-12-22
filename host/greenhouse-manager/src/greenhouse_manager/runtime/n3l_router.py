@@ -283,7 +283,8 @@ class N3lRouter:
                 channel=int(row["channel"]),  # type: ignore[arg-type]
             )
             self._leases[lease.gateway_id] = lease
-            self._gw_short_to_id[lease.short_addr] = lease.gateway_id
+            if not lease.revoked:
+                self._gw_short_to_id[lease.short_addr] = lease.gateway_id
 
         for row in self._store.load_nodes(self.system_id):
             rec = LoraNodeRecord(
@@ -368,6 +369,127 @@ class N3lRouter:
                     self._in_flight_cmd[cmd.node_id] = cmd
             self._cmd_history[(cmd.node_id, cmd.cmd_id)] = cmd
 
+    def refresh_from_store(self) -> None:
+        """Reload persisted leases, nodes, routes, sequences, and commands from SQLite."""
+        with self._lock:
+            if self._store is None:
+                return
+            self._leases.clear()
+            self._gw_short_to_id.clear()
+            self._nodes.clear()
+            self._node_short_to_id.clear()
+            self._routes.clear()
+            self._in_flight_cmd.clear()
+            self._cmd_history.clear()
+            self._restore_from_store()
+
+    def retire_node(self, node_id: str) -> dict[str, object]:
+        """Idempotently retire a LoRa child node while preserving sequence high-water marks."""
+        with self._lock:
+            summary: dict[str, object]
+            if self._store is not None:
+                summary = self._store.retire_node(self.system_id, node_id)
+            else:
+                existing = self._nodes.get(node_id)
+                pending = self._in_flight_cmd.get(node_id)
+                summary = {
+                    "node_removed": existing is not None,
+                    "released_short_addr": (
+                        existing.lora_short_addr if existing is not None else None
+                    ),
+                    "route_removed": node_id in self._routes,
+                    "commands_superseded": (
+                        1 if pending is not None and pending.status == "pending" else 0
+                    ),
+                }
+            removed_node = self._nodes.pop(node_id, None)
+            if (
+                removed_node is not None
+                and self._node_short_to_id.get(removed_node.lora_short_addr) == node_id
+            ):
+                self._node_short_to_id.pop(removed_node.lora_short_addr, None)
+            self._routes.pop(node_id, None)
+            pending_cmd = self._in_flight_cmd.pop(node_id, None)
+            if pending_cmd is not None and pending_cmd.status == "pending":
+                superseded = InFlightCommand(
+                    cmd_id=pending_cmd.cmd_id,
+                    node_id=pending_cmd.node_id,
+                    gateway_id=pending_cmd.gateway_id,
+                    path_version=pending_cmd.path_version,
+                    boot_id=pending_cmd.boot_id,
+                    action_code=pending_cmd.action_code,
+                    args=pending_cmd.args,
+                    issued_unix_s=pending_cmd.issued_unix_s,
+                    expires_unix_s=pending_cmd.expires_unix_s,
+                    tx_id=pending_cmd.tx_id,
+                    status="superseded",
+                )
+                self._cmd_history[(node_id, superseded.cmd_id)] = superseded
+            self._last_ts1_at.pop(node_id, None)
+            return summary
+
+    def retire_gateway(self, gateway_id: str) -> dict[str, object]:
+        """Idempotently revoke a LoRa gateway lease and clear routes/pending commands."""
+        with self._lock:
+            summary: dict[str, object]
+            if self._store is not None:
+                summary = self._store.retire_gateway(self.system_id, gateway_id)
+            else:
+                lease = self._leases.get(gateway_id)
+                affected_routes = [
+                    nid
+                    for nid, route in self._routes.items()
+                    if route.active_gateway_id == gateway_id
+                ]
+                affected_cmds = [
+                    cmd
+                    for cmd in self._in_flight_cmd.values()
+                    if cmd.gateway_id == gateway_id and cmd.status == "pending"
+                ]
+                summary = {
+                    "lease_revoked": lease is not None and not lease.revoked,
+                    "released_short_addr": (
+                        lease.short_addr if lease is not None and not lease.revoked else None
+                    ),
+                    "routes_cleared": len(affected_routes),
+                    "commands_superseded": len(affected_cmds),
+                }
+            lease = self._leases.get(gateway_id)
+            if lease is not None:
+                if self._gw_short_to_id.get(lease.short_addr) == gateway_id:
+                    self._gw_short_to_id.pop(lease.short_addr, None)
+                self._leases[gateway_id] = GatewayLease(
+                    gateway_id=lease.gateway_id,
+                    system_id=lease.system_id,
+                    short_addr=lease.short_addr,
+                    expires_at=lease.expires_at,
+                    revoked=True,
+                    channel=lease.channel,
+                )
+            self._gw_status.pop(gateway_id, None)
+            for nid in [
+                nid for nid, route in self._routes.items() if route.active_gateway_id == gateway_id
+            ]:
+                self._routes.pop(nid, None)
+            for nid, cmd in list(self._in_flight_cmd.items()):
+                if cmd.gateway_id == gateway_id and cmd.status == "pending":
+                    superseded = InFlightCommand(
+                        cmd_id=cmd.cmd_id,
+                        node_id=cmd.node_id,
+                        gateway_id=cmd.gateway_id,
+                        path_version=cmd.path_version,
+                        boot_id=cmd.boot_id,
+                        action_code=cmd.action_code,
+                        args=cmd.args,
+                        issued_unix_s=cmd.issued_unix_s,
+                        expires_unix_s=cmd.expires_unix_s,
+                        tx_id=cmd.tx_id,
+                        status="superseded",
+                    )
+                    self._cmd_history[(nid, superseded.cmd_id)] = superseded
+                    self._in_flight_cmd.pop(nid, None)
+            return summary
+
     # ------------------------------------------------------------------
     # Gateway lease & heartbeat registry (ADR-0012 #3)
     # ------------------------------------------------------------------
@@ -389,19 +511,28 @@ class N3lRouter:
         with self._lock:
             if normalized.system_id == self.system_id:
                 existing_node = self._node_short_to_id.get(normalized.short_addr)
-                if existing_node is not None:
+                if existing_node is not None and not normalized.revoked:
                     raise ValueError(
                         f"short_addr {normalized.short_addr} already assigned to node {existing_node}"
                     )
                 existing_gw = self._gw_short_to_id.get(normalized.short_addr)
-                if existing_gw is not None and existing_gw != normalized.gateway_id:
+                if (
+                    existing_gw is not None
+                    and existing_gw != normalized.gateway_id
+                    and not normalized.revoked
+                ):
                     raise ValueError(
                         f"short_addr {normalized.short_addr} already assigned to gateway {existing_gw}"
                     )
                 prev = self._leases.get(normalized.gateway_id)
-                if prev is not None and prev.system_id == self.system_id:
+                if (
+                    prev is not None
+                    and prev.system_id == self.system_id
+                    and self._gw_short_to_id.get(prev.short_addr) == normalized.gateway_id
+                ):
                     self._gw_short_to_id.pop(prev.short_addr, None)
-                self._gw_short_to_id[normalized.short_addr] = normalized.gateway_id
+                if not normalized.revoked:
+                    self._gw_short_to_id[normalized.short_addr] = normalized.gateway_id
             if self._store is not None and normalized.system_id == self.system_id:
                 self._store.save_gateway_lease(normalized)
             self._leases[normalized.gateway_id] = normalized
@@ -421,6 +552,9 @@ class N3lRouter:
             )
             if self._store is not None and revoked_lease.system_id == self.system_id:
                 self._store.save_gateway_lease(revoked_lease)
+            if self._gw_short_to_id.get(lease.short_addr) == gateway_id:
+                self._gw_short_to_id.pop(lease.short_addr, None)
+            self._gw_status.pop(gateway_id, None)
             self._leases[gateway_id] = revoked_lease
 
     def get_gateway_lease(self, gateway_id: str) -> GatewayLease | None:

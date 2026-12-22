@@ -39,12 +39,15 @@ class SimplifiedProductCredentialBundle:
     n3w_application_key: str = field(repr=False)
     system_peer_key: bytes = field(repr=False)
     schema: str = _SCHEMA
+    lora_config: object | None = field(default=None, repr=False)
 
     @classmethod
     def from_existing(
         cls,
         base: ProductCredentialSource,
         peer: SystemPeerCredential,
+        *,
+        lora_config: object | None = None,
     ) -> SimplifiedProductCredentialBundle:
         if base.system_id != peer.system_id:
             raise ValueError("credential bundle system_id does not match peer trust")
@@ -63,10 +66,11 @@ class SimplifiedProductCredentialBundle:
             mqtt_password=base.mqtt_password,
             n3w_application_key=base.n3w_application_key,
             system_peer_key=peer.key,
+            lora_config=lora_config,
         )
 
     def to_document(self) -> dict[str, object]:
-        return {
+        document: dict[str, object] = {
             "broker_host": self.broker_host,
             "broker_port": self.broker_port,
             "broker_tls_server_name": self.broker_tls_server_name,
@@ -83,6 +87,13 @@ class SimplifiedProductCredentialBundle:
             "system_id": self.system_id,
             "system_peer_key": _encode_base64url(self.system_peer_key),
         }
+        if self.lora_config is not None:
+            to_doc = getattr(self.lora_config, "to_document", None)
+            if callable(to_doc):
+                document["lora"] = to_doc()
+            else:
+                document["lora"] = self.lora_config
+        return document
 
     def to_json_bytes(self) -> bytes:
         return json.dumps(
@@ -93,6 +104,7 @@ class SimplifiedProductCredentialBundle:
         ).encode("utf-8")
 
     def __repr__(self) -> str:
+        lora_repr = "" if self.lora_config is None else ", lora_config=<redacted>"
         return (
             "SimplifiedProductCredentialBundle("
             f"schema={self.schema!r}, system_id={self.system_id!r}, "
@@ -106,7 +118,7 @@ class SimplifiedProductCredentialBundle:
             f"n3w_key_epoch={self.n3w_key_epoch!r}, "
             f"peer_trust_generation={self.peer_trust_generation!r}, "
             "mqtt_password=<redacted>, n3w_application_key=<redacted>, "
-            "system_peer_key=<redacted>)"
+            f"system_peer_key=<redacted>{lora_repr})"
         )
 
 
@@ -121,10 +133,15 @@ class SimplifiedCredentialBundleIssuer:
         base: ProductCredentialSource,
         *,
         now=None,
+        lora_config: object | None = None,
     ) -> SimplifiedProductCredentialBundle:
         """Compose a normal bundle from already-initialized peer trust."""
         peer = self.peer_trust.get(base.system_id)
-        return SimplifiedProductCredentialBundle.from_existing(base, peer)
+        return SimplifiedProductCredentialBundle.from_existing(
+            base,
+            peer,
+            lora_config=lora_config,
+        )
 
     def issue_existing(
         self,

@@ -330,6 +330,190 @@ class N3lSqliteStore:
         ]
 
     # ------------------------------------------------------------------
+    # Atomic short-addr allocation, stage rollback & retirement (M7-A-02)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _allocate_short_addr_conn(conn: sqlite3.Connection, system_id: str) -> int:
+        used: set[int] = set()
+        for row in conn.execute(
+            "SELECT lora_short_addr FROM n3l_nodes WHERE system_id = ?",
+            (system_id,),
+        ).fetchall():
+            used.add(int(row["lora_short_addr"]))
+        for row in conn.execute(
+            "SELECT short_addr FROM n3l_gateway_leases WHERE system_id = ? AND revoked = 0",
+            (system_id,),
+        ).fetchall():
+            used.add(int(row["short_addr"]))
+        for candidate in range(1, 0xFFFF):
+            if candidate not in used:
+                return candidate
+        raise N3lStorageError("lora_short_addr_exhausted")
+
+    def allocate_and_save_node(
+        self,
+        system_id: str,
+        *,
+        node_id: str,
+        lora_role: str,
+        lora_key_epoch: int,
+        node_root_key: bytes,
+        channel: int,
+    ) -> int:
+        with self.transaction() as conn:
+            existing = conn.execute(
+                "SELECT lora_short_addr FROM n3l_nodes WHERE system_id = ? AND node_id = ?",
+                (system_id, node_id),
+            ).fetchone()
+            if existing is not None:
+                raise N3lStorageError(f"n3l node already exists: {node_id}")
+            short_addr = self._allocate_short_addr_conn(conn, system_id)
+            conn.execute(
+                """
+                INSERT INTO n3l_nodes
+                    (system_id, node_id, lora_short_addr, lora_role, lora_key_epoch,
+                     node_root_key_hex, channel, last_boot_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
+                """,
+                (
+                    system_id,
+                    node_id,
+                    short_addr,
+                    lora_role,
+                    lora_key_epoch,
+                    node_root_key.hex(),
+                    channel,
+                ),
+            )
+            return short_addr
+
+    def allocate_and_save_gateway_lease(
+        self,
+        system_id: str,
+        *,
+        gateway_id: str,
+        expires_at: datetime,
+        channel: int,
+    ) -> int:
+        with self.transaction() as conn:
+            existing = conn.execute(
+                """
+                SELECT revoked FROM n3l_gateway_leases
+                WHERE system_id = ? AND gateway_id = ?
+                """,
+                (system_id, gateway_id),
+            ).fetchone()
+            if existing is not None:
+                raise N3lStorageError(f"n3l gateway lease already exists: {gateway_id}")
+            short_addr = self._allocate_short_addr_conn(conn, system_id)
+            conn.execute(
+                """
+                INSERT INTO n3l_gateway_leases
+                    (system_id, gateway_id, short_addr, expires_at_iso, revoked, channel)
+                VALUES (?, ?, ?, ?, 0, ?)
+                """,
+                (
+                    system_id,
+                    gateway_id,
+                    short_addr,
+                    _iso(expires_at),
+                    channel,
+                ),
+            )
+            return short_addr
+
+    def delete_node_stage(self, system_id: str, node_id: str) -> bool:
+        with self.transaction() as conn:
+            cur = conn.execute(
+                "DELETE FROM n3l_nodes WHERE system_id = ? AND node_id = ?",
+                (system_id, node_id),
+            )
+            return cur.rowcount > 0
+
+    def delete_gateway_lease_stage(self, system_id: str, gateway_id: str) -> bool:
+        with self.transaction() as conn:
+            cur = conn.execute(
+                "DELETE FROM n3l_gateway_leases WHERE system_id = ? AND gateway_id = ?",
+                (system_id, gateway_id),
+            )
+            return cur.rowcount > 0
+
+    def retire_node(self, system_id: str, node_id: str) -> dict[str, object]:
+        """Atomically clear active node record, short-addr mapping, route, and pending cmds.
+
+        Preserves n3l_sequences high-water marks and command history per ADR-0003 / KF-183.
+        """
+        with self.transaction() as conn:
+            row = conn.execute(
+                "SELECT lora_short_addr FROM n3l_nodes WHERE system_id = ? AND node_id = ?",
+                (system_id, node_id),
+            ).fetchone()
+            released_short_addr = int(row["lora_short_addr"]) if row is not None else None
+            node_del = conn.execute(
+                "DELETE FROM n3l_nodes WHERE system_id = ? AND node_id = ?",
+                (system_id, node_id),
+            )
+            route_del = conn.execute(
+                "DELETE FROM n3l_routes WHERE system_id = ? AND node_id = ?",
+                (system_id, node_id),
+            )
+            cmd_upd = conn.execute(
+                """
+                UPDATE n3l_commands
+                SET status = 'superseded'
+                WHERE system_id = ? AND node_id = ? AND status = 'pending'
+                """,
+                (system_id, node_id),
+            )
+            return {
+                "node_removed": node_del.rowcount > 0,
+                "released_short_addr": released_short_addr,
+                "route_removed": route_del.rowcount > 0,
+                "commands_superseded": cmd_upd.rowcount,
+            }
+
+    def retire_gateway(self, system_id: str, gateway_id: str) -> dict[str, object]:
+        """Atomically revoke gateway lease, clear child routes, and supersede pending cmds."""
+        with self.transaction() as conn:
+            row = conn.execute(
+                """
+                SELECT short_addr, revoked FROM n3l_gateway_leases
+                WHERE system_id = ? AND gateway_id = ?
+                """,
+                (system_id, gateway_id),
+            ).fetchone()
+            released_short_addr = (
+                int(row["short_addr"]) if row is not None and not bool(row["revoked"]) else None
+            )
+            lease_upd = conn.execute(
+                """
+                UPDATE n3l_gateway_leases
+                SET revoked = 1
+                WHERE system_id = ? AND gateway_id = ? AND revoked = 0
+                """,
+                (system_id, gateway_id),
+            )
+            route_del = conn.execute(
+                "DELETE FROM n3l_routes WHERE system_id = ? AND active_gateway_id = ?",
+                (system_id, gateway_id),
+            )
+            cmd_upd = conn.execute(
+                """
+                UPDATE n3l_commands
+                SET status = 'superseded'
+                WHERE system_id = ? AND gateway_id = ? AND status = 'pending'
+                """,
+                (system_id, gateway_id),
+            )
+            return {
+                "lease_revoked": lease_upd.rowcount > 0,
+                "released_short_addr": released_short_addr,
+                "routes_cleared": route_del.rowcount,
+                "commands_superseded": cmd_upd.rowcount,
+            }
+
+    # ------------------------------------------------------------------
     # Monotonic sequence reservation & command journal (KF-183)
     # ------------------------------------------------------------------
 

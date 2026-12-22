@@ -77,6 +77,7 @@ class FirstRegistrationReconciler:
         application_keys: SqliteNodeApplicationKeyAdmin,
         dynsec: DynsecProvisioner,
         system_id: str,
+        n3l_provisioner: object | None = None,
     ) -> None:
         self.registry = registry
         self.ledger = registry.first_registration_ledger()
@@ -84,6 +85,7 @@ class FirstRegistrationReconciler:
         self.application_keys = application_keys
         self.dynsec = dynsec
         self.system_id = system_id
+        self.n3l_provisioner = n3l_provisioner
         self._lock = threading.RLock()
 
     def _application_snapshot(
@@ -366,6 +368,15 @@ class FirstRegistrationReconciler:
                         node_id=attempt.node_id,
                         key_epoch=attempt.application_key_epoch,
                     )
+                if self.n3l_provisioner is not None:
+                    cleanup_n3l = getattr(
+                        self.n3l_provisioner, "cleanup_uncommitted", None
+                    )
+                    if callable(cleanup_n3l):
+                        cleanup_n3l(
+                            node_id=attempt.node_id,
+                            identity_provisioner=self.dynsec,
+                        )
 
             terminal_state = (
                 RegistrationState.EXPIRED

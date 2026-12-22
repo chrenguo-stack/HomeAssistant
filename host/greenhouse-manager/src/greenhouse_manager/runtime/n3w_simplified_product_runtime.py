@@ -704,6 +704,7 @@ class SimplifiedProductPairingComposition:
     pairing_runtime: Any
     pairing_socket: ManagerOwnedPairingSocket
     pairing_socket_required: bool = True
+    n3l_provisioner: Any = None
 
     _closed: bool = False
 
@@ -726,11 +727,14 @@ class SimplifiedProductPairingComposition:
             failures.append(error)
 
         for resource in (
+            self.n3l_provisioner,
             self.registry,
             self.key_admin,
             self.credential_store,
             self.peer_trust,
         ):
+            if resource is None:
+                continue
             try:
                 resource.close()
             except Exception as error:
@@ -907,6 +911,7 @@ def build_simplified_product_pairing_composition(
     key_admin: SqliteNodeApplicationKeyAdmin | None = None
     credential_store: CredentialLifecycleStore | None = None
     peer_trust: SystemPeerTrustStore | None = None
+    n3l_provisioner: Any = None
     pairing_runtime: Any = None
 
     try:
@@ -955,6 +960,21 @@ def build_simplified_product_pairing_composition(
         peer_trust.initialize_baseline(
             settings.system_id
         )
+
+        if settings.n3l_enabled and settings.n3l_state_db_path:
+            from .mqtt_service import _load_n3l_cluster_link_key
+            from .n3l_registration import N3lRegistrationProvisioner
+
+            cluster_link_key = _load_n3l_cluster_link_key(
+                settings.n3l_cluster_link_key_file
+            )
+            n3l_provisioner = N3lRegistrationProvisioner(
+                system_id=settings.system_id,
+                state_db_path=settings.n3l_state_db_path,
+                allow_gateway_auto_grant=settings.n3l_gateway_auto_grant_enabled,
+                gateway_lease_ttl_s=settings.n3l_gateway_lease_ttl_s,
+                cluster_link_key=cluster_link_key,
+            )
 
         identity_provisioner = (
             identity_provisioner_factory(
@@ -1015,6 +1035,7 @@ def build_simplified_product_pairing_composition(
                 application_keys=key_admin,
                 dynsec=identity_provisioner,
                 system_id=settings.system_id,
+                n3l_provisioner=n3l_provisioner,
             )
             if first_registration_intent is not None
             else None
@@ -1044,6 +1065,8 @@ def build_simplified_product_pairing_composition(
             first_registration_ledger=(
                 first_registration_ledger
             ),
+            registration_registry=registry,
+            n3l_provisioner=n3l_provisioner,
         )
 
         coordinator = (
@@ -1156,6 +1179,7 @@ def build_simplified_product_pairing_composition(
                 pairing_socket_required=(
                     first_registration_intent is None
                 ),
+                n3l_provisioner=n3l_provisioner,
             )
         )
 
@@ -1165,6 +1189,7 @@ def build_simplified_product_pairing_composition(
                 pairing_runtime.close()
 
         for resource in (
+            n3l_provisioner,
             registry,
             key_admin,
             credential_store,
