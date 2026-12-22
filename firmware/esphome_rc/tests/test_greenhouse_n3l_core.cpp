@@ -402,6 +402,22 @@ void test_state_store_fail_closed_dual_slot_kf184() {
     assert(loaded.boot_id == 1 && loaded.cmd_hw == 501 && loaded.sync_seq == 9 &&
            loaded.path_ver == 4 && loaded.active_gw == 0x0003);
 
+    // 2b. Missing latest or older slot once commit_seq >= 2 MUST fail closed (KF-184).
+    {
+        MemoryStateStore missing_latest = store;
+        missing_latest.inject_raw_slot(0, {});
+        PersistedState out{};
+        assert(missing_latest.load_checked(out) == StateLoadStatus::corrupt);
+        assert(!advance_boot_id(missing_latest, out, /*allow_fresh_init=*/true, &status));
+        assert(status == StateLoadStatus::corrupt);
+
+        MemoryStateStore missing_older = store;
+        missing_older.inject_raw_slot(1, {});
+        assert(missing_older.load_checked(out) == StateLoadStatus::corrupt);
+        assert(!advance_boot_id(missing_older, out, /*allow_fresh_init=*/true, &status));
+        assert(status == StateLoadStatus::corrupt);
+    }
+
     // 3. Readback verification failure fails closed without advancing state.
     store.set_fail_readback(true);
     PersistedState next3 = next2;

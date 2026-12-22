@@ -63,12 +63,18 @@ StateLoadStatus resolve_dual_slots(StateLoadStatus st0, const PersistedState& p0
         return StateLoadStatus::not_found_fresh;
     }
     if (st0 == StateLoadStatus::ok && st1 == StateLoadStatus::not_found_fresh) {
+        if (seq0 > 1u) {
+            return StateLoadStatus::corrupt;
+        }
         out = p0;
         out_seq = seq0;
         out_slot = 0;
         return StateLoadStatus::ok;
     }
     if (st1 == StateLoadStatus::ok && st0 == StateLoadStatus::not_found_fresh) {
+        if (seq1 > 1u) {
+            return StateLoadStatus::corrupt;
+        }
         out = p1;
         out_seq = seq1;
         out_slot = 1;

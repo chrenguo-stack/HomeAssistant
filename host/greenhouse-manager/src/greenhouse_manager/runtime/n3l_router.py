@@ -338,11 +338,35 @@ class N3lRouter:
                 cmd_high_water=row["cmd_high_water"],  # type: ignore[arg-type]
                 effect_count=row["effect_count"],  # type: ignore[arg-type]
             )
-            self._cmd_history[(cmd.node_id, cmd.cmd_id)] = cmd
             if cmd.cmd_id > self._next_cmd_id.get(cmd.node_id, 0):
                 self._next_cmd_id[cmd.node_id] = cmd.cmd_id
             if cmd.status == "pending":
-                self._in_flight_cmd[cmd.node_id] = cmd
+                active_route = self._routes.get(cmd.node_id)
+                if active_route is not None and (
+                    cmd.path_version < active_route.path_version
+                    or cmd.gateway_id != active_route.active_gateway_id
+                ):
+                    cmd = InFlightCommand(
+                        cmd_id=cmd.cmd_id,
+                        node_id=cmd.node_id,
+                        gateway_id=cmd.gateway_id,
+                        path_version=cmd.path_version,
+                        boot_id=cmd.boot_id,
+                        action_code=cmd.action_code,
+                        args=cmd.args,
+                        issued_unix_s=cmd.issued_unix_s,
+                        expires_unix_s=cmd.expires_unix_s,
+                        tx_id=cmd.tx_id,
+                        status="superseded",
+                        ack_status=cmd.ack_status,
+                        executed_unix_s=cmd.executed_unix_s,
+                        cmd_high_water=cmd.cmd_high_water,
+                        effect_count=cmd.effect_count,
+                    )
+                    self._store.save_command(self.system_id, cmd)
+                else:
+                    self._in_flight_cmd[cmd.node_id] = cmd
+            self._cmd_history[(cmd.node_id, cmd.cmd_id)] = cmd
 
     # ------------------------------------------------------------------
     # Gateway lease & heartbeat registry (ADR-0012 #3)
@@ -736,9 +760,7 @@ class N3lRouter:
                     status="superseded",
                 )
             if self._store is not None:
-                self._store.save_route(self.system_id, new_route)
-                if superseded is not None:
-                    self._store.save_command(self.system_id, superseded)
+                self._store.commit_handover(self.system_id, new_route, superseded)
             self._routes[node_id] = new_route
             if superseded is not None:
                 self._cmd_history[(node_id, superseded.cmd_id)] = superseded

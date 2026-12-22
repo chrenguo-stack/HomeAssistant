@@ -255,34 +255,49 @@ class N3lSqliteStore:
             for r in rows
         ]
 
+    @staticmethod
+    def _upsert_route(conn: sqlite3.Connection, system_id: str, route: NodeRoute) -> None:
+        conn.execute(
+            """
+            INSERT INTO n3l_routes
+                (system_id, node_id, active_gateway_id, path_version, updated_at_iso,
+                 last_handover_reason)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(system_id, node_id) DO UPDATE SET
+                active_gateway_id = excluded.active_gateway_id,
+                path_version = excluded.path_version,
+                updated_at_iso = excluded.updated_at_iso,
+                last_handover_reason = excluded.last_handover_reason
+            WHERE excluded.path_version >= n3l_routes.path_version
+            """,
+            (
+                system_id,
+                route.node_id,
+                route.active_gateway_id,
+                route.path_version,
+                _iso(route.updated_at),
+                (
+                    int(route.last_handover_reason)
+                    if route.last_handover_reason is not None
+                    else None
+                ),
+            ),
+        )
+
     def save_route(self, system_id: str, route: NodeRoute) -> None:
         with self.transaction() as conn:
-            conn.execute(
-                """
-                INSERT INTO n3l_routes
-                    (system_id, node_id, active_gateway_id, path_version, updated_at_iso,
-                     last_handover_reason)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(system_id, node_id) DO UPDATE SET
-                    active_gateway_id = excluded.active_gateway_id,
-                    path_version = excluded.path_version,
-                    updated_at_iso = excluded.updated_at_iso,
-                    last_handover_reason = excluded.last_handover_reason
-                WHERE excluded.path_version >= n3l_routes.path_version
-                """,
-                (
-                    system_id,
-                    route.node_id,
-                    route.active_gateway_id,
-                    route.path_version,
-                    _iso(route.updated_at),
-                    (
-                        int(route.last_handover_reason)
-                        if route.last_handover_reason is not None
-                        else None
-                    ),
-                ),
-            )
+            self._upsert_route(conn, system_id, route)
+
+    def commit_handover(
+        self,
+        system_id: str,
+        route: NodeRoute,
+        superseded_command: InFlightCommand | None = None,
+    ) -> None:
+        with self.transaction() as conn:
+            self._upsert_route(conn, system_id, route)
+            if superseded_command is not None:
+                self._upsert_command(conn, system_id, superseded_command)
 
     def load_routes(self, system_id: str) -> list[dict[str, object]]:
         with self._lock:
