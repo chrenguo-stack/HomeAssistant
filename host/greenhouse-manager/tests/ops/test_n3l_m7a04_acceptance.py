@@ -61,3 +61,61 @@ def test_endurance_evaluator_fails_closed_on_droop_reboot_or_short_run(tmp_path:
     summary_file = tmp_path / "summary.json"
     summary_file.write_text(json.dumps(summary), encoding="utf-8")
     assert _MOD.main(["evaluate-endurance", str(summary_file)]) == 1
+
+
+def test_endurance_accumulator_reads_canonical_power_vbat_and_cli_client_id() -> None:
+    acc = _MOD.EnduranceAccumulator(expected_period_s=30.0)
+    t0 = 1_766_400_000.0
+    # Real canonical gh.telemetry/1 emitted by telem_to_canonical_payload() places battery_v
+    # under top-level "power", leaving "measurements" for environmental metrics.
+    for i in range(5):
+        acc.add_document(
+            {
+                "schema": "gh.telemetry/1",
+                "node_id": "n3l_ctrl_01",
+                "boot_id": "boot_000000000000000e",
+                "seq": i + 1,
+                "measurements": {},
+                "power": {
+                    "source": "battery",
+                    "battery_v": round(4.09 - 0.01 * i, 3),
+                    "battery_pct": 95 - i,
+                    "low": False,
+                },
+            },
+            received_unix_s=t0 + i * 30.0,
+        )
+    summary = acc.summary()
+    assert summary["vbat_start_mv"] == 4090
+    assert summary["vbat_min_mv"] == 4050
+    assert summary["vbat_end_mv"] == 4050
+    ok, failures = _MOD.evaluate_endurance_summary(
+        summary,
+        min_duration_h=0.03,
+        min_vbat_mv=3300,
+        min_pdr=0.95,
+        max_boot_changes=0,
+    )
+    assert ok is True, failures
+
+    # Verify monitor-endurance CLI accepts --client-id for Mosquitto DynSec pinned client IDs.
+    parser = _MOD.build_arg_parser()
+    ns = parser.parse_args(
+        [
+            "monitor-endurance",
+            "--host",
+            "127.0.0.1",
+            "--system-id",
+            "gh_lab",
+            "--node-id",
+            "n3l_sens_01",
+            "--client-id",
+            "gh-homeassistant-gh_lab",
+            "--output-csv",
+            "/tmp/out.csv",
+            "--output-json",
+            "/tmp/out.json",
+        ]
+    )
+    assert ns.client_id == "gh-homeassistant-gh_lab"
+

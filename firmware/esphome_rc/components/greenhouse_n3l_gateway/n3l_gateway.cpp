@@ -887,6 +887,14 @@ void N3lGateway::handle_probe_ping(const std::vector<std::uint8_t>& frame) {
         return;
     }
 
+    // KF-188: A unicast PROBE_PING means the node believes this gateway is its active
+    // path. If this gateway rebooted (or is in standby) and no longer holds the child
+    // as active in RAM, do NOT spoof kProbePongFlagAccepting; clearing it forces the
+    // node into immediate broadcast discovery + HANDOVER re-activation instead of
+    // silently blackholing subsequent TELEM/CMD frames.
+    const bool unicast_inactive =
+        (ping_hdr.dst_short == cfg_.local_short_addr) && !already_active;
+
     FrameHeader pong_hdr{};
     pong_hdr.type = FrameType::probe_pong;
     pong_hdr.flags = 0;
@@ -899,9 +907,9 @@ void N3lGateway::handle_probe_ping(const std::vector<std::uint8_t>& frame) {
     ProbePongPayload pong_body{};
     pong_body.path_version = ping_body.path_version;
     pong_body.echo_nonce_u32 = ping_body.nonce_u32;
-    pong_body.gw_status_flags =
-        static_cast<std::uint8_t>(kProbePongFlagMqttUp | kProbePongFlagAccepting |
-                                  (cfg_.mains_powered ? kProbePongFlagMains : 0u));
+    pong_body.gw_status_flags = static_cast<std::uint8_t>(
+        kProbePongFlagMqttUp | (unicast_inactive ? 0u : kProbePongFlagAccepting) |
+        (cfg_.mains_powered ? kProbePongFlagMains : 0u));
     pong_body.load_pct = compute_load_pct();
 
     std::vector<std::uint8_t> wire;
