@@ -816,6 +816,108 @@ void test_dynamic_handover_and_radio_fault_isolation(const std::string& vectors_
     assert(hb_json.find("\"accepting_nodes\":false") != std::string::npos);
 }
 
+void test_kf188_unicast_probe_to_rebooted_inactive_gateway(const std::string& vectors_path) {
+    const std::string json = read_file(vectors_path);
+    const std::string sid = extract_json_string_after(json, "\"schema\"", "system_id");
+    const Key32 node_key =
+        key_from_hex(extract_json_string_after(json, "\"schema\"", "node_root_key_hex"));
+    const Key32 link_key =
+        key_from_hex(extract_json_string_after(json, "\"schema\"", "cluster_link_key_hex"));
+    const auto& crypto = default_crypto_backend();
+
+    // Simulate standby gateway gw_n3l_02 (0x0003) freshly rebooted with empty/inactive child table.
+    MockEwmPort port;
+    Ewm22mDriver radio(port);
+    MockMqttBridge mqtt;
+    N3lGatewayConfig cfg{};
+    cfg.system_id = sid;
+    cfg.gateway_id = "gw_lab_03";
+    cfg.local_short_addr = 0x0003;
+    cfg.channel = 23;
+    cfg.cluster_link_key = link_key;
+    cfg.standby_mode = true;
+    cfg.accepting_nodes = true;
+
+    N3lGateway gw(radio, crypto, mqtt, cfg);
+    assert(gw.begin(1000));
+    assert(gw.register_child(0x0002, "node_lab_02", /*active=*/false, /*path_version=*/0));
+
+    // 1. Node bound to 0x0003 sends UNICAST PROBE_PING -> gateway MUST NOT spoof accepting=1
+    //    while child is inactive (prevents KF-188 silent blackhole).
+    {
+        FrameHeader h{FrameType::probe_ping, 0, 0x0002, 0x0003, 1, 14, 1};
+        ProbePingPayload p{8, 0xCAFEBABEu, NodeRoleCode::control_mains};
+        std::vector<std::uint8_t> ping;
+        assert(seal_probe_ping(crypto, sid, link_key, h, p, ping) == WireError::ok);
+        port.inject_rx(ping);
+        gw.tick(2000, 1765980100ULL);
+        assert(port.rf_tx_frames.size() == 1);
+        const auto& tx = port.rf_tx_frames.back();
+        FrameHeader pong_h{};
+        ProbePongPayload pong_p{};
+        assert(open_probe_pong(crypto, sid, link_key, tx.data() + 3, tx.size() - 3, pong_h,
+                               pong_p) == WireError::ok);
+        assert((pong_p.gw_status_flags & kProbePongFlagMqttUp) != 0);
+        assert((pong_p.gw_status_flags & kProbePongFlagAccepting) == 0);
+        assert(pong_p.echo_nonce_u32 == 0xCAFEBABEu);
+    }
+
+    // 2. Broadcast discovery PROBE_PING MUST still receive full healthy PROBE_PONG.
+    {
+        port.rf_tx_frames.clear();
+        FrameHeader h{FrameType::probe_ping, 0, 0x0002, kShortBroadcast, 1, 14, 2};
+        ProbePingPayload p{8, 0x12345678u, NodeRoleCode::control_mains};
+        std::vector<std::uint8_t> bcast_ping;
+        assert(seal_probe_ping(crypto, sid, link_key, h, p, bcast_ping) == WireError::ok);
+        port.inject_rx(bcast_ping);
+        gw.tick(2500, 1765980101ULL);
+        assert(port.rf_tx_frames.size() == 1);
+        const auto& tx = port.rf_tx_frames.back();
+        FrameHeader pong_h{};
+        ProbePongPayload pong_p{};
+        assert(open_probe_pong(crypto, sid, link_key, tx.data() + 3, tx.size() - 3, pong_h,
+                               pong_p) == WireError::ok);
+        assert((pong_p.gw_status_flags & kProbePongFlagMqttUp) != 0);
+        assert((pong_p.gw_status_flags & kProbePongFlagAccepting) != 0);
+    }
+
+    // 3. After HANDOVER re-activates child 0x0002 (pv=9), unicast PROBE_PING returns healthy
+    //    PROBE_PONG and subsequent TELEM forwards cleanly.
+    {
+        port.rf_tx_frames.clear();
+        FrameHeader ho_h{FrameType::handover, 0, 0x0002, 0x0003, 1, 14, 3};
+        HandoverPayload ho_p{9, 0x0003, HandoverReason::control_failover};
+        std::vector<std::uint8_t> ho;
+        assert(seal_handover(crypto, sid, link_key, ho_h, ho_p, ho) == WireError::ok);
+        port.inject_rx(ho);
+        gw.tick(3000, 1765980102ULL);
+        assert(gw.active_child_count() == 1);
+
+        FrameHeader ping_h{FrameType::probe_ping, 0, 0x0002, 0x0003, 1, 14, 4};
+        ProbePingPayload ping_p{9, 0x87654321u, NodeRoleCode::control_mains};
+        std::vector<std::uint8_t> ping;
+        assert(seal_probe_ping(crypto, sid, link_key, ping_h, ping_p, ping) == WireError::ok);
+        port.inject_rx(ping);
+        gw.tick(3500, 1765980103ULL);
+        assert(port.rf_tx_frames.size() == 1);
+        const auto& tx = port.rf_tx_frames.back();
+        FrameHeader pong_h{};
+        ProbePongPayload pong_p{};
+        assert(open_probe_pong(crypto, sid, link_key, tx.data() + 3, tx.size() - 3, pong_h,
+                               pong_p) == WireError::ok);
+        assert((pong_p.gw_status_flags & kProbePongFlagAccepting) != 0);
+
+        FrameHeader th{FrameType::telem, 0, 0x0002, 0x0003, 1, 14, 1};
+        TelemPayload tp{};
+        tp.uptime_s = 10;
+        std::vector<std::uint8_t> telem;
+        assert(seal_telem(crypto, sid, node_key, th, tp, telem) == WireError::ok);
+        port.inject_rx(telem);
+        gw.tick(4000, 1765980104ULL);
+        assert(mqtt.frame_msgs.size() == 2); // HANDOVER + TELEM
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -827,6 +929,7 @@ int main(int argc, char** argv) {
     test_downlink_tx_guards_and_queue_bounds(vectors_path);
     test_heartbeat_interval_and_schema_fields();
     test_dynamic_handover_and_radio_fault_isolation(vectors_path);
+    test_kf188_unicast_probe_to_rebooted_inactive_gateway(vectors_path);
     std::cout << "ALL greenhouse_n3l_gateway C++17 TESTS PASSED\n";
     return 0;
 }

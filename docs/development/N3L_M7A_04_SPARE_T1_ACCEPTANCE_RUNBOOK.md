@@ -55,6 +55,7 @@
 .venv/bin/python tools/n3l_m7a04_acceptance.py monitor-endurance \
   --host <SPARE_T1_IP> --port 11883 \
   --username ghs_<SID>_homeassistant --password-file /tmp/n3l_m7a04_lab/ha.pass \
+  --client-id gh-homeassistant-<SID> \
   --system-id <SID> --node-id <NODE_ID> \
   --duration-s 900 --expected-period-s 45 \
   --output-csv /tmp/n3l_m7a04_lab/droop_22dbm.csv \
@@ -86,6 +87,7 @@
 .venv/bin/python tools/n3l_m7a04_acceptance.py monitor-endurance \
   --host <SPARE_T1_IP> --port 11883 \
   --username ghs_<SID>_homeassistant --password-file /tmp/n3l_m7a04_lab/ha.pass \
+  --client-id gh-homeassistant-<SID> \
   --system-id <SID> --node-id <SENSOR_NODE_ID> \
   --duration-s 172800 --expected-period-s 45 \
   --output-csv /tmp/n3l_m7a04_lab/endurance_48h.csv \

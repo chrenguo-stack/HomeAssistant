@@ -1166,6 +1166,119 @@ void test_kf181_kf182_kf184_node_regressions() {
     }
 }
 
+void test_kf188_gateway_reboot_recovery_dual_and_single_gateway() {
+    const auto& crypto = default_crypto_backend();
+
+    // Case A: Single-gateway reboot recovery.
+    // Node is bound to kGw2Addr (pv=1). kGw2Addr reboots (loses RAM child table), replies
+    // !accepting on unicast PROBE_PING, then replies healthy on broadcast discovery PROBE_PING.
+    // Because no backup gateway responds, discovery timeout MUST re-announce HANDOVER (pv 1->2)
+    // to kGw2Addr so the rebooted gateway re-activates the child in RAM.
+    {
+        MemoryStateStore store;
+        MockEwmPort port;
+        Ewm22mDriver radio(port);
+        NodeConfig cfg = base_config(NodeRoleCode::control_mains, kNodeAddr);
+        cfg.primary_gw_short = kGw2Addr;
+        cfg.backup_gw_short = kGw1Addr;
+        cfg.probe_interval_ms = 5000;
+        cfg.probe_timeout_ms = 2000;
+        N3lNode node(cfg, radio, crypto, store);
+        assert(node.begin(0) == NodeResult::ok);
+        assert(node.persisted_state().active_gw == kGw2Addr);
+        assert(node.persisted_state().path_ver == 1);
+
+        // Trigger unicast PROBE_PING to kGw2Addr at t=5000ms.
+        port.tx_frames.clear();
+        node.poll(5000);
+        assert(port.tx_frames.size() == 1);
+        assert(port.tx_frames[0].target_addr == kGw2Addr);
+        FrameHeader u_hdr{};
+        ProbePingPayload u_body{};
+        assert(open_probe_ping(crypto, kSystemId, cfg.cluster_link_key,
+                               port.tx_frames[0].frame.data(), port.tx_frames[0].frame.size(),
+                               u_hdr, u_body) == WireError::ok);
+
+        // Rebooted kGw2Addr replies PROBE_PONG with accepting=0 (KF-188).
+        port.tx_frames.clear();
+        port.push_rx(make_pong(crypto, cfg.cluster_link_key, kGw2Addr, kNodeAddr, u_hdr.boot_id,
+                               u_hdr.seq, u_body.path_version, u_body.nonce_u32,
+                               static_cast<std::uint8_t>(kGwFlagMqttUp | kGwFlagMains)));
+        node.poll(5200);
+        // Node immediately sends broadcast discovery PROBE_PING!
+        assert(port.tx_frames.size() == 1);
+        assert(port.tx_frames[0].target_addr == kShortBroadcast);
+        FrameHeader d_hdr{};
+        ProbePingPayload d_body{};
+        assert(open_probe_ping(crypto, kSystemId, cfg.cluster_link_key,
+                               port.tx_frames[0].frame.data(), port.tx_frames[0].frame.size(),
+                               d_hdr, d_body) == WireError::ok);
+
+        // Only kGw2Addr replies healthy PROBE_PONG to broadcast discovery.
+        port.tx_frames.clear();
+        port.push_rx(make_pong(crypto, cfg.cluster_link_key, kGw2Addr, kNodeAddr, d_hdr.boot_id,
+                               d_hdr.seq, d_body.path_version, d_body.nonce_u32,
+                               static_cast<std::uint8_t>(kGwFlagHealthyMask | kGwFlagMains)));
+        node.poll(5400);
+        // Discovery timeout at t=7500ms -> MUST commit HANDOVER (pv 1 -> 2) to kGw2Addr!
+        node.poll(7500);
+        assert(node.persisted_state().active_gw == kGw2Addr);
+        assert(node.persisted_state().path_ver == 2);
+        assert(node.stats().handovers_completed == 1);
+        assert(!port.tx_frames.empty());
+        FrameHeader ho_h{};
+        HandoverPayload ho_p{};
+        assert(open_handover(crypto, kSystemId, cfg.cluster_link_key,
+                             port.tx_frames.back().frame.data(),
+                             port.tx_frames.back().frame.size(), ho_h, ho_p) == WireError::ok);
+        assert(ho_h.dst_short == kGw2Addr);
+        assert(ho_p.new_path_version == 2);
+    }
+
+    // Case B: Dual-gateway immediate failover when active gateway replies !accepting.
+    {
+        MemoryStateStore store;
+        MockEwmPort port;
+        Ewm22mDriver radio(port);
+        NodeConfig cfg = base_config(NodeRoleCode::control_mains, kNodeAddr);
+        cfg.primary_gw_short = kGw2Addr;
+        cfg.backup_gw_short = kGw1Addr;
+        cfg.probe_interval_ms = 5000;
+        cfg.probe_timeout_ms = 2000;
+        N3lNode node(cfg, radio, crypto, store);
+        assert(node.begin(0) == NodeResult::ok);
+
+        port.tx_frames.clear();
+        node.poll(5000);
+        FrameHeader u_hdr{};
+        ProbePingPayload u_body{};
+        assert(open_probe_ping(crypto, kSystemId, cfg.cluster_link_key,
+                               port.tx_frames[0].frame.data(), port.tx_frames[0].frame.size(),
+                               u_hdr, u_body) == WireError::ok);
+
+        port.tx_frames.clear();
+        port.push_rx(make_pong(crypto, cfg.cluster_link_key, kGw2Addr, kNodeAddr, u_hdr.boot_id,
+                               u_hdr.seq, u_body.path_version, u_body.nonce_u32,
+                               static_cast<std::uint8_t>(kGwFlagMqttUp)));
+        node.poll(5200);
+        assert(port.tx_frames.size() == 1 && port.tx_frames[0].target_addr == kShortBroadcast);
+        FrameHeader d_hdr{};
+        ProbePingPayload d_body{};
+        assert(open_probe_ping(crypto, kSystemId, cfg.cluster_link_key,
+                               port.tx_frames[0].frame.data(), port.tx_frames[0].frame.size(),
+                               d_hdr, d_body) == WireError::ok);
+
+        port.tx_frames.clear();
+        port.push_rx(make_pong(crypto, cfg.cluster_link_key, kGw1Addr, kNodeAddr, d_hdr.boot_id,
+                               d_hdr.seq, d_body.path_version, d_body.nonce_u32,
+                               static_cast<std::uint8_t>(kGwFlagHealthyMask | kGwFlagMains)));
+        node.poll(5400);
+        assert(node.persisted_state().active_gw == kGw1Addr);
+        assert(node.persisted_state().path_ver == 2);
+        assert(node.stats().handovers_completed == 1);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1176,6 +1289,7 @@ int main() {
     test_m6_06_ts1_and_cmd_security_matrix();
     test_m6_07_cold_reboot_recovery_and_stream_fragmentation();
     test_kf181_kf182_kf184_node_regressions();
-    std::cout << "test_greenhouse_n3l_node: ALL 7 TEST SUITES PASSED\n";
+    test_kf188_gateway_reboot_recovery_dual_and_single_gateway();
+    std::cout << "test_greenhouse_n3l_node: ALL 8 TEST SUITES PASSED\n";
     return 0;
 }

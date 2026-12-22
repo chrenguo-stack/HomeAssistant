@@ -34,7 +34,6 @@ from pathlib import Path
 from typing import Any
 
 import paho.mqtt.client as mqtt
-
 from greenhouse_manager.ops.node_retirement_cli import main as retirement_cli_main
 from greenhouse_manager.runtime.config import Settings
 from greenhouse_manager.runtime.credential_lifecycle import CredentialLifecycleStore
@@ -155,16 +154,21 @@ class EnduranceAccumulator:
         seq = document.get("seq")
         if not isinstance(boot_id, str) or not boot_id or not isinstance(seq, int):
             return None
+        power = document.get("power")
         measurements = document.get("measurements")
         vbat_mv: int | None = None
         battery_pct: float | None = None
-        if isinstance(measurements, dict):
-            bv = measurements.get("battery_v")
-            if isinstance(bv, (int, float)) and not isinstance(bv, bool):
-                vbat_mv = round(float(bv) * 1000.0)
-            bp = measurements.get("battery_pct")
-            if isinstance(bp, (int, float)) and not isinstance(bp, bool):
-                battery_pct = float(bp)
+        for container in (power, measurements):
+            if not isinstance(container, dict):
+                continue
+            if vbat_mv is None:
+                bv = container.get("battery_v")
+                if isinstance(bv, (int, float)) and not isinstance(bv, bool):
+                    vbat_mv = round(float(bv) * 1000.0)
+            if battery_pct is None:
+                bp = container.get("battery_pct")
+                if isinstance(bp, (int, float)) and not isinstance(bp, bool):
+                    battery_pct = float(bp)
         sample = EnduranceSample(
             ts_unix_s=float(received_unix_s),
             boot_id=boot_id,
@@ -910,9 +914,10 @@ def run_monitor_endurance(args: argparse.Namespace) -> int:
     json_path.parent.mkdir(parents=True, exist_ok=True)
 
     stop_event = threading.Event()
+    client_id = args.client_id or f"gh-m7a04-mon-{secrets.token_hex(3)}"
     client = mqtt.Client(
         callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
-        client_id=f"gh-m7a04-mon-{secrets.token_hex(3)}",
+        client_id=client_id,
         protocol=mqtt.MQTTv5,
     )
     if args.username:
@@ -939,6 +944,8 @@ def run_monitor_endurance(args: argparse.Namespace) -> int:
             _c.subscribe(topic, qos=1)
 
         def on_message(_c: mqtt.Client, _u: Any, msg: mqtt.MQTTMessage) -> None:
+            if msg.retain:
+                return
             try:
                 doc = json.loads(msg.payload.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError):
@@ -983,7 +990,7 @@ def run_monitor_endurance(args: argparse.Namespace) -> int:
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="M7-A-04 N3-L whole-stack E2E and endurance verification tool"
     )
@@ -997,6 +1004,7 @@ def main(argv: list[str] | None = None) -> int:
     mon.add_argument("--port", type=int, default=11883)
     mon.add_argument("--username", default=None)
     mon.add_argument("--password-file", default=None)
+    mon.add_argument("--client-id", default=None)
     mon.add_argument("--tls", action="store_true")
     mon.add_argument("--ca-file", default=None)
     mon.add_argument("--system-id", required=True)
@@ -1013,7 +1021,11 @@ def main(argv: list[str] | None = None) -> int:
     ev.add_argument("--min-pdr", type=float, default=0.98)
     ev.add_argument("--max-boot-changes", type=int, default=0)
     ev.add_argument("--max-gap-s", type=float, default=300.0)
+    return parser
 
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_arg_parser()
     args = parser.parse_args(argv)
     if args.command == "cloud-e2e":
         result = run_cloud_e2e(image=args.image)

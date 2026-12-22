@@ -907,9 +907,11 @@ void N3lNode::handle_probe_timeout(std::uint64_t now_ms) {
     // Discovery probe timed out.
     if (recovered_active_gw_seen_ && state_.active_gw != kShortUnbound) {
         recovered_active_gw_seen_ = false;
-        consecutive_probe_misses_ = 0;
-        link_state_ = LinkState::healthy;
-        next_probe_ms_ = now_ms + effective_probe_interval_ms();
+        // KF-188: Re-announce HANDOVER (path_ver + 1) to the recovered active gateway so
+        // a rebooted standby/primary gateway re-activates this child in RAM and syncs T1.
+        const HandoverReason reason =
+            is_battery_role() ? HandoverReason::primary_timeout : HandoverReason::control_failover;
+        (void)commit_handover(now_ms, state_.active_gw, reason);
         return;
     }
 
