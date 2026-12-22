@@ -6,6 +6,7 @@ import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import paho.mqtt.client as mqtt
@@ -17,7 +18,11 @@ from greenhouse_manager.runtime.n3l_router import (
     LoraNodeRecord,
     N3lRouter,
 )
-from greenhouse_manager.runtime.n3l_store import MAX_UINT32, N3lSqliteStore
+from greenhouse_manager.runtime.n3l_store import (
+    MAX_UINT32,
+    N3lSqliteStore,
+    N3lStorageError,
+)
 from greenhouse_manager.runtime.n3l_wire import (
     ActionCode,
     CmdAckBody,
@@ -546,3 +551,156 @@ def test_kf182_negative_temperature_and_fault_quality_canonical_mapping() -> Non
     assert canonical["measurements"]["soil_temperature_c"] is None
     assert canonical["quality"]["co2_ppm"] == "warming"
     assert canonical["quality"]["soil_temperature_c"] == "fault"
+
+
+def test_kf187_handover_commits_route_and_superseded_command_atomically(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_path = tmp_path / "n3l_kf187.sqlite3"
+    _seed_router_db(db_path)
+
+    router = N3lRouter(system_id=SYSTEM_ID, state_db_path=db_path)
+    try:
+        _heartbeat(router, GW1_ID, GW1_SHORT, BASE_TIME)
+        _heartbeat(router, GW2_ID, GW2_SHORT, BASE_TIME)
+
+        # Issue pending NOOP_PING on v1 / GW1
+        dispatched = router.dispatch_command(
+            node_id=NODE_ID,
+            action_code=ActionCode.NOOP_PING,
+            args=b"",
+            window_s=10,
+            now=BASE_TIME + timedelta(seconds=1),
+        )
+        assert dispatched.status == "dispatched" and dispatched.tx is not None
+        assert dispatched.tx.gateway_id == GW1_ID
+        in_flight = router.get_in_flight_command(NODE_ID)
+        assert in_flight is not None
+        assert in_flight.cmd_id == 1
+        assert in_flight.path_version == 1
+
+        # Inject SQLite failure during command upsert inside handover commit
+        assert router._store is not None
+
+        def fail_command_upsert(conn: Any, system_id: str, cmd: Any) -> None:
+            raise sqlite3.OperationalError("injected mid-handover command write failure")
+
+        monkeypatch.setattr(router._store, "_upsert_command", fail_command_upsert)
+
+        ho_header = FrameHeader(
+            frame_type=FrameType.HANDOVER,
+            flags=0,
+            src_short=NODE_SHORT,
+            dst_short=GW2_SHORT,
+            key_epoch=1,
+            boot_id=1,
+            seq=2,
+        )
+        ho_body = HandoverBody(
+            new_path_version=2,
+            prev_gw_short=GW1_SHORT,
+            reason=HandoverReason.CONTROL_FAILOVER,
+        )
+        with pytest.raises(N3lStorageError):
+            router.accept_handover(
+                gateway_id=GW2_ID,
+                node_id=NODE_ID,
+                header=ho_header,
+                body=ho_body,
+                now=BASE_TIME + timedelta(seconds=2),
+            )
+    finally:
+        router.close()
+
+    # After simulated crash/restart, SQLite must NOT be split (route stays v1, cmd 1 still pending)
+    reopened = N3lRouter(system_id=SYSTEM_ID, state_db_path=db_path)
+    try:
+        route_after_abort = reopened.get_route(NODE_ID)
+        assert route_after_abort is not None
+        assert route_after_abort.active_gateway_id == GW1_ID
+        assert route_after_abort.path_version == 1
+        pending_after_abort = reopened.get_in_flight_command(NODE_ID)
+        assert pending_after_abort is not None
+        assert pending_after_abort.cmd_id == 1
+
+        # Re-establish heartbeats and retry handover cleanly -> atomic v2 + superseded
+        _heartbeat(reopened, GW2_ID, GW2_SHORT, BASE_TIME + timedelta(seconds=3))
+        res = reopened.accept_handover(
+            gateway_id=GW2_ID,
+            node_id=NODE_ID,
+            header=ho_header,
+            body=ho_body,
+            now=BASE_TIME + timedelta(seconds=3),
+        )
+        assert res.status == "accepted"
+        assert reopened.get_in_flight_command(NODE_ID) is None
+        next_dispatch = reopened.dispatch_command(
+            node_id=NODE_ID,
+            action_code=ActionCode.NOOP_PING,
+            args=b"",
+            window_s=10,
+            now=BASE_TIME + timedelta(seconds=4),
+        )
+        assert next_dispatch.status == "dispatched" and next_dispatch.tx is not None
+        assert next_dispatch.tx.gateway_id == GW2_ID
+    finally:
+        reopened.close()
+
+
+def test_kf187_restart_recovery_supersedes_legacy_split_pending_command(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "n3l_kf187_legacy.sqlite3"
+    _seed_router_db(db_path)
+
+    # Seed an active pending command on v1, then simulate a legacy split where SQLite
+    # advanced n3l_routes to v2 / GW2 while leaving cmd_id=1 pending on v1 / GW1.
+    router = N3lRouter(system_id=SYSTEM_ID, state_db_path=db_path)
+    try:
+        _heartbeat(router, GW1_ID, GW1_SHORT, BASE_TIME)
+        d1 = router.dispatch_command(
+            node_id=NODE_ID,
+            action_code=ActionCode.NOOP_PING,
+            args=b"",
+            window_s=10,
+            now=BASE_TIME + timedelta(seconds=1),
+        )
+        assert d1.status == "dispatched"
+    finally:
+        router.close()
+
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            """
+            UPDATE n3l_routes
+               SET active_gateway_id = ?, path_version = 2
+             WHERE system_id = ? AND node_id = ?
+            """,
+            (GW2_ID, SYSTEM_ID, NODE_ID),
+        )
+        conn.commit()
+
+    healed = N3lRouter(system_id=SYSTEM_ID, state_db_path=db_path)
+    try:
+        route = healed.get_route(NODE_ID)
+        assert route is not None
+        assert route.path_version == 2
+        assert healed.get_in_flight_command(NODE_ID) is None
+
+        _heartbeat(healed, GW2_ID, GW2_SHORT, BASE_TIME + timedelta(seconds=2))
+        d2 = healed.dispatch_command(
+            node_id=NODE_ID,
+            action_code=ActionCode.NOOP_PING,
+            args=b"",
+            window_s=10,
+            now=BASE_TIME + timedelta(seconds=2),
+        )
+        assert d2.status == "dispatched" and d2.tx is not None
+        assert d2.tx.gateway_id == GW2_ID
+        new_cmd = healed.get_in_flight_command(NODE_ID)
+        assert new_cmd is not None
+        assert new_cmd.cmd_id == 2
+        assert new_cmd.path_version == 2
+    finally:
+        healed.close()
