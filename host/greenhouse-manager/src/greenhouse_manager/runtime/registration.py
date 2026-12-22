@@ -64,6 +64,11 @@ class RegistrationRecord:
     logical_location_id: str | None
     retired_at: datetime | None
     reason: str | None
+    transport: str = "wifi"
+    lora_short_addr: int | None = None
+    lora_role: str | None = None
+    lora_key_epoch: int | None = None
+    lora_gateway_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -288,6 +293,11 @@ class RegistrationRegistry:
             self._ensure_column("registrations", "logical_location_id", "TEXT")
             self._ensure_column("registrations", "retired_at", "TEXT")
             self._ensure_column("registrations", "retirement_reason", "TEXT")
+            self._ensure_column("registrations", "transport", "TEXT NOT NULL DEFAULT 'wifi'")
+            self._ensure_column("registrations", "lora_short_addr", "INTEGER")
+            self._ensure_column("registrations", "lora_role", "TEXT")
+            self._ensure_column("registrations", "lora_key_epoch", "INTEGER")
+            self._ensure_column("registrations", "lora_gateway_id", "TEXT")
             self._ensure_column("registration_events", "node_id", "TEXT")
             self._ensure_column("registration_events", "logical_location_id", "TEXT")
             self._ensure_column("registration_node_history", "logical_location_id", "TEXT")
@@ -1387,13 +1397,84 @@ class RegistrationRegistry:
             rows = self._connection.execute(
                 """
                 SELECT s.*, r.node_id, r.logical_location_id, r.retired_at,
-                       r.retirement_reason, r.repair_authorized
+                       r.retirement_reason, r.repair_authorized,
+                       r.transport, r.lora_short_addr, r.lora_role,
+                       r.lora_key_epoch, r.lora_gateway_id
                 FROM registrations AS r
                 JOIN pairing_sessions AS s ON s.pairing_id = r.current_pairing_id
                 ORDER BY s.first_seen_at, s.hardware_id
                 """
             ).fetchall()
             return tuple(self._row_to_record(row, row["node_id"]) for row in rows)
+
+    def set_lora_profile(
+        self,
+        hardware_id: str,
+        *,
+        lora_short_addr: int,
+        lora_role: str,
+        lora_key_epoch: int,
+        lora_gateway_id: str | None = None,
+    ) -> RegistrationRecord:
+        if (
+            not isinstance(lora_short_addr, int)
+            or isinstance(lora_short_addr, bool)
+            or not 1 <= lora_short_addr <= 65534
+        ):
+            raise ValueError("lora_short_addr must be in 1..65534")
+        if lora_role not in {"sensor_battery", "control_mains", "mixed_mains", "gateway_mains"}:
+            raise ValueError(f"unsupported lora_role: {lora_role}")
+        if not isinstance(lora_key_epoch, int) or isinstance(lora_key_epoch, bool) or lora_key_epoch < 1:
+            raise ValueError("lora_key_epoch must be >= 1")
+        if lora_gateway_id is not None and NODE_ID_PATTERN.fullmatch(lora_gateway_id) is None:
+            raise ValueError("lora_gateway_id is invalid")
+        with self._lock, self._connection:
+            row = self._current_row(hardware_id)
+            if row is None:
+                raise KeyError(hardware_id)
+            if row["retired_at"] is not None:
+                raise RegistrationConflict("cannot update LoRa profile on retired registration")
+            conflict = self._connection.execute(
+                """
+                SELECT hardware_id FROM registrations
+                WHERE retired_at IS NULL AND lora_short_addr = ? AND hardware_id != ?
+                """,
+                (lora_short_addr, hardware_id),
+            ).fetchone()
+            if conflict is not None:
+                raise RegistrationConflict(
+                    f"lora_short_addr {lora_short_addr} already assigned to {conflict['hardware_id']}"
+                )
+            self._connection.execute(
+                """
+                UPDATE registrations
+                SET transport = 'lora',
+                    lora_short_addr = ?,
+                    lora_role = ?,
+                    lora_key_epoch = ?,
+                    lora_gateway_id = ?
+                WHERE hardware_id = ?
+                """,
+                (lora_short_addr, lora_role, lora_key_epoch, lora_gateway_id, hardware_id),
+            )
+            updated = self._current_row(hardware_id)
+            assert updated is not None
+            return self._row_to_record(updated, updated["node_id"])
+
+    def clear_lora_profile(self, hardware_id: str) -> None:
+        with self._lock, self._connection:
+            self._connection.execute(
+                """
+                UPDATE registrations
+                SET transport = 'wifi',
+                    lora_short_addr = NULL,
+                    lora_role = NULL,
+                    lora_key_epoch = NULL,
+                    lora_gateway_id = NULL
+                WHERE hardware_id = ? AND retired_at IS NULL
+                """,
+                (hardware_id,),
+            )
 
     def list_events(
         self, *, hardware_id: str | None = None, limit: int = 100
@@ -1903,7 +1984,9 @@ class RegistrationRegistry:
         return self._connection.execute(
             """
             SELECT s.*, r.current_pairing_id, r.node_id, r.logical_location_id,
-                   r.repair_authorized, r.retired_at, r.retirement_reason
+                   r.repair_authorized, r.retired_at, r.retirement_reason,
+                   r.transport, r.lora_short_addr, r.lora_role,
+                   r.lora_key_epoch, r.lora_gateway_id
             FROM registrations AS r
             JOIN pairing_sessions AS s ON s.pairing_id = r.current_pairing_id
             WHERE r.hardware_id = ?
@@ -1959,6 +2042,31 @@ class RegistrationRegistry:
         retirement_reason = row["retirement_reason"] if "retirement_reason" in columns else None
         logical_location_id = row["logical_location_id"] if "logical_location_id" in columns else None
         retired_at = _parse_timestamp(retired_at_text) if retired_at_text is not None else None
+        transport = (
+            str(row["transport"])
+            if "transport" in columns and row["transport"] is not None
+            else "wifi"
+        )
+        lora_short_addr = (
+            int(row["lora_short_addr"])
+            if "lora_short_addr" in columns and row["lora_short_addr"] is not None
+            else None
+        )
+        lora_role = (
+            str(row["lora_role"])
+            if "lora_role" in columns and row["lora_role"] is not None
+            else None
+        )
+        lora_key_epoch = (
+            int(row["lora_key_epoch"])
+            if "lora_key_epoch" in columns and row["lora_key_epoch"] is not None
+            else None
+        )
+        lora_gateway_id = (
+            str(row["lora_gateway_id"])
+            if "lora_gateway_id" in columns and row["lora_gateway_id"] is not None
+            else None
+        )
         return RegistrationRecord(
             hardware_id=row["hardware_id"],
             pairing_id=row["pairing_id"],
@@ -1975,4 +2083,9 @@ class RegistrationRegistry:
             logical_location_id=logical_location_id,
             retired_at=retired_at,
             reason=retirement_reason if retired_at is not None else row["reason"],
+            transport=transport,
+            lora_short_addr=lora_short_addr,
+            lora_role=lora_role,
+            lora_key_epoch=lora_key_epoch,
+            lora_gateway_id=lora_gateway_id,
         )

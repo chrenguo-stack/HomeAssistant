@@ -13,6 +13,11 @@ from .dynsec_plan import (
     build_node_provisioning_plan,
     generate_node_credentials,
 )
+from .n3l_registration import (
+    N3lRegistrationError,
+    N3lRegistrationProvisioner,
+    StagedN3lRegistration,
+)
 from .n3w_first_registration_ledger import (
     FirstRegistrationLedger,
     FirstRegistrationPhase,
@@ -38,6 +43,7 @@ from .pairing_service import (
     PairingProvisioningError,
     PairingRollbackError,
 )
+from .registration import RegistrationRegistry
 
 
 def _base64url(value: bytes) -> str:
@@ -57,6 +63,7 @@ class StagedProvisionedSimplifiedBundle:
     committed: bool = False
     rolled_back: bool = False
     preserve_commit_evidence: bool = False
+    n3l_stage: StagedN3lRegistration | None = None
 
     def commit(self, *, now: datetime | None = None) -> None:
         if self.rolled_back:
@@ -86,12 +93,19 @@ class StagedProvisionedSimplifiedBundle:
             except Exception:
                 self._rollback_broker_only()
                 raise
+        if self.n3l_stage is not None:
+            self.n3l_stage.commit()
         self.committed = True
 
     def rollback(self) -> None:
         if self.committed or self.rolled_back:
             return
         failures: list[Exception] = []
+        if self.n3l_stage is not None:
+            try:
+                self.n3l_stage.rollback()
+            except Exception as error:
+                failures.append(error)
         try:
             self.product_issuer.rollback(self.material)
         except Exception as error:
@@ -105,10 +119,18 @@ class StagedProvisionedSimplifiedBundle:
             raise PairingRollbackError("simplified credential rollback failed") from failures[0]
 
     def _rollback_broker_only(self) -> None:
+        failures: list[Exception] = []
+        if self.n3l_stage is not None:
+            try:
+                self.n3l_stage.rollback()
+            except Exception as error:
+                failures.append(error)
         try:
             self.identity_provisioner.deprovision(self.plan)
         except Exception as error:
-            raise PairingRollbackError("simplified broker rollback failed") from error
+            failures.append(error)
+        if failures:
+            raise PairingRollbackError("simplified broker rollback failed") from failures[0]
 
 
 @dataclass(slots=True)
@@ -193,6 +215,8 @@ class SimplifiedProvisioningStager:
         broker_tls_server_name: str,
         ca_pem: str,
         first_registration_ledger: FirstRegistrationLedger | None = None,
+        registration_registry: RegistrationRegistry | None = None,
+        n3l_provisioner: N3lRegistrationProvisioner | None = None,
     ) -> None:
         self.identity_provisioner = identity_provisioner
         self.product_issuer = product_issuer
@@ -203,6 +227,8 @@ class SimplifiedProvisioningStager:
         self.broker_tls_server_name = broker_tls_server_name
         self.ca_pem = ca_pem
         self.first_registration_ledger = first_registration_ledger
+        self.registration_registry = registration_registry
+        self.n3l_provisioner = n3l_provisioner
 
     def stage(
         self,
@@ -212,6 +238,20 @@ class SimplifiedProvisioningStager:
         node_id: str,
         credential_generation: int,
     ) -> StagedProvisionedSimplifiedBundle:
+        reg_record = None
+        if self.n3l_provisioner is not None and self.registration_registry is not None:
+            reg_record = self.registration_registry.get(hardware_id)
+            from .n3l_registration import classify_lora_registration
+
+            try:
+                classify_lora_registration(
+                    model=reg_record.model,
+                    capabilities=reg_record.capabilities,
+                    allow_gateway_auto_grant=self.n3l_provisioner.allow_gateway_auto_grant,
+                )
+            except N3lRegistrationError as error:
+                raise PairingProvisioningError(str(error)) from error
+
         plan = build_node_provisioning_plan(
             system_id=self.system_id,
             node_id=node_id,
@@ -292,7 +332,18 @@ class SimplifiedProvisioningStager:
         except Exception:
             self.identity_provisioner.deprovision(plan)
             raise
+
+        n3l_stage: StagedN3lRegistration | None = None
         try:
+            if self.n3l_provisioner is not None and reg_record is not None:
+                n3l_stage = self.n3l_provisioner.stage_for_registration(
+                    hardware_id=hardware_id,
+                    node_id=node_id,
+                    model=reg_record.model,
+                    capabilities=reg_record.capabilities,
+                    identity_provisioner=self.identity_provisioner,
+                    registration_registry=self.registration_registry,
+                )
             base = CredentialBundle(
                 schema="gh.pair.credentials/1",
                 system_id=self.system_id,
@@ -307,7 +358,13 @@ class SimplifiedProvisioningStager:
                 mqtt_password=credentials.password,
             )
             product = ProductCredentialBundle.from_base(base, material)
-            simplified = self.simplified_issuer.issue(product)
+            if n3l_stage is not None:
+                simplified = self.simplified_issuer.issue(
+                    product,
+                    lora_config=n3l_stage.payload,
+                )
+            else:
+                simplified = self.simplified_issuer.issue(product)
             return StagedProvisionedSimplifiedBundle(
                 bundle=simplified,
                 plan=plan,
@@ -318,9 +375,15 @@ class SimplifiedProvisioningStager:
                 preserve_commit_evidence=(
                     ledger is not None
                 ),
+                n3l_stage=n3l_stage,
             )
         except Exception:
             failures: list[Exception] = []
+            if n3l_stage is not None:
+                try:
+                    n3l_stage.rollback()
+                except Exception as error:
+                    failures.append(error)
             try:
                 self.product_issuer.rollback(material)
             except Exception as error:

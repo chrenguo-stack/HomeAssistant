@@ -434,6 +434,15 @@ class ManagerMqttService:
                     self.ha_node_ota.clear_node_cache(job.node_id)
                 if self.node_ota_manager is not None:
                     self.node_ota_manager.clear_node_state(job.node_id)
+                if self.n3l_ingress is not None:
+                    self.n3l_ingress.router.retire_node(job.node_id)
+                    reg_record = None
+                    with suppress(KeyError):
+                        reg_record = self.registration_registry.get(job.hardware_id)
+                    if reg_record is not None and reg_record.lora_gateway_id is not None:
+                        self.n3l_ingress.router.retire_gateway(
+                            reg_record.lora_gateway_id
+                        )
             completed = self.registration_registry.mark_runtime_cleanup_complete(
                 job.retirement_id
             )

@@ -171,6 +171,8 @@ class Settings:
     n3l_state_db_path: str | None = None
     n3l_replay_db_path: str | None = None
     n3l_cluster_link_key_file: str | None = None
+    n3l_gateway_auto_grant_enabled: bool = False
+    n3l_gateway_lease_ttl_s: int = 2_592_000
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -378,6 +380,12 @@ class Settings:
             n3l_state_db_path=os.getenv("GREENHOUSE_N3L_STATE_DB_PATH") or None,
             n3l_replay_db_path=os.getenv("GREENHOUSE_N3L_REPLAY_DB_PATH") or None,
             n3l_cluster_link_key_file=os.getenv("GREENHOUSE_N3L_CLUSTER_LINK_KEY_FILE") or None,
+            n3l_gateway_auto_grant_enabled=_env_bool(
+                "GREENHOUSE_N3L_GATEWAY_AUTO_GRANT_ENABLED", False
+            ),
+            n3l_gateway_lease_ttl_s=int(
+                os.getenv("GREENHOUSE_N3L_GATEWAY_LEASE_TTL_S", "2592000")
+            ),
         )
         settings.validate()
         return settings
@@ -758,3 +766,5 @@ class Settings:
                 raise ValueError(
                     "GH_NODE_OTA_TLS_CERT_FILE and GH_NODE_OTA_TLS_KEY_FILE must be set together"
                 )
+        if self.n3l_gateway_lease_ttl_s < 60:
+            raise ValueError("GREENHOUSE_N3L_GATEWAY_LEASE_TTL_S must be at least 60 seconds")

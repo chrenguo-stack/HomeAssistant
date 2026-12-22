@@ -168,6 +168,14 @@ class N3wSimplifiedIsolatedMqttService(ManagerMqttService):
         message: mqtt.MQTTMessage,
     ) -> None:
         if self._is_simplified_relay_topic(message.topic):
+            if self.settings.n3l_enabled and self.n3l_ingress is not None:
+                from .n3l_ingress import peek_gateway_frame_schema
+
+                if (
+                    peek_gateway_frame_schema(message.payload) != "gh.relay/2"
+                    and self._on_n3l_message(message)
+                ):
+                    return
             with self._lifecycle_lock:
                 result = self.phase4.process_relay(
                     message.topic,

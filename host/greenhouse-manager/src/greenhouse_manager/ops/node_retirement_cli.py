@@ -14,7 +14,11 @@ import paho.mqtt.client as mqtt
 
 from ..runtime.credential_lifecycle import CredentialLifecycleStore, CredentialState
 from ..runtime.dynsec_api import DynsecProvisioner, PahoDynsecTransport
-from ..runtime.dynsec_plan import build_node_provisioning_plan
+from ..runtime.dynsec_plan import (
+    build_gateway_provisioning_plan,
+    build_node_provisioning_plan,
+)
+from ..runtime.n3l_store import N3lSqliteStore
 from ..runtime.registration import RegistrationRegistry, RetirementJob
 
 DEFAULT_DB_PATH = "/var/lib/greenhouse-manager/registration.sqlite3"
@@ -62,7 +66,7 @@ class PahoCredentialRevoker:
         self.ca_file = ca_file
         self.timeout_s = timeout_s
 
-    def revoke(self, job: RetirementJob, generation: int) -> None:
+    def _deprovision_plan(self, plan: object) -> None:
         connected = threading.Event()
         connection_error: list[str] = []
         client = mqtt.Client(
@@ -96,15 +100,28 @@ class PahoCredentialRevoker:
                 raise RuntimeError("provisioning MQTT connection timed out")
             if connection_error:
                 raise RuntimeError("provisioning MQTT connection was rejected")
-            plan = build_node_provisioning_plan(
-                system_id=job.system_id,
-                node_id=job.node_id,
-                generation=generation,
-            )
-            DynsecProvisioner(transport).deprovision(plan)
+            DynsecProvisioner(transport).deprovision(plan)  # type: ignore[arg-type]
         finally:
             client.disconnect()
             client.loop_stop()
+
+    def revoke(self, job: RetirementJob, generation: int) -> None:
+        plan = build_node_provisioning_plan(
+            system_id=job.system_id,
+            node_id=job.node_id,
+            generation=generation,
+        )
+        self._deprovision_plan(plan)
+
+    def revoke_gateway(
+        self, job: RetirementJob, gateway_id: str, generation: int = 1
+    ) -> None:
+        plan = build_gateway_provisioning_plan(
+            system_id=job.system_id,
+            gateway_id=gateway_id,
+            generation=generation,
+        )
+        self._deprovision_plan(plan)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -115,6 +132,11 @@ def _parser() -> argparse.ArgumentParser:
         "--db",
         default=os.getenv("GH_PAIRING_DB_PATH", DEFAULT_DB_PATH),
         help="registration SQLite path",
+    )
+    parser.add_argument(
+        "--n3l-state-db",
+        default=os.getenv("GREENHOUSE_N3L_STATE_DB_PATH") or None,
+        help="optional N3-L state SQLite path for linked LoRa node/gateway cleanup",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -224,12 +246,42 @@ def _build_revoker(args: argparse.Namespace, system_id: str) -> CredentialRevoke
     )
 
 
+def _cleanup_n3l_state(
+    n3l_state_db: str | None,
+    *,
+    system_id: str,
+    node_id: str,
+    lora_gateway_id: str | None,
+) -> None:
+    if not n3l_state_db:
+        return
+    db_path = Path(n3l_state_db).expanduser()
+    if not db_path.exists():
+        return
+    store = N3lSqliteStore(db_path)
+    try:
+        store.retire_node(system_id, node_id)
+        if lora_gateway_id is not None:
+            store.retire_gateway(system_id, lora_gateway_id)
+    finally:
+        store.close()
+
+
 def _revoke_job(
     database: Path,
     registry: RegistrationRegistry,
     job: RetirementJob,
     revoker: CredentialRevoker,
+    *,
+    n3l_state_db: str | None = None,
 ) -> RetirementJob:
+    lora_gateway_id: str | None = None
+    try:
+        reg_record = registry.get(job.hardware_id)
+        lora_gateway_id = reg_record.lora_gateway_id
+    except KeyError:
+        lora_gateway_id = None
+
     try:
         with CredentialLifecycleStore(database) as lifecycle_store:
             lifecycle = lifecycle_store.get(job.hardware_id)
@@ -240,7 +292,17 @@ def _revoke_job(
                 )
             if lifecycle.state is not CredentialState.REVOKED:
                 revoker.revoke(job, lifecycle.active_generation)
+                if lora_gateway_id is not None:
+                    revoke_gw = getattr(revoker, "revoke_gateway", None)
+                    if callable(revoke_gw):
+                        revoke_gw(job, lora_gateway_id, 1)
                 lifecycle_store.revoke(job.hardware_id, reason="node_retired")
+        _cleanup_n3l_state(
+            n3l_state_db,
+            system_id=job.system_id,
+            node_id=job.node_id,
+            lora_gateway_id=lora_gateway_id,
+        )
     except Exception as error:
         registry.record_retirement_failure(
             job.retirement_id,
@@ -276,6 +338,13 @@ def main(
                     system_id=args.system_id,
                     reason=args.reason,
                 )
+                reg_record = registry.get(args.hardware_id)
+                _cleanup_n3l_state(
+                    args.n3l_state_db,
+                    system_id=job.system_id,
+                    node_id=job.node_id,
+                    lora_gateway_id=reg_record.lora_gateway_id,
+                )
                 if not args.defer_credential_revocation:
                     revoker = credential_revoker
                     if revoker is None:
@@ -292,7 +361,13 @@ def main(
                             ca_file=os.getenv("GH_MQTT_CA_FILE"),
                         )
                         revoker = _build_revoker(revoke_args, job.system_id)
-                    job = _revoke_job(database, registry, job, revoker)
+                    job = _revoke_job(
+                        database,
+                        registry,
+                        job,
+                        revoker,
+                        n3l_state_db=args.n3l_state_db,
+                    )
                 _write(output, _job_document(job))
             elif args.command == "list":
                 _write(
@@ -307,7 +382,13 @@ def main(
             elif args.command == "revoke-credentials":
                 job = registry.get_retirement_job(args.retirement_id)
                 revoker = credential_revoker or _build_revoker(args, job.system_id)
-                job = _revoke_job(database, registry, job, revoker)
+                job = _revoke_job(
+                    database,
+                    registry,
+                    job,
+                    revoker,
+                    n3l_state_db=args.n3l_state_db,
+                )
                 _write(output, _job_document(job))
             elif args.command == "confirm-isolated":
                 evidence = f"external_revocation_and_private_ingress:{args.evidence}"

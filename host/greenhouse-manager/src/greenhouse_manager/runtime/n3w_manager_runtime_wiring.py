@@ -154,6 +154,14 @@ class N3wSimplifiedProductManagerMqttService(
             node_ota_manager=node_ota_manager,
             node_ota_server=node_ota_server,
         )
+        if (
+            self.n3l_ingress is not None
+            and pairing.n3l_provisioner is not None
+            and pairing.n3l_provisioner.on_commit is None
+        ):
+            pairing.n3l_provisioner.on_commit = (
+                self.n3l_ingress.router.refresh_from_store
+            )
 
     def run(self) -> None:
         self._product_pairing_worker.start()
