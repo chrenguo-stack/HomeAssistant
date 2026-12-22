@@ -148,3 +148,40 @@ PRODUCTION_AUTHORITY=false
 TEST_EVIDENCE_IDS=EV-20261222-002,EV-20261222-003,EV-20261222-004,EV-20261222-005,EV-20261222-006,EV-20261222-007
 Executed-by: Codex
 ```
+
+---
+
+## 8. [AGY] 审阅意见、取舍判断与已确认方案 A（2026-12-22）
+
+- **署名**：`[AGY]`（Antigravity 工程复核与响应，未改动上方 Codex 原始复核正文）
+- **审阅基线**：`review/n3l-followup-20261222` @ `50d38d1f2aef08f7cd5b94d6cf2ddef88256b016`
+- **首要工程原则**：**保稳定、不增不必要复杂度**（最小精准修复、零破坏既有 N3-W 稳定路径、拒绝过度状态机与变砖风险）。
+
+### 8.1 对四项可复现问题的逐项判断
+
+| 编号 | 事实核查结论 | 采纳取舍 | 最小实现边界 |
+| --- | --- | --- | --- |
+| **KF-185**<br>#841 网关模板缺 `client_id` | **完全属实（真阻断 Bug）**。`gateway_mains.yml` 未设 `client_id`，ESPHome 默认拼 MAC 会被 DynSec 绑定规则拒连。 | **完全采纳**（#841 内立即修复） | 在 `gateway_mains.yml` 的 `mqtt:` 段添加 `client_id: "${gateway_id}"` 并显式关闭未使用的 `birth_message` / `will_message` / `shutdown_message` / `log_topic` 默认发布；补充配置契约与双网关（`gw_n3l_01` / `gw_n3l_02`）对账单测。 |
+| **KF-186**<br>#841 CLI 先改远端后写本地口令 | **核心问题属实，但修复参考偏重**。先改 Broker 后写文件在目标路径异常时会导致远端与本地口令分裂。 | **采纳问题、精简方案**（#841 内修复） | 拒绝引入“操作 ID + 阶段账本 + 恢复对账机”式重型复杂度。改为：**连接/变更远端前先校验目标路径并完成同目录 `0600` 临时文件写入与 `fsync` → 执行远端授权/轮换 → 原子 `os.replace` 发布**；若 `os.replace` 仍异常，则在同连接内做最小回滚（`authorize` 清理本次新建对象，`renew` 写回已确认旧口令），绝不输出口令。 |
+| **KF-187**<br>主干交接写库非单事务 | **属实且修复极轻**。`save_route` 与 `save_command` 分两次 SQLite 事务提交，两写间中断会导致旧 `pending` 命令在 10 s 有效期内短暂占位（无重复执行）。 | **采纳，单独极小分支修复**（不混入 #841） | 在 `n3l_store.py` 合并为单个 SQLite 事务 `commit_handover()` 原子提交路由与旧命令 `superseded`；重启加载时对 `path_version < 当前路由` 或网关不一致的历史残留 `pending` 命令自动标 `superseded` 并保持 `cmd_id` 高水位下界不变。 |
+| **KF-184**<br>主干双槽 NVS 缺槽可退回 | **半真半过度**。现有实现已对 CRC 损坏、未知版本、I/O 异常及双槽计数倒退 fail-closed；复核是通过夹具人为删除已提交最新槽或清空双槽复现。 | **仅采纳 4 行缺槽加固，拒绝复杂防擦除锁** | **采纳（4 行）**：在 `resolve_dual_slots()` 中仅允许 `commit_seq == 1`（首次写入）时另一槽为 `not_found_fresh`；一旦 `commit_seq >= 2` 仍仅存单槽，判定为异常缺槽返回 `corrupt` fail-closed。<br>**不采纳**：双槽全空（等价整片擦除 Flash/出厂裸机）仍允许新机初始化，避免引入跨分区/eFuse 复杂度和正常重刷变砖风险，后续由 M7-A-02 注册态与 Manager 高水位自然兜底。 |
+
+### 8.2 对其他非代码意见的判断
+
+1. **GitHub Actions 3～15 s 失败（含 `main` / #840 / #841）**：属私有仓 Actions 配额/平台侧问题，非代码缺陷，**不为此改动 workflow**；待仓库 Actions 额度恢复后再补跑远端检查。
+2. **既有历史工具的 `ruff` 存量提示及复核机 `umask 0077` / `/usr/bin/docker` 差异**：与 #841 无关，按“不动无关稳定代码”原则不顺手大改历史 N3-W 工具。
+3. **`include_n3l_gateway_acls` 保持默认关闭**：契合 M7-A-01 安全隔离目标，正式启用接线留待 M7-A-02 / M7-A-04。
+4. **72 h 续航 / 22 dBm 轨压 / 真实继电器反馈 / Core 状态页更新**：按既定路线归属 M7-A-04 实机与收口阶段，不提前膨胀当前 PR 范围。
+
+### 8.3 已确认执行计划（方案 A，经项目方批准）
+
+1. **PR #841（`feat/n3l-m7a-01-compose-dynsec`）**：合入 **KF-185** 与精简版 **KF-186** 修复、补充契约与失败注入测试、复跑隔离 Mosquitto 2 与全量回归并录账 `EV-20261222-008`。
+2. **独立极小维护分支（`fix/n3l-kf187-kf184-minimal-guards`，切自 `main`）**：落地 **KF-187** 单事务原子交接与重启自愈 + **KF-184** 4 行缺槽 fail-closed 加固，完成 Python 与 C++17 ASan/UBSan 回归并录账 `EV-20261222-009`，单开 Draft PR 供审阅。
+3. 以上两项收口后，再推进 **M7-A-02**。
+
+```text
+REVIEW_RESPONSE_AUTHOR=[AGY]
+DECISION=PLAN_A_APPROVED
+TEST_EVIDENCE_IDS=NONE_REQUIRED(review-response-doc-only)
+Executed-by: Antigravity
+```
