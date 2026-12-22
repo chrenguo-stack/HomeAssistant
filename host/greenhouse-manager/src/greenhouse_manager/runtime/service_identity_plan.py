@@ -57,18 +57,24 @@ def _manager_acls(
     system_id: str,
     *,
     include_n3l_gateway_acls: bool = False,
+    include_n3l_control_acls: bool = False,
 ) -> tuple[DynsecAcl, ...]:
     ingress = f"gh/v1/{system_id}/ingress/node/+/telemetry"
     relay_ingress = f"gh/v1/{system_id}/ingress/gateway/+/+/frame"
     state_telemetry = f"gh/v1/{system_id}/state/+/telemetry"
-    n3l_acls: tuple[DynsecAcl, ...] = ()
+    n3l_acls: list[DynsecAcl] = []
     if include_n3l_gateway_acls:
         gateway_status = f"gh/v1/{system_id}/ingress/gateway/+/status"
         gateway_tx = f"gh/v1/{system_id}/out/gateway/+/tx"
-        n3l_acls = (
-            DynsecAcl("publishClientSend", gateway_tx, True, 100),
-            *_allow_topic(gateway_status),
+        n3l_acls.extend(
+            (
+                DynsecAcl("publishClientSend", gateway_tx, True, 100),
+                *_allow_topic(gateway_status),
+            )
         )
+    if include_n3l_control_acls:
+        n3l_control = f"gh/v1/{system_id}/control/n3l/node/+/command"
+        n3l_acls.extend(_allow_topic(n3l_control))
     return (
         DynsecAcl("publishClientSend", "$CONTROL/#", False, 1000),
         DynsecAcl("subscribePattern", "$CONTROL/#", False, 1000),
@@ -88,13 +94,28 @@ def _manager_acls(
     )
 
 
-def _home_assistant_acls(system_id: str) -> tuple[DynsecAcl, ...]:
+def _home_assistant_acls(
+    system_id: str,
+    *,
+    include_n3l_control_acls: bool = False,
+) -> tuple[DynsecAcl, ...]:
+    extra: tuple[DynsecAcl, ...] = ()
+    if include_n3l_control_acls:
+        extra = (
+            DynsecAcl(
+                "publishClientSend",
+                f"gh/v1/{system_id}/control/n3l/node/+/command",
+                True,
+                100,
+            ),
+        )
     return (
         DynsecAcl("publishClientSend", "$CONTROL/#", False, 1000),
         DynsecAcl("subscribePattern", "$CONTROL/#", False, 1000),
         DynsecAcl("publishClientSend", "homeassistant/status", True, 100),
         *_allow_topic("homeassistant/#"),
         *_allow_topic(f"gh/v1/{system_id}/state/#"),
+        *extra,
     )
 
 
@@ -121,6 +142,7 @@ def build_service_identity_plan(
     service: ServiceKind,
     generation: int,
     include_n3l_gateway_acls: bool = False,
+    include_n3l_control_acls: bool = False,
 ) -> ServiceIdentityPlan:
     if _ID_PATTERN.fullmatch(system_id) is None:
         raise ValueError("system_id must match [A-Za-z0-9_-]{3,64}")
@@ -133,8 +155,12 @@ def build_service_identity_plan(
         "manager": _manager_acls(
             system_id,
             include_n3l_gateway_acls=include_n3l_gateway_acls,
+            include_n3l_control_acls=include_n3l_control_acls,
         ),
-        "homeassistant": _home_assistant_acls(system_id),
+        "homeassistant": _home_assistant_acls(
+            system_id,
+            include_n3l_control_acls=include_n3l_control_acls,
+        ),
     }[service]
     return ServiceIdentityPlan(
         system_id=system_id,

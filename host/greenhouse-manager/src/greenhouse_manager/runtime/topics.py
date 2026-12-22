@@ -202,3 +202,42 @@ def parse_gateway_status_topic(topic: str) -> GatewayStatusTopic:
 def gateway_tx_topic(system_id: str, gateway_id: str) -> str:
     return f"gh/v1/{system_id}/out/gateway/{gateway_id}/tx"
 
+
+_N3L_HA_CONTROL_RE = re.compile(
+    rf"^gh/v1/(?P<system_id>{_ID})/control/n3l/node/(?P<node_id>{_ID})/command$"
+)
+
+
+def parse_n3l_ha_control_topic(topic: str) -> NodeTelemetryTopic:
+    match = _N3L_HA_CONTROL_RE.fullmatch(topic)
+    if match is None:
+        raise ValueError(f"Unsupported N3-L HA control topic: {topic}")
+    return NodeTelemetryTopic(
+        system_id=match.group("system_id"),
+        node_id=match.group("node_id"),
+    )
+
+
+def n3l_ha_control_topic(system_id: str, node_id: str) -> str:
+    return f"gh/v1/{system_id}/control/n3l/node/{node_id}/command"
+
+
+def n3l_ha_control_subscription(system_id: str) -> str:
+    return f"gh/v1/{system_id}/control/n3l/node/+/command"
+
+
+def n3l_summary_diagnostics_topic(system_id: str) -> str:
+    return f"gh/v1/{system_id}/state/n3l/diagnostics"
+
+
+def n3l_gateway_diagnostics_topic(system_id: str, gateway_id: str) -> str:
+    return f"gh/v1/{system_id}/state/n3l/gateway/{gateway_id}/diagnostics"
+
+
+def n3l_node_diagnostics_topic(system_id: str, node_id: str) -> str:
+    return f"gh/v1/{system_id}/state/n3l/node/{node_id}/diagnostics"
+
+
+def n3l_node_command_result_topic(system_id: str, node_id: str) -> str:
+    return f"gh/v1/{system_id}/state/n3l/node/{node_id}/command_result"
+
