@@ -765,6 +765,18 @@ def audit_fresh_dynsec_document(
         if isinstance(role, str)
     ):
         raise FreshBrokerBootstrapError("dynsec_node_role_precreated")
+    if any(
+        username.startswith("ghg_")
+        for username in usernames
+        if isinstance(username, str)
+    ):
+        raise FreshBrokerBootstrapError("dynsec_gateway_client_precreated")
+    if any(
+        role.startswith(f"gh-gateway-{system_id}-")
+        for role in role_names
+        if isinstance(role, str)
+    ):
+        raise FreshBrokerBootstrapError("dynsec_gateway_role_precreated")
 
     return {
         "schema": "gh.n3w.t1-fresh-dynsec-audit/1",
@@ -774,6 +786,8 @@ def audit_fresh_dynsec_document(
         "service_role_count": 3,
         "node_client_count": 0,
         "node_role_count": 0,
+        "gateway_client_count": 0,
+        "gateway_role_count": 0,
         "admin_runtime_use_forbidden": True,
         "secret_values_included": False,
     }

@@ -90,6 +90,7 @@ HA_STATE_SOURCE = "/var/lib/n3wfc4-homeassistant"
 MANAGER_PORTABLE_ROOT = "/var/lib/greenhouse-manager"
 MANAGER_STATE_SOURCE = "/var/lib/greenhouse-manager/manager"
 MANAGER_N3W_STATE_SOURCE = "/var/lib/greenhouse-manager/n3w"
+MANAGER_N3L_STATE_SOURCE = "/var/lib/greenhouse-manager/n3l"
 MANAGER_DATABASE = (
     "/var/lib/greenhouse-manager/manager/manager-state.sqlite3"
 )
@@ -101,6 +102,12 @@ MANAGER_RELAY_AUTH_DATABASE = (
 )
 MANAGER_RELAY_KEY_DIR = (
     "/var/lib/greenhouse-manager/n3w/relay-keys"
+)
+MANAGER_N3L_STATE_DATABASE = (
+    "/var/lib/greenhouse-manager/n3l/n3l-state.sqlite3"
+)
+MANAGER_N3L_REPLAY_DATABASE = (
+    "/var/lib/greenhouse-manager/n3l/n3l-replay.sqlite3"
 )
 
 
@@ -389,11 +396,17 @@ def _require_manager_environment(
         "GH_N3W_NODE_BROKER_PORT": "8883",
         "GH_N3W_NODE_BROKER_TLS_SERVER_NAME": "armbian",
         "GH_N3W_NODE_BROKER_CA_FILE": MANAGER_CA_TARGET,
+        "GREENHOUSE_N3L_ENABLED": "false",
+        "GREENHOUSE_N3L_STATE_DB_PATH": MANAGER_N3L_STATE_DATABASE,
+        "GREENHOUSE_N3L_REPLAY_DB_PATH": MANAGER_N3L_REPLAY_DATABASE,
+        "GREENHOUSE_N3L_CLUSTER_LINK_KEY_FILE": "",
     }
     if any(environment.get(key) != value for key, value in required.items()):
         raise DeploymentContractError("manager_runtime_environment_invalid")
     if environment.get("GH_MQTT_PASSWORD", ""):
         raise DeploymentContractError("manager_inline_password_forbidden")
+    if environment.get("GREENHOUSE_N3L_CLUSTER_LINK_KEY", ""):
+        raise DeploymentContractError("manager_inline_n3l_key_forbidden")
 
 
 def _sha256_value(value: object) -> bool:
@@ -558,6 +571,12 @@ def validate_compose_document(
         target=MANAGER_N3W_STATE_SOURCE,
         read_only=False,
     )
+    _require_bind(
+        manager,
+        source=MANAGER_N3L_STATE_SOURCE,
+        target=MANAGER_N3L_STATE_SOURCE,
+        read_only=False,
+    )
     if any(
         mount.get("target") == MANAGER_PORTABLE_ROOT
         for mount in _mounts(manager)
@@ -696,6 +715,7 @@ def validate_compose_document(
         "manager_runtime_state_mounts": [
             MANAGER_STATE_SOURCE,
             MANAGER_N3W_STATE_SOURCE,
+            MANAGER_N3L_STATE_SOURCE,
         ],
         "manager_pairing_database": MANAGER_DATABASE,
         "manager_replay_database": MANAGER_REPLAY_DATABASE,
@@ -703,6 +723,9 @@ def validate_compose_document(
             MANAGER_RELAY_AUTH_DATABASE
         ),
         "manager_relay_key_dir": MANAGER_RELAY_KEY_DIR,
+        "manager_n3l_enabled": False,
+        "manager_n3l_state_database": MANAGER_N3L_STATE_DATABASE,
+        "manager_n3l_replay_database": MANAGER_N3L_REPLAY_DATABASE,
         "homeassistant_image": EXPECTED_HA_IMAGE,
         "homeassistant_host_network": True,
         "homeassistant_ports_absent": True,

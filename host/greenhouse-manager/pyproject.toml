@@ -105,6 +105,7 @@ greenhouse-manager-t1-broker-identity-activation-readiness-bundle = "greenhouse_
 greenhouse-manager-t1-broker-identity-activation-readiness-authorization = "greenhouse_manager.ops.t1_broker_identity_activation_readiness_authorization:main"
 greenhouse-manager-t1-broker-identity-activation-readiness-transaction-plan = "greenhouse_manager.ops.t1_broker_identity_activation_readiness_transaction_plan:main"
 greenhouse-manager-t1-broker-identity-production-transaction-adapter-contract = "greenhouse_manager.ops.t1_broker_identity_production_transaction_adapter_contract:main"
+greenhouse-manager-n3l-gateway-dynsec = "greenhouse_manager.ops.n3l_gateway_dynsec_cli:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}

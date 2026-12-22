@@ -76,6 +76,10 @@ services:
       GH_N3W_NODE_BROKER_PORT: "8883"
       GH_N3W_NODE_BROKER_TLS_SERVER_NAME: armbian
       GH_N3W_NODE_BROKER_CA_FILE: /run/n3w/tls/ca.pem
+      GREENHOUSE_N3L_ENABLED: "${GREENHOUSE_N3L_ENABLED:-false}"
+      GREENHOUSE_N3L_STATE_DB_PATH: /var/lib/greenhouse-manager/n3l/n3l-state.sqlite3
+      GREENHOUSE_N3L_REPLAY_DB_PATH: /var/lib/greenhouse-manager/n3l/n3l-replay.sqlite3
+      GREENHOUSE_N3L_CLUSTER_LINK_KEY_FILE: "${GREENHOUSE_N3L_CLUSTER_LINK_KEY_FILE:-}"
     volumes:
       - type: bind
         source: /var/lib/greenhouse-manager/manager
@@ -83,6 +87,9 @@ services:
       - type: bind
         source: /var/lib/greenhouse-manager/n3w
         target: /var/lib/greenhouse-manager/n3w
+      - type: bind
+        source: /var/lib/greenhouse-manager/n3l
+        target: /var/lib/greenhouse-manager/n3l
       - type: bind
         source: /run/n3wfc4-trusted-lan
         target: /run/n3w/trusted-product-lan
