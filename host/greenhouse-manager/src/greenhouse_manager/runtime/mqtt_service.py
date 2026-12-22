@@ -16,6 +16,11 @@ import paho.mqtt.client as mqtt
 
 from .config import Settings
 from .ha_discovery import HomeAssistantDiscovery
+from .ha_n3l import (
+    HomeAssistantN3lSurface,
+    N3lControlError,
+    parse_n3l_ha_control_payload,
+)
 from .ha_node_ota import HomeAssistantNodeOtaSurface, parse_node_ota_install_payload
 from .ha_update import HomeAssistantUpdateSurface
 from .history_replay import HistoryReplayProcessor, HistoryReplayResult
@@ -24,6 +29,7 @@ from .history_worker import HistoryReplayWorker, HistoryWorkItem
 from .ingest import PublishMessage, TelemetryProcessor
 from .n3l_ingress import N3lIngressCoordinator, peek_gateway_frame_schema
 from .n3l_router import N3lRouter
+from .n3l_wire import ActionCode
 from .node_ota_http import NodeOtaDownloadServer
 from .node_ota_manager import NodeOtaManager
 from .pairing_intake import (
@@ -42,12 +48,14 @@ from .topics import (
     gateway_status_subscription,
     history_replay_subscription,
     ingress_subscription,
+    n3l_ha_control_subscription,
     node_ota_ha_control_subscription,
     node_ota_status_subscription,
     parse_canonical_telemetry_topic,
     parse_gateway_frame_topic,
     parse_gateway_status_topic,
     parse_history_replay_topic,
+    parse_n3l_ha_control_topic,
     parse_node_ota_ha_control_topic,
     parse_node_ota_status_topic,
     parse_node_telemetry_topic,
@@ -182,6 +190,21 @@ class ManagerMqttService:
                 enabled=settings.ha_discovery_enabled,
             )
             if node_ota_manager is not None and settings.ha_discovery_enabled
+            else None
+        )
+        self.ha_n3l = (
+            HomeAssistantN3lSurface(
+                system_id=settings.system_id,
+                prefix=settings.ha_discovery_prefix,
+                device_name_prefix=settings.ha_device_name_prefix,
+                enabled=settings.ha_discovery_enabled,
+                control_enabled=settings.n3l_ha_control_enabled,
+            )
+            if self.n3l_ingress is not None
+            and (
+                settings.n3l_ha_diagnostics_enabled
+                or settings.n3l_ha_control_enabled
+            )
             else None
         )
         self._last_node_ota_sync_mono: float = 0.0
@@ -397,21 +420,46 @@ class ManagerMqttService:
         )
         self._publish_node_ota_surface(node_id)
 
+    def _publish_n3l_diagnostics(self) -> None:
+        if self.n3l_ingress is None or self.ha_n3l is None:
+            return
+        with self._lifecycle_lock:
+            snapshot = self.n3l_ingress.diagnostics_snapshot()
+            messages = self.ha_n3l.messages_for_snapshot(snapshot)
+        for outgoing in messages:
+            self._publish(outgoing)
+
     def _process_retirement_jobs(self) -> None:
         if self.registration_registry is None:
             return
         for job in self.registration_registry.list_retirement_jobs(
             ready_for_runtime_cleanup_only=True
         ):
+            reg_record = None
+            with suppress(KeyError):
+                reg_record = self.registration_registry.get(job.hardware_id)
+            lora_gateway_id = (
+                reg_record.lora_gateway_id if reg_record is not None else None
+            )
             with self._lifecycle_lock:
                 node_ota_retire = (
                     self.ha_node_ota.retirement_messages(job.node_id)
                     if self.ha_node_ota is not None
                     else ()
                 )
+                n3l_retire: list[PublishMessage] = []
+                if self.ha_n3l is not None:
+                    n3l_retire.extend(
+                        self.ha_n3l.retirement_messages_for_node(job.node_id)
+                    )
+                    if lora_gateway_id is not None:
+                        n3l_retire.extend(
+                            self.ha_n3l.retirement_messages_for_gateway(lora_gateway_id)
+                        )
                 messages = (
                     *self.discovery.retirement_messages(job.node_id),
                     *node_ota_retire,
+                    *n3l_retire,
                     *self.processor.retirement_messages(job.node_id),
                 )
             if not all(
@@ -434,15 +482,14 @@ class ManagerMqttService:
                     self.ha_node_ota.clear_node_cache(job.node_id)
                 if self.node_ota_manager is not None:
                     self.node_ota_manager.clear_node_state(job.node_id)
+                if self.ha_n3l is not None:
+                    self.ha_n3l.clear_node_cache(job.node_id)
+                    if lora_gateway_id is not None:
+                        self.ha_n3l.clear_gateway_cache(lora_gateway_id)
                 if self.n3l_ingress is not None:
                     self.n3l_ingress.router.retire_node(job.node_id)
-                    reg_record = None
-                    with suppress(KeyError):
-                        reg_record = self.registration_registry.get(job.hardware_id)
-                    if reg_record is not None and reg_record.lora_gateway_id is not None:
-                        self.n3l_ingress.router.retire_gateway(
-                            reg_record.lora_gateway_id
-                        )
+                    if lora_gateway_id is not None:
+                        self.n3l_ingress.router.retire_gateway(lora_gateway_id)
             completed = self.registration_registry.mark_runtime_cleanup_complete(
                 job.retirement_id
             )
@@ -497,6 +544,8 @@ class ManagerMqttService:
         if self.settings.n3l_enabled and self.n3l_ingress is not None:
             topics.append(gateway_frame_subscription(self.settings.system_id))
             topics.append(gateway_status_subscription(self.settings.system_id))
+            if self.settings.n3l_ha_control_enabled:
+                topics.append(n3l_ha_control_subscription(self.settings.system_id))
         for topic in topics:
             result, _mid = client.subscribe(topic, qos=1)
             if result != mqtt.MQTT_ERR_SUCCESS:
@@ -505,6 +554,7 @@ class ManagerMqttService:
             _LOGGER.info("Subscribed to %s", topic)
         self._publish_ota_surface()
         self._publish_node_ota_surface()
+        self._publish_n3l_diagnostics()
 
     def _on_disconnect(
         self,
@@ -743,6 +793,169 @@ class ManagerMqttService:
         )
         return True
 
+    def _on_n3l_control_message(self, message: mqtt.MQTTMessage) -> bool:
+        try:
+            control_topic = parse_n3l_ha_control_topic(message.topic)
+        except ValueError:
+            return False
+        if not self.settings.n3l_enabled or self.n3l_ingress is None or self.ha_n3l is None:
+            return True
+        if control_topic.system_id != self.settings.system_id:
+            return True
+        node_id = control_topic.node_id
+
+        def _publish_result(
+            *,
+            action: str,
+            status: str,
+            code: str | None = None,
+            request_id: str | None = None,
+            cmd_id: int | None = None,
+            sync_seq: int | None = None,
+            tx_id: str | None = None,
+        ) -> None:
+            assert self.ha_n3l is not None
+            self._publish(
+                self.ha_n3l.command_result_message(
+                    node_id=node_id,
+                    action=action,
+                    status=status,
+                    code=code,
+                    request_id=request_id,
+                    cmd_id=cmd_id,
+                    sync_seq=sync_seq,
+                    tx_id=tx_id,
+                )
+            )
+
+        if not self.settings.n3l_ha_control_enabled:
+            _LOGGER.warning(
+                "Rejected N3-L HA control while disabled node=%s",
+                node_id,
+            )
+            return True
+        if bool(getattr(message, "retain", False)):
+            _LOGGER.warning(
+                "Rejected retained N3-L HA control node=%s",
+                node_id,
+            )
+            _publish_result(
+                action="unknown",
+                status="rejected",
+                code="n3l_control_retained_rejected",
+            )
+            return True
+        qos = getattr(message, "qos", None)
+        if type(qos) is not int or qos != 1:
+            _LOGGER.warning(
+                "Rejected non-QoS1 N3-L HA control node=%s",
+                node_id,
+            )
+            _publish_result(
+                action="unknown",
+                status="rejected",
+                code="n3l_control_qos_invalid",
+            )
+            return True
+        if (
+            self.registration_registry is not None
+            and not self.registration_registry.is_node_id_ingress_allowed(node_id)
+        ):
+            _LOGGER.warning(
+                "Rejected N3-L HA control for retired or unassigned node=%s",
+                node_id,
+            )
+            _publish_result(
+                action="unknown",
+                status="rejected",
+                code="node_not_active",
+            )
+            return True
+
+        payload_bytes = (
+            message.payload
+            if isinstance(message.payload, bytes)
+            else bytes(message.payload)
+        )
+        try:
+            req = parse_n3l_ha_control_payload(payload_bytes)
+        except N3lControlError as exc:
+            _LOGGER.warning(
+                "Rejected malformed N3-L HA control node=%s code=%s",
+                node_id,
+                exc.code,
+            )
+            _publish_result(action="unknown", status="rejected", code=exc.code)
+            return True
+
+        if req.action == "relay_set" and not self.settings.n3l_ha_relay_control_enabled:
+            _LOGGER.warning(
+                "Rejected N3-L relay_set while relay control disabled node=%s",
+                node_id,
+            )
+            _publish_result(
+                action=req.action,
+                status="rejected",
+                code="relay_control_disabled",
+                request_id=req.request_id,
+            )
+            return True
+
+        if req.action == "time_sync":
+            with self._lifecycle_lock:
+                ts_res, tx_msg = self.n3l_ingress.build_time_sync_publish(
+                    node_id=node_id,
+                    enforce_cooldown=True,
+                )
+            if tx_msg is not None:
+                self._publish(tx_msg)
+            _publish_result(
+                action=req.action,
+                status=ts_res.status,
+                code=ts_res.code,
+                request_id=req.request_id,
+                sync_seq=ts_res.sync_seq,
+                tx_id=(
+                    str(ts_res.tx.payload.get("tx_id"))
+                    if ts_res.tx is not None
+                    else None
+                ),
+            )
+            self._publish_n3l_diagnostics()
+            return True
+
+        action_code = (
+            int(ActionCode.NOOP_PING)
+            if req.action == "noop_ping"
+            else int(ActionCode.RELAY_SET)
+        )
+        args = (
+            bytes([req.channel, 1 if req.state else 0])
+            if req.action == "relay_set"
+            and req.channel is not None
+            and req.state is not None
+            else b""
+        )
+        with self._lifecycle_lock:
+            cmd_res, tx_msg = self.n3l_ingress.build_command_publish(
+                node_id=node_id,
+                action_code=action_code,
+                args=args,
+                window_s=req.window_s,
+            )
+        if tx_msg is not None:
+            self._publish(tx_msg)
+        _publish_result(
+            action=req.action,
+            status=cmd_res.status,
+            code=cmd_res.code,
+            request_id=req.request_id,
+            cmd_id=cmd_res.command.cmd_id if cmd_res.command is not None else None,
+            tx_id=cmd_res.command.tx_id if cmd_res.command is not None else None,
+        )
+        self._publish_n3l_diagnostics()
+        return True
+
     def _on_n3l_message(self, message: mqtt.MQTTMessage) -> bool:
         if not self.settings.n3l_enabled or self.n3l_ingress is None:
             return False
@@ -764,6 +977,7 @@ class ManagerMqttService:
                     "Accepted N3-L gateway status gateway=%s",
                     status_result.gateway_id,
                 )
+                self._publish_n3l_diagnostics()
             else:
                 _LOGGER.warning(
                     "Rejected N3-L gateway status gateway=%s code=%s",
@@ -812,6 +1026,7 @@ class ManagerMqttService:
                 result.node_id,
                 result.dedup_key,
             )
+            self._publish_n3l_diagnostics()
         elif result.status == "duplicate":
             _LOGGER.debug(
                 "Ignored duplicate N3-L frame type=%s gateway=%s node=%s code=%s",
@@ -834,6 +1049,8 @@ class ManagerMqttService:
         if self._on_ota_message(message):
             return
         if self._on_node_ota_message(message):
+            return
+        if self._on_n3l_control_message(message):
             return
         if self._on_n3l_message(message):
             return
@@ -1025,6 +1242,7 @@ class ManagerMqttService:
                 if self.ota_manager is not None:
                     self._publish_ota_surface()
                 self._tick_node_ota()
+                self._publish_n3l_diagnostics()
                 with self._lifecycle_lock:
                     stale_messages = self.processor.stale_messages()
                 for message in stale_messages:

@@ -1376,6 +1376,7 @@ class N3lRouter:
                     "online": self.is_gateway_online(gw_id, now=current),
                     "radio_healthy": snap.radio_healthy if snap is not None else None,
                     "accepting_nodes": snap.accepting_nodes if snap is not None else None,
+                    "active_children_count": len(snap.active_children) if snap is not None else 0,
                     "tx_queue_depth": snap.tx_queue_depth if snap is not None else 0,
                     "dropped_frames": snap.dropped_frames if snap is not None else 0,
                     "fw_version": snap.fw_version if snap is not None else None,
@@ -1386,6 +1387,12 @@ class N3lRouter:
                 rec = self._nodes[node_id]
                 route = self._routes.get(node_id)
                 inflight = self._in_flight_cmd.get(node_id)
+                last_cmd_id = self._next_cmd_id.get(node_id, 0)
+                last_cmd = (
+                    self._cmd_history.get((node_id, last_cmd_id))
+                    if last_cmd_id > 0
+                    else None
+                )
                 nodes[node_id] = {
                     "lora_short_addr": rec.lora_short_addr,
                     "lora_role": rec.lora_role,
@@ -1393,9 +1400,10 @@ class N3lRouter:
                     "last_boot_id": rec.last_boot_id,
                     "active_gateway_id": route.active_gateway_id if route is not None else None,
                     "path_version": route.path_version if route is not None else 0,
-                    "cmd_high_water": self._next_cmd_id.get(node_id, 0),
+                    "cmd_high_water": last_cmd_id,
                     "sync_seq_high_water": self._next_sync_seq.get(node_id, 0),
                     "in_flight_cmd_id": inflight.cmd_id if inflight is not None else None,
+                    "last_cmd_status": last_cmd.status if last_cmd is not None else "idle",
                 }
 
             return {

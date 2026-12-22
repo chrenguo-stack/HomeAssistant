@@ -173,6 +173,9 @@ class Settings:
     n3l_cluster_link_key_file: str | None = None
     n3l_gateway_auto_grant_enabled: bool = False
     n3l_gateway_lease_ttl_s: int = 2_592_000
+    n3l_ha_diagnostics_enabled: bool = False
+    n3l_ha_control_enabled: bool = False
+    n3l_ha_relay_control_enabled: bool = False
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -385,6 +388,15 @@ class Settings:
             ),
             n3l_gateway_lease_ttl_s=int(
                 os.getenv("GREENHOUSE_N3L_GATEWAY_LEASE_TTL_S", "2592000")
+            ),
+            n3l_ha_diagnostics_enabled=_env_bool(
+                "GREENHOUSE_N3L_HA_DIAGNOSTICS_ENABLED", False
+            ),
+            n3l_ha_control_enabled=_env_bool(
+                "GREENHOUSE_N3L_HA_CONTROL_ENABLED", False
+            ),
+            n3l_ha_relay_control_enabled=_env_bool(
+                "GREENHOUSE_N3L_HA_RELAY_CONTROL_ENABLED", False
             ),
         )
         settings.validate()
