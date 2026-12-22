@@ -20,7 +20,9 @@ from greenhouse_manager.runtime.dynsec_api import (
     set_client_password_command,
 )
 from greenhouse_manager.runtime.dynsec_plan import (
+    build_gateway_provisioning_plan,
     build_node_provisioning_plan,
+    generate_gateway_credentials,
     generate_node_credentials,
 )
 from greenhouse_manager.runtime.service_identity_plan import (
@@ -480,3 +482,108 @@ def test_deprovision_accepts_string_inventory_entries() -> None:
 
     assert transport.clients == []
     assert transport.roles == []
+
+
+def test_gateway_identity_uses_transactional_provision_rotate_and_deprovision() -> None:
+    plan = build_gateway_provisioning_plan(
+        system_id="greenhouse", gateway_id="gw_n3l_01", generation=1
+    )
+    current = generate_gateway_credentials(
+        plan, random_bytes=lambda size: bytes(range(size))
+    )
+    role_cmd = create_role_command(plan)
+    client_cmd = create_client_command(plan, current)
+
+    assert role_cmd["rolename"] == "gh-gateway-greenhouse-gw_n3l_01"
+    assert "N3-L gateway gw_n3l_01 generation 1" in role_cmd["textdescription"]
+    assert client_cmd["username"] == "ghg_gw_n3l_01"
+    assert client_cmd["clientid"] == "gw_n3l_01"
+
+    transport = RecordingTransport()
+    provisioner = DynsecProvisioner(transport)
+    provisioner.provision(plan, current)
+    assert [call[0]["command"] for call in transport.calls] == [
+        "createRole",
+        "createClient",
+    ]
+
+    next_plan = build_gateway_provisioning_plan(
+        system_id="greenhouse", gateway_id="gw_n3l_01", generation=2
+    )
+    replacement = generate_gateway_credentials(
+        next_plan, random_bytes=lambda size: bytes(reversed(range(size)))
+    )
+    verified: list[Any] = []
+    provisioner.rotate_password(plan, current, replacement, verified.append)
+    assert verified == [replacement]
+    assert transport.calls[-1] == (set_client_password_command(plan, replacement),)
+
+    inv = InventoryTransport(
+        clients=[plan.username],
+        roles=[plan.role_name],
+    )
+    DynsecProvisioner(inv).deprovision(plan)
+    assert inv.clients == []
+    assert inv.roles == []
+
+
+def test_gateway_provision_rolls_back_role_on_client_failure() -> None:
+    plan = build_gateway_provisioning_plan(
+        system_id="greenhouse", gateway_id="gw_n3l_01", generation=1
+    )
+    credentials = generate_gateway_credentials(plan)
+    transport = RecordingTransport(fail_call=2)
+
+    with pytest.raises(DynsecError, match="injected"):
+        DynsecProvisioner(transport).provision(plan, credentials)
+
+    assert [call[0]["command"] for call in transport.calls] == [
+        "createRole",
+        "createClient",
+        "deleteRole",
+    ]
+
+
+def test_gateway_inspect_plan_matches_exact_role_and_client() -> None:
+    plan = build_gateway_provisioning_plan(
+        system_id="greenhouse", gateway_id="gw_n3l_01", generation=1
+    )
+
+    class InspectTransport:
+        def execute(
+            self, commands: tuple[dict[str, Any], ...]
+        ) -> tuple[dict[str, Any], ...]:
+            cmd = commands[0]["command"]
+            if cmd == "listClients":
+                return ({"command": cmd, "data": {"clients": [{"username": plan.username}]}},)
+            if cmd == "listRoles":
+                return ({"command": cmd, "data": {"roles": [{"rolename": plan.role_name}]}},)
+            if cmd == "getClient":
+                return (
+                    {
+                        "command": cmd,
+                        "data": {
+                            "client": {
+                                "username": plan.username,
+                                "clientid": plan.client_id,
+                                "roles": [{"rolename": plan.role_name, "priority": 100}],
+                            }
+                        },
+                    },
+                )
+            if cmd == "getRole":
+                return (
+                    {
+                        "command": cmd,
+                        "data": {
+                            "role": {
+                                "rolename": plan.role_name,
+                                "acls": create_role_command(plan)["acls"],
+                            }
+                        },
+                    },
+                )
+            raise AssertionError(cmd)
+
+    inspection = DynsecProvisioner(InspectTransport()).inspect_plan(plan)
+    assert inspection.exact_match is True

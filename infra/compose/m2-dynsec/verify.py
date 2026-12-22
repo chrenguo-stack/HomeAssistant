@@ -17,7 +17,12 @@ from greenhouse_manager.runtime.dynsec_api import (
     PahoDynsecTransport,
     RESPONSE_TOPIC,
 )
-from greenhouse_manager.runtime.dynsec_plan import build_node_provisioning_plan, generate_node_credentials
+from greenhouse_manager.runtime.dynsec_plan import (
+    build_gateway_provisioning_plan,
+    build_node_provisioning_plan,
+    generate_gateway_credentials,
+    generate_node_credentials,
+)
 from greenhouse_manager.runtime.service_identity_plan import (
     ServiceCredentials,
     ServiceIdentityPlan,
@@ -323,7 +328,7 @@ def provision_and_track(
 
 
 class FailAfterCreateClientTransport:
-    """Inject a post-create failure so rollback executes against a real isolated Broker."""
+    """Inject a createClient failure after createRole succeeds so KF-060 rollback executes against a real isolated Broker."""
 
     def __init__(self, delegate: PahoDynsecTransport) -> None:
         self.delegate = delegate
@@ -332,11 +337,10 @@ class FailAfterCreateClientTransport:
 
     def execute(self, commands: Sequence[dict[str, Any]]) -> tuple[dict[str, Any], ...]:
         self.command_names.extend(command["command"] for command in commands)
-        responses = self.delegate.execute(commands)
         if not self.failed and any(command["command"] == "createClient" for command in commands):
             self.failed = True
-            raise DynsecError("injected post-create failure")
-        return responses
+            raise DynsecError("injected createClient failure")
+        return self.delegate.execute(commands)
 
 
 def session_for(credentials: Any) -> Session:
@@ -444,6 +448,7 @@ def build_service_plans() -> dict[str, ServiceIdentityPlan]:
             system_id="greenhouse",
             service=service,  # type: ignore[arg-type]
             generation=1,
+            include_n3l_gateway_acls=(service == "manager"),
         )
         for service in ("provisioning", "manager", "homeassistant")
     }
@@ -616,13 +621,12 @@ def _run_verification() -> None:
             rollback_credentials,
         )
     except DynsecError as error:
-        assert str(error) == "injected post-create failure"
+        assert str(error) == "injected createClient failure"
     else:
         raise AssertionError("injected provisioning failure was not propagated")
     assert failing_transport.command_names == [
         "createRole",
         "createClient",
-        "deleteClient",
         "deleteRole",
     ]
     assert_dynsec_object_missing(
@@ -695,6 +699,134 @@ def _run_verification() -> None:
     rejected_candidate = session_for(rollback_candidate)
     rejected_candidate.start(expect_allowed=False)
     rejected_candidate.close()
+
+    set_verify_stage("n3l-gateway-acl-and-lifecycle")
+    gw1_plan = build_gateway_provisioning_plan(
+        system_id="greenhouse", gateway_id="gw_n3l_01", generation=1
+    )
+    gw2_plan = build_gateway_provisioning_plan(
+        system_id="greenhouse", gateway_id="gw_n3l_02", generation=1
+    )
+    gw1_creds = generate_gateway_credentials(gw1_plan)
+    gw2_creds = generate_gateway_credentials(gw2_plan)
+    provision_and_track(provisioner, gw1_plan, gw1_creds)
+    provision_and_track(provisioner, gw2_plan, gw2_creds)
+    assert provisioner.inspect_plan(gw1_plan).exact_match is True
+    assert_wrong_client_id_rejected(gw1_creds)
+
+    gw1 = session_for(gw1_creds)
+    gw1.start()
+
+    assert manager.subscribe("gh/v1/greenhouse/ingress/gateway/+/+/frame")
+    assert manager.subscribe("gh/v1/greenhouse/ingress/gateway/+/status")
+    assert gw1.subscribe("gh/v1/greenhouse/out/gateway/gw_n3l_01/tx")
+
+    gw1_frame = "gh/v1/greenhouse/ingress/gateway/gw_n3l_01/n3l_node_01/frame"
+    gw1_status = "gh/v1/greenhouse/ingress/gateway/gw_n3l_01/status"
+    gw1_tx = "gh/v1/greenhouse/out/gateway/gw_n3l_01/tx"
+
+    manager.drain()
+    gw1.publish(gw1_frame)
+    assert manager.wait_for(gw1_frame)
+
+    manager.drain()
+    gw1.publish(gw1_status)
+    assert manager.wait_for(gw1_status)
+
+    gw1.drain()
+    manager.publish(gw1_tx)
+    assert gw1.wait_for(gw1_tx)
+
+    denied_gw_publishes = (
+        "gh/v1/greenhouse/ingress/gateway/gw_n3l_02/n3l_node_01/frame",
+        "gh/v1/greenhouse/ingress/gateway/gw_n3l_02/status",
+        "gh/v1/greenhouse/ingress/node/gw_n3l_01/telemetry",
+        "gh/v1/greenhouse/state/n3l_node_01/telemetry",
+        "homeassistant/device/gw_n3l_01/config",
+        gw1_tx,
+    )
+    for topic in denied_gw_publishes:
+        assert_publish_denied(admin, gw1, topic)
+    assert_control_publish_denied(
+        transport,
+        gw1,
+        canary_username="gh-dynsec-gw-forbidden-canary",
+    )
+
+    for forbidden_sub in (
+        "gh/v1/greenhouse/out/gateway/gw_n3l_02/tx",
+        "gh/v1/greenhouse/out/gateway/+/tx",
+        "gh/v1/greenhouse/ingress/gateway/#",
+        "gh/v1/greenhouse/state/#",
+        "$CONTROL/#",
+    ):
+        assert not gw1.subscribe(forbidden_sub)
+
+    gw1.close()
+
+    gw1_gen2_plan = build_gateway_provisioning_plan(
+        system_id="greenhouse", gateway_id="gw_n3l_01", generation=2
+    )
+    gw1_gen2_creds = generate_gateway_credentials(gw1_gen2_plan)
+
+    def verify_gw1_gen2(credentials: Any) -> None:
+        probe = session_for(credentials)
+        probe.start()
+        assert_publish_allowed(admin, probe, gw1_status)
+        probe.close()
+
+    provisioner.rotate_password(gw1_plan, gw1_creds, gw1_gen2_creds, verify_gw1_gen2)
+
+    gw1_old = session_for(gw1_creds)
+    gw1_old.start(expect_allowed=False)
+    gw1_old.close()
+
+    gw1_gen3_plan = build_gateway_provisioning_plan(
+        system_id="greenhouse", gateway_id="gw_n3l_01", generation=3
+    )
+    gw1_gen3_creds = generate_gateway_credentials(gw1_gen3_plan)
+
+    def reject_gw_candidate(_credentials: Any) -> None:
+        raise RuntimeError("injected gateway renewal verification failure")
+
+    try:
+        provisioner.rotate_password(
+            gw1_plan,
+            gw1_gen2_creds,
+            gw1_gen3_creds,
+            reject_gw_candidate,
+        )
+    except RuntimeError as error:
+        assert str(error) == "injected gateway renewal verification failure"
+    else:
+        raise AssertionError("failed gateway renewal verification was not propagated")
+
+    gw1_restored = session_for(gw1_gen2_creds)
+    gw1_restored.start()
+    gw1_restored.close()
+
+    gw1_rejected = session_for(gw1_gen3_creds)
+    gw1_rejected.start(expect_allowed=False)
+    gw1_rejected.close()
+
+    cleanup.deprovision_and_untrack(gw1_plan)
+    cleanup.deprovision_and_untrack(gw2_plan)
+
+    gw1_revoked = session_for(gw1_gen2_creds)
+    gw1_revoked.start(expect_allowed=False)
+    gw1_revoked.close()
+    assert_dynsec_object_missing(
+        transport,
+        command="getClient",
+        key="username",
+        value=gw1_plan.username,
+    )
+    assert_dynsec_object_missing(
+        transport,
+        command="getRole",
+        key="rolename",
+        value=gw1_plan.role_name,
+    )
 
     provisioning.close()
     manager.close()

@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 _ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{3,64}$")
+_GATEWAY_ID_PATTERN = re.compile(r"^gw_n3l_[A-Za-z0-9_-]{1,57}$")
 _PATTERN_SUBSTITUTIONS = ("%c", "%u")
 
 
@@ -72,6 +73,33 @@ class NodeCredentials:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class GatewayProvisioningPlan:
+    system_id: str
+    gateway_id: str
+    generation: int
+    username: str
+    client_id: str
+    role_name: str
+    defaults: DynsecDefaultAccess
+    acls: tuple[DynsecAcl, ...]
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class GatewayCredentials:
+    username: str
+    client_id: str
+    generation: int
+    password: str = field(repr=False)
+
+    def __repr__(self) -> str:
+        return (
+            "GatewayCredentials("
+            f"username={self.username!r}, client_id={self.client_id!r}, "
+            f"generation={self.generation!r}, password=<redacted>)"
+        )
+
+
 def build_node_provisioning_plan(
     *, system_id: str, node_id: str, generation: int
 ) -> NodeProvisioningPlan:
@@ -118,6 +146,68 @@ def generate_node_credentials(
 ) -> NodeCredentials:
     password = base64.urlsafe_b64encode(random_bytes(32)).rstrip(b"=").decode("ascii")
     return NodeCredentials(
+        username=plan.username,
+        client_id=plan.client_id,
+        generation=plan.generation,
+        password=password,
+    )
+
+
+def build_gateway_provisioning_plan(
+    *, system_id: str, gateway_id: str, generation: int
+) -> GatewayProvisioningPlan:
+    if _ID_PATTERN.fullmatch(system_id) is None:
+        raise ValueError("system_id must match [A-Za-z0-9_-]{3,64}")
+    if _GATEWAY_ID_PATTERN.fullmatch(gateway_id) is None:
+        raise ValueError("gateway_id must match gw_n3l_[A-Za-z0-9_-]{1,57}")
+    if isinstance(generation, bool) or not 1 <= generation <= 4294967295:
+        raise ValueError("generation must be between 1 and 4294967295")
+
+    frame_ingress = f"gh/v1/{system_id}/ingress/gateway/{gateway_id}/+/frame"
+    status_ingress = f"gh/v1/{system_id}/ingress/gateway/{gateway_id}/status"
+    tx_outbound = f"gh/v1/{system_id}/out/gateway/{gateway_id}/tx"
+    role_name = f"gh-gateway-{system_id}-{gateway_id}"
+    denied_namespaces = (
+        "$CONTROL/#",
+        "homeassistant/#",
+        f"gh/v1/{system_id}/state/#",
+        f"gh/v1/{system_id}/ingress/node/#",
+        f"gh/v1/{system_id}/out/node/#",
+    )
+    acls = (
+        *(
+            DynsecAcl("publishClientSend", topic, False, 1000)
+            for topic in denied_namespaces
+        ),
+        *(
+            DynsecAcl("subscribePattern", topic, False, 1000)
+            for topic in denied_namespaces
+        ),
+        DynsecAcl("publishClientSend", frame_ingress, True, 100),
+        DynsecAcl("publishClientSend", status_ingress, True, 100),
+        DynsecAcl("subscribePattern", tx_outbound, True, 100),
+        DynsecAcl("publishClientReceive", tx_outbound, True, 100),
+        DynsecAcl("unsubscribePattern", tx_outbound, True, 100),
+    )
+    return GatewayProvisioningPlan(
+        system_id=system_id,
+        gateway_id=gateway_id,
+        generation=generation,
+        username=f"ghg_{gateway_id}",
+        client_id=gateway_id,
+        role_name=role_name,
+        defaults=DynsecDefaultAccess(),
+        acls=acls,
+    )
+
+
+def generate_gateway_credentials(
+    plan: GatewayProvisioningPlan,
+    *,
+    random_bytes: Callable[[int], bytes] = secrets.token_bytes,
+) -> GatewayCredentials:
+    password = base64.urlsafe_b64encode(random_bytes(32)).rstrip(b"=").decode("ascii")
+    return GatewayCredentials(
         username=plan.username,
         client_id=plan.client_id,
         generation=plan.generation,

@@ -928,8 +928,10 @@ print(json.dumps({"status": "PASS"}))
         manager_root.mkdir(mode=0o700)
         for name in ("identity", "manager", "n3w"):
             shutil.copytree(candidate_root / name, manager_root / name)
+        (manager_root / "n3l").mkdir(mode=0o700, exist_ok=True)
         self._chown_tree(manager_root / "manager", MANAGER_UID, MANAGER_GID)
         self._chown_tree(manager_root / "n3w", MANAGER_UID, MANAGER_GID)
+        self._chown_tree(manager_root / "n3l", MANAGER_UID, MANAGER_GID)
 
         broker_data = stage / "var-lib-n3wfc4-broker"
         broker_data.mkdir(mode=0o700)

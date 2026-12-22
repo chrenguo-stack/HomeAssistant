@@ -51,7 +51,13 @@ mqtt:
   port: !secret mqtt_port
   username: !secret mqtt_username
   password: !secret mqtt_password
+  client_id: "${gateway_id}"
   discovery: false
+  topic_prefix: null
+  log_topic: null
+  birth_message: null
+  will_message: null
+  shutdown_message: null
 
 external_components:
   - source:
