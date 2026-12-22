@@ -53,10 +53,22 @@ def _allow_topic(topic: str) -> tuple[DynsecAcl, ...]:
     )
 
 
-def _manager_acls(system_id: str) -> tuple[DynsecAcl, ...]:
+def _manager_acls(
+    system_id: str,
+    *,
+    include_n3l_gateway_acls: bool = False,
+) -> tuple[DynsecAcl, ...]:
     ingress = f"gh/v1/{system_id}/ingress/node/+/telemetry"
     relay_ingress = f"gh/v1/{system_id}/ingress/gateway/+/+/frame"
     state_telemetry = f"gh/v1/{system_id}/state/+/telemetry"
+    n3l_acls: tuple[DynsecAcl, ...] = ()
+    if include_n3l_gateway_acls:
+        gateway_status = f"gh/v1/{system_id}/ingress/gateway/+/status"
+        gateway_tx = f"gh/v1/{system_id}/out/gateway/+/tx"
+        n3l_acls = (
+            DynsecAcl("publishClientSend", gateway_tx, True, 100),
+            *_allow_topic(gateway_status),
+        )
     return (
         DynsecAcl("publishClientSend", "$CONTROL/#", False, 1000),
         DynsecAcl("subscribePattern", "$CONTROL/#", False, 1000),
@@ -72,6 +84,7 @@ def _manager_acls(system_id: str) -> tuple[DynsecAcl, ...]:
         *_allow_topic(relay_ingress),
         *_allow_topic(state_telemetry),
         *_allow_topic("gh/bootstrap/v1/node/+/hello"),
+        *n3l_acls,
     )
 
 
@@ -103,7 +116,11 @@ def _provisioning_acls() -> tuple[DynsecAcl, ...]:
 
 
 def build_service_identity_plan(
-    *, system_id: str, service: ServiceKind, generation: int
+    *,
+    system_id: str,
+    service: ServiceKind,
+    generation: int,
+    include_n3l_gateway_acls: bool = False,
 ) -> ServiceIdentityPlan:
     if _ID_PATTERN.fullmatch(system_id) is None:
         raise ValueError("system_id must match [A-Za-z0-9_-]{3,64}")
@@ -113,7 +130,10 @@ def build_service_identity_plan(
         raise ValueError("generation must be between 1 and 4294967295")
     acls = {
         "provisioning": _provisioning_acls(),
-        "manager": _manager_acls(system_id),
+        "manager": _manager_acls(
+            system_id,
+            include_n3l_gateway_acls=include_n3l_gateway_acls,
+        ),
         "homeassistant": _home_assistant_acls(system_id),
     }[service]
     return ServiceIdentityPlan(

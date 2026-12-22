@@ -123,6 +123,14 @@ def rendered_compose(
                     "GH_N3W_NODE_BROKER_CA_FILE": (
                         "/run/n3w/tls/ca.pem"
                     ),
+                    "GREENHOUSE_N3L_ENABLED": "false",
+                    "GREENHOUSE_N3L_STATE_DB_PATH": (
+                        "/var/lib/greenhouse-manager/n3l/n3l-state.sqlite3"
+                    ),
+                    "GREENHOUSE_N3L_REPLAY_DB_PATH": (
+                        "/var/lib/greenhouse-manager/n3l/n3l-replay.sqlite3"
+                    ),
+                    "GREENHOUSE_N3L_CLUSTER_LINK_KEY_FILE": "",
                 },
                 "volumes": [
                     _bind(
@@ -133,6 +141,11 @@ def rendered_compose(
                     _bind(
                         "/var/lib/greenhouse-manager/n3w",
                         "/var/lib/greenhouse-manager/n3w",
+                        read_only=False,
+                    ),
+                    _bind(
+                        "/var/lib/greenhouse-manager/n3l",
+                        "/var/lib/greenhouse-manager/n3l",
                         read_only=False,
                     ),
                     _bind(
@@ -277,7 +290,15 @@ def test_accepts_clean_product_contract() -> None:
     assert report["manager_runtime_state_mounts"] == [
         "/var/lib/greenhouse-manager/manager",
         "/var/lib/greenhouse-manager/n3w",
+        "/var/lib/greenhouse-manager/n3l",
     ]
+    assert report["manager_n3l_enabled"] is False
+    assert report["manager_n3l_state_database"] == (
+        "/var/lib/greenhouse-manager/n3l/n3l-state.sqlite3"
+    )
+    assert report["manager_n3l_replay_database"] == (
+        "/var/lib/greenhouse-manager/n3l/n3l-replay.sqlite3"
+    )
     assert report["manager_pairing_database"].endswith(
         "/manager/manager-state.sqlite3"
     )
@@ -697,6 +718,80 @@ def test_rejects_missing_or_writable_trusted_product_lan_mount() -> None:
     for mount in document["services"]["manager"]["volumes"]:
         if mount["target"] == "/run/n3w/trusted-product-lan":
             mount["read_only"] = False
+    with pytest.raises(
+        tool.DeploymentContractError,
+        match="bind_mount_contract_invalid",
+    ):
+        tool.validate_compose_document(document)
+
+
+def test_rejects_n3l_enabled_by_default_in_t1_compose() -> None:
+    tool = load_tool()
+    document = rendered_compose()
+    document["services"]["manager"]["environment"][
+        "GREENHOUSE_N3L_ENABLED"
+    ] = "true"
+
+    with pytest.raises(
+        tool.DeploymentContractError,
+        match="manager_runtime_environment_invalid",
+    ):
+        tool.validate_compose_document(document)
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("GREENHOUSE_N3L_STATE_DB_PATH", "/tmp/n3l-state.sqlite3"),
+        ("GREENHOUSE_N3L_REPLAY_DB_PATH", "/tmp/n3l-replay.sqlite3"),
+        ("GREENHOUSE_N3L_CLUSTER_LINK_KEY_FILE", "/run/secrets/n3l.key"),
+    ],
+)
+def test_rejects_n3l_environment_drift(name: str, value: str) -> None:
+    tool = load_tool()
+    document = rendered_compose()
+    document["services"]["manager"]["environment"][name] = value
+
+    with pytest.raises(
+        tool.DeploymentContractError,
+        match="manager_runtime_environment_invalid",
+    ):
+        tool.validate_compose_document(document)
+
+
+def test_rejects_inline_n3l_cluster_link_key() -> None:
+    tool = load_tool()
+    document = rendered_compose()
+    document["services"]["manager"]["environment"][
+        "GREENHOUSE_N3L_CLUSTER_LINK_KEY"
+    ] = "11" * 32
+
+    with pytest.raises(
+        tool.DeploymentContractError,
+        match="manager_inline_n3l_key_forbidden",
+    ):
+        tool.validate_compose_document(document)
+
+
+def test_rejects_missing_or_readonly_n3l_state_mount() -> None:
+    tool = load_tool()
+    document = rendered_compose()
+    manager = document["services"]["manager"]
+    manager["volumes"] = [
+        mount
+        for mount in manager["volumes"]
+        if mount["target"] != "/var/lib/greenhouse-manager/n3l"
+    ]
+    with pytest.raises(
+        tool.DeploymentContractError,
+        match="bind_mount_target_count_invalid",
+    ):
+        tool.validate_compose_document(document)
+
+    document = rendered_compose()
+    for mount in document["services"]["manager"]["volumes"]:
+        if mount["target"] == "/var/lib/greenhouse-manager/n3l":
+            mount["read_only"] = True
     with pytest.raises(
         tool.DeploymentContractError,
         match="bind_mount_contract_invalid",

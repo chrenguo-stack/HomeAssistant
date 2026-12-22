@@ -53,6 +53,14 @@ def test_manager_identity_matches_current_runtime_topics() -> None:
     ) in allowed
     assert (
         "subscribePattern",
+        "gh/v1/greenhouse/ingress/gateway/+/status",
+    ) not in allowed
+    assert (
+        "publishClientSend",
+        "gh/v1/greenhouse/out/gateway/+/tx",
+    ) not in allowed
+    assert (
+        "subscribePattern",
         "gh/v1/greenhouse/ingress/gateway/#",
     ) not in allowed
     assert (
@@ -63,6 +71,43 @@ def test_manager_identity_matches_current_runtime_topics() -> None:
         "subscribePattern",
         "gh/v1/greenhouse/state/+/telemetry",
     ) in allowed
+    assert len(plan.acls) == 17
+
+
+def test_manager_identity_n3l_opt_in_adds_minimal_gateway_status_and_tx_acls() -> None:
+    plan = build_service_identity_plan(
+        system_id="greenhouse",
+        service="manager",
+        generation=1,
+        include_n3l_gateway_acls=True,
+    )
+    allowed = _allowed(plan)
+
+    assert len(plan.acls) == 21
+    assert (
+        "subscribePattern",
+        "gh/v1/greenhouse/ingress/gateway/+/status",
+    ) in allowed
+    assert (
+        "publishClientReceive",
+        "gh/v1/greenhouse/ingress/gateway/+/status",
+    ) in allowed
+    assert (
+        "unsubscribePattern",
+        "gh/v1/greenhouse/ingress/gateway/+/status",
+    ) in allowed
+    assert (
+        "publishClientSend",
+        "gh/v1/greenhouse/out/gateway/+/tx",
+    ) in allowed
+    assert (
+        "publishClientSend",
+        "gh/v1/greenhouse/out/gateway/#",
+    ) not in allowed
+    assert (
+        "subscribePattern",
+        "gh/v1/greenhouse/ingress/gateway/#",
+    ) not in allowed
 
 
 def test_home_assistant_identity_is_read_only_except_birth_status() -> None:

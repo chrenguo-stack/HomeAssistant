@@ -16,15 +16,20 @@ except ModuleNotFoundError as error:
         raise
     mqtt = None
 
-from .dynsec_plan import NodeCredentials, NodeProvisioningPlan
+from .dynsec_plan import (
+    GatewayCredentials,
+    GatewayProvisioningPlan,
+    NodeCredentials,
+    NodeProvisioningPlan,
+)
 from .service_identity_plan import ServiceCredentials, ServiceIdentityPlan
 
 CONTROL_TOPIC = "$CONTROL/dynamic-security/v1"
 RESPONSE_TOPIC = "$CONTROL/dynamic-security/v1/response"
 LEGACY_ANONYMOUS_ROLE = "gh-legacy-anonymous-shadow"
 LEGACY_ANONYMOUS_GROUP = "gh-legacy-anonymous-shadow"
-IdentityPlan = NodeProvisioningPlan | ServiceIdentityPlan
-IdentityCredentials = NodeCredentials | ServiceCredentials
+IdentityPlan = NodeProvisioningPlan | GatewayProvisioningPlan | ServiceIdentityPlan
+IdentityCredentials = NodeCredentials | GatewayCredentials | ServiceCredentials
 
 
 class DynsecError(RuntimeError):
@@ -100,6 +105,8 @@ def baseline_commands(plan: IdentityPlan) -> tuple[dict[str, Any], ...]:
 def _plan_description(plan: IdentityPlan) -> str:
     if isinstance(plan, NodeProvisioningPlan):
         return f"Greenhouse node {plan.node_id} generation {plan.generation}"
+    if isinstance(plan, GatewayProvisioningPlan):
+        return f"Greenhouse N3-L gateway {plan.gateway_id} generation {plan.generation}"
     return f"Greenhouse {plan.service} service generation {plan.generation}"
 
 
@@ -393,7 +400,7 @@ class DynsecProvisioner:
 
     def inspect_plan(
         self,
-        plan: NodeProvisioningPlan,
+        plan: IdentityPlan,
     ) -> DynsecPlanInspection:
         client_present, role_present = self._target_presence(plan)
 

@@ -202,6 +202,43 @@ def test_dynsec_document_audit_rejects_precreated_node(
         )
 
 
+def test_dynsec_document_audit_rejects_precreated_gateway(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "dynamic-security.json"
+    document = {
+        "defaultACLAccess": {
+            "publishClientSend": False,
+            "publishClientReceive": False,
+            "subscribe": False,
+            "unsubscribe": True,
+        },
+        "clients": [
+            {"username": "admin"},
+            {"username": "ghs_greenhouse-test_provisioning"},
+            {"username": "ghs_greenhouse-test_manager"},
+            {"username": "ghs_greenhouse-test_homeassistant"},
+            {"username": "ghg_gw_n3l_01"},
+        ],
+        "roles": [
+            {"rolename": "gh-service-greenhouse-test-provisioning"},
+            {"rolename": "gh-service-greenhouse-test-manager"},
+            {"rolename": "gh-service-greenhouse-test-homeassistant"},
+        ],
+    }
+    path.write_text(json.dumps(document), encoding="utf-8")
+    os.chmod(path, 0o600)
+
+    with pytest.raises(
+        FreshBrokerBootstrapError,
+        match="dynsec_gateway_client_precreated",
+    ):
+        audit_fresh_dynsec_document(
+            path,
+            system_id="greenhouse-test",
+        )
+
+
 def test_registration_bootstrap_tls_is_dedicated_from_broker_leaf(tmp_path) -> None:
     root = tmp_path / "broker"
     report = create_fresh_broker_materials(
