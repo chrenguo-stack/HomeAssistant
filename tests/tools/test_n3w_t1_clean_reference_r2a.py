@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -21,6 +22,11 @@ def test_package_builder_emits_exact_manifest(tmp_path: Path) -> None:
         CONTROL_HEAD,
     )
 
+    for name in builder.FROZEN_PRODUCT_FILES:
+        original = subprocess.check_output(
+            ("git", "--no-replace-objects", "show", f"{r2a.PRODUCT_SOURCE_HEAD}:{name}"), cwd=repo_root,
+        )
+        assert (destination / name).read_bytes() == original
     assert report["status"] == "PASS"
     assert report["product_source_head"] == r2a.PRODUCT_SOURCE_HEAD
     assert report["control_plane_head"] == CONTROL_HEAD

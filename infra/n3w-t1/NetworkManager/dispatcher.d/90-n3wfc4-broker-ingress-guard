@@ -1,6 +1,18 @@
 #!/bin/sh
 set -eu
 
+pending=/run/n3wfc4-network-recovery.pending
+umask 077
+
+# Explicit local stop entry, never selected by a two-argument network event.
+if [ "$#" -eq 1 ] && [ "$1" = "--operator-stop" ]; then
+    exec 9>>/run/n3wfc4-network-recovery.lock
+    /usr/bin/flock -w 120 9
+    /usr/bin/rm -f -- "$pending"
+    /usr/bin/systemctl stop n3wfc4-services-activation.service
+    exit 0
+fi
+
 interface="${1:-}"
 action="${2:-}"
 
@@ -16,13 +28,33 @@ esac
 
 /usr/bin/systemctl --quiet is-active docker.service || exit 0
 
+# Serialize the snapshot and stop against operator cancellation and retry publication.
+exec 9>>/run/n3wfc4-network-recovery.lock
+if ! /usr/bin/flock -w 10 9; then
+    /usr/bin/systemctl --no-block stop n3wfc4-broker-activation.service || true
+    exit 1
+fi
+running=no
+if /usr/bin/systemctl --quiet is-active n3wfc4-services-activation.service; then
+    running=yes
+fi
+
 if /usr/bin/timeout 20s /usr/bin/systemctl reload-or-restart n3wfc4-broker-ingress-guard.service; then
     if /usr/bin/timeout 20s /usr/bin/systemctl reload-or-restart n3wfc4-registration-ingress-guard.service; then
+        if [ -f "$pending" ]; then
+            # The existing timer also retries if maintenance or a gate defers this request.
+            /usr/bin/timeout 20s /usr/bin/systemctl --no-block start n3w-t1-ha-recovery-retry.service
+            exit 0
+        fi
         if /usr/bin/timeout 30s /usr/bin/systemctl start n3wfc4-broker-activation.service; then
             exit 0
         fi
     fi
 fi
 
+# Always attempt the safety stop, even if /run cannot record the recovery intent.
+if [ "$running" = yes ]; then
+    ( : > "$pending" ) || /usr/bin/logger -t n3wfc4 "network recovery marker unavailable" || true
+fi
 /usr/bin/timeout 30s /usr/bin/systemctl stop n3wfc4-broker-activation.service || true
 exit 1

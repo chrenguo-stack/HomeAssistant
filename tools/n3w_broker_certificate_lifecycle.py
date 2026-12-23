@@ -14,6 +14,8 @@ import ssl
 import stat
 import subprocess
 import tempfile
+import time
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -75,6 +77,21 @@ class LifecycleConfig:
     ca_signing_safety_margin_days: int = CA_SIGNING_SAFETY_MARGIN_DAYS
 
 
+# Leave ten seconds of the systemd 180s deadline for setup, status and cleanup.
+_deadline: ContextVar[float | None] = ContextVar("lifecycle_deadline", default=None)
+_ROLLBACK_RESERVE = 75.0
+_TLS_WINDOW = 30.0
+
+
+def _bounded(seconds: float) -> float:
+    deadline = _deadline.get()
+    if deadline is not None:
+        seconds = min(seconds, deadline - time.monotonic())
+    if seconds <= 0:
+        raise LifecycleError("lifecycle_deadline_exceeded")
+    return seconds
+
+
 def _run(argv: Sequence[str], *, timeout: int = _COMMAND_TIMEOUT_SECONDS) -> str:
     try:
         result = subprocess.run(
@@ -84,7 +101,7 @@ def _run(argv: Sequence[str], *, timeout: int = _COMMAND_TIMEOUT_SECONDS) -> str
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             stdin=subprocess.DEVNULL,
-            timeout=timeout,
+            timeout=_bounded(timeout),
         )
     except (OSError, subprocess.TimeoutExpired) as error:
         raise LifecycleError("subprocess_unavailable") from error
@@ -491,7 +508,7 @@ def _unit_is_active(unit: str) -> bool:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             stdin=subprocess.DEVNULL,
-            timeout=_COMMAND_TIMEOUT_SECONDS,
+            timeout=_bounded(_COMMAND_TIMEOUT_SECONDS),
         )
     except (OSError, subprocess.TimeoutExpired) as error:
         raise LifecycleError("systemctl_unavailable") from error
@@ -501,7 +518,8 @@ def _unit_is_active(unit: str) -> bool:
 def _restart_activation(unit: str) -> None:
     if unit != EXPECTED_ACTIVATION_UNIT:
         raise LifecycleError("activation_unit_invalid")
-    _run(("systemctl", "restart", unit), timeout=120)
+    # Reserve time for is-active and authenticated TLS within this phase.
+    _run(("systemctl", "restart", unit), timeout=_bounded(_bounded(120 + _TLS_WINDOW) - _TLS_WINDOW))
     if not _unit_is_active(unit):
         raise LifecycleError("activation_unit_not_active")
 
@@ -515,7 +533,9 @@ def _probe_unverified(
 ) -> str:
     context = ssl._create_unverified_context()
     try:
-        with socket.create_connection((host, port), timeout=timeout) as raw:
+        end = time.monotonic() + _bounded(timeout)
+        with socket.create_connection((host, port), timeout=_bounded(timeout)) as raw:
+            raw.settimeout(_bounded(end - time.monotonic()))
             with context.wrap_socket(raw, server_hostname=server_name) as wrapped:
                 der = wrapped.getpeercert(binary_form=True)
     except (OSError, ssl.SSLError) as error:
@@ -538,7 +558,9 @@ def _probe_verified(
         context.check_hostname = True
         context.verify_mode = ssl.CERT_REQUIRED
         context.load_verify_locations(cafile=str(ca_certificate))
-        with socket.create_connection((host, port), timeout=timeout) as raw:
+        end = time.monotonic() + _bounded(timeout)
+        with socket.create_connection((host, port), timeout=_bounded(timeout)) as raw:
+            raw.settimeout(_bounded(end - time.monotonic()))
             with context.wrap_socket(raw, server_hostname=server_name) as wrapped:
                 der = wrapped.getpeercert(binary_form=True)
     except (OSError, ssl.SSLError) as error:
@@ -546,6 +568,28 @@ def _probe_verified(
     if not der:
         raise LifecycleError("tls_peer_certificate_missing")
     return hashlib.sha256(der).hexdigest()
+
+
+def _wait_tls(config: LifecycleConfig, expected: str, mismatch: str, *, verified: bool = True) -> None:
+    end = time.monotonic() + _bounded(_TLS_WINDOW)
+    while True:
+        timeout = min(10.0, _bounded(end - time.monotonic()))
+        args = (config.probe_host, config.probe_port, config.server_name)
+        try:
+            if verified:
+                observed = _probe_verified(*args, config.ca_cert, timeout=timeout)
+            else:
+                observed = _probe_unverified(*args, timeout=timeout)
+        except LifecycleError as error:
+            if (error.code not in {"tls_probe_failed", "tls_verified_probe_failed"}
+                    or not isinstance(error.__cause__, (ConnectionRefusedError, TimeoutError))):
+                raise
+            time.sleep(min(0.5, _bounded(end - time.monotonic())))
+            continue
+        _bounded(end - time.monotonic())
+        if observed != expected:
+            raise LifecycleError(mismatch)
+        return
 
 
 def _require_prechange_endpoint(
@@ -793,8 +837,20 @@ def audit(
 
 
 def auto_renew(
+    config: LifecycleConfig, *, now: datetime | None = None,
+) -> tuple[dict[str, object], int]:
+    end = time.monotonic() + 170
+    token = _deadline.set(end - _ROLLBACK_RESERVE)
+    try:
+        return _renew(config, now=now, end=end)
+    finally:
+        _deadline.reset(token)
+
+
+def _renew(
     config: LifecycleConfig,
     *,
+    end: float,
     now: datetime | None = None,
 ) -> tuple[dict[str, object], int]:
     current = (now or datetime.now(UTC)).astimezone(UTC)
@@ -870,18 +926,13 @@ def auto_renew(
             candidate,
             original_stat,
         )
+        if _bounded(60) < _TLS_WINDOW + 5:
+            raise LifecycleError("renewal_budget_insufficient")
         os.replace(candidate, config.server_cert)
         replaced = True
         _fsync_directory(config.server_cert.parent)
         _restart_activation(config.activation_unit)
-        observed = _probe_verified(
-            config.probe_host,
-            config.probe_port,
-            config.server_name,
-            config.ca_cert,
-        )
-        if observed != candidate_info.fingerprint:
-            raise LifecycleError("postrenew_certificate_fingerprint_mismatch")
+        _wait_tls(config, candidate_info.fingerprint, "postrenew_certificate_fingerprint_mismatch")
         active_info = _certificate_info(config.server_cert)
         if (
             active_info.fingerprint != candidate_info.fingerprint
@@ -909,6 +960,7 @@ def auto_renew(
             _cleanup_workspace(workspace)
             status_doc["result"] = failure_code
             return status_doc, 2
+        _deadline.set(end)
         status_doc["rollback_attempted"] = True
         try:
             _restore_bytes(
@@ -917,24 +969,12 @@ def auto_renew(
                 original_stat,
             )
             _restart_activation(config.activation_unit)
-            observed = _probe_unverified(
-                config.probe_host,
-                config.probe_port,
-                config.server_name,
-            )
-            if observed != server.fingerprint:
-                raise LifecycleError("rollback_certificate_fingerprint_mismatch")
-            if server.not_after > current:
-                verified = _probe_verified(
-                    config.probe_host,
-                    config.probe_port,
-                    config.server_name,
-                    config.ca_cert,
-                )
-                if verified != server.fingerprint:
-                    raise LifecycleError("rollback_verified_certificate_mismatch")
+            if server.not_after > max(current, datetime.now(UTC)):
+                _wait_tls(config, server.fingerprint, "rollback_verified_certificate_mismatch")
                 status_doc["result"] = "renewal_failed_rolled_back"
             else:
+                # Fingerprint proves restoration only. The endpoint is still expired.
+                _wait_tls(config, server.fingerprint, "rollback_certificate_fingerprint_mismatch", verified=False)
                 status_doc["result"] = "renewal_failed_rolled_back_expired"
             _cleanup_workspace(workspace)
             return status_doc, 2

@@ -107,9 +107,22 @@ def _private_directory(root: Path) -> int:
     return directory
 
 
+_owned_locks: set[int] = set()
+
+
+def _drop_inherited_locks() -> None:
+    # Closing an inherited reference must not unlock the parent's open description.
+    while _owned_locks:
+        os.close(_owned_locks.pop())
+
+
+os.register_at_fork(after_in_child=_drop_inherited_locks)
+
+
 @contextmanager
 def _locked_state(root: Path):
     directory = _private_directory(root)
+    _owned_locks.add(directory)
     try:
         try:
             fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -117,18 +130,21 @@ def _locked_state(root: Path):
             raise StateLockBusy(*error.args) from error
         yield directory
     finally:
-        os.close(directory)
+        if directory in _owned_locks:
+            _owned_locks.remove(directory)
+            os.close(directory)
 
 
 @contextmanager
-def _controller(root: Path):
+def _controller(root: Path, *, switch: bool = False):
     # The IPC service resolves its slot under the shared state lock during restart.
     directory = _private_directory(root)
     try:
         descriptor = os.open(
-            "updater-controller.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+            "updater-switch.lock" if switch else "updater-controller.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
             0o600, dir_fd=directory,
         )
+        _owned_locks.add(descriptor)
         try:
             entry = os.fstat(descriptor)
             if (
@@ -142,7 +158,9 @@ def _controller(root: Path):
                 raise ControllerBusy("updater_controller_busy") from error
             yield
         finally:
-            os.close(descriptor)
+            if descriptor in _owned_locks:
+                _owned_locks.remove(descriptor)
+                os.close(descriptor)
     finally:
         os.close(directory)
 
@@ -164,6 +182,7 @@ def registered_maintenance_idle(host_root: Path):
         descriptor = os.open(
             ".maintenance.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=directory,
         )
+        _owned_locks.add(descriptor)
         try:
             entry = os.fstat(descriptor)
             if (
@@ -189,7 +208,9 @@ def registered_maintenance_idle(host_root: Path):
                         raise BootstrapError("updater_registered_maintenance_pending")
             yield
         finally:
-            os.close(descriptor)
+            if descriptor in _owned_locks:
+                _owned_locks.remove(descriptor)
+                os.close(descriptor)
     finally:
         os.close(directory)
 
@@ -251,6 +272,11 @@ def _read_activation(directory: int) -> dict | None:
     return record
 
 
+def _business_releases() -> Path:
+    # Never derive the trusted program directory from a mutable state record.
+    return RELEASES_ROOT
+
+
 def require_updater_idle(root: Path) -> None:
     """Called with the existing host lock before allowing a new business write."""
     directory = _private_directory(root)
@@ -260,6 +286,7 @@ def require_updater_idle(root: Path) -> None:
             if record["phase"] in ACTIVE_PHASES:
                 raise BootstrapError("updater_maintenance_active")
             _validated_installation(directory, record)
+            _require_accepted_program(_business_releases(), record)
     finally:
         os.close(directory)
 
@@ -284,6 +311,17 @@ def _verified_pyz(releases: Path, slot: Slot) -> Path:
     if len(raw) != entry.st_size or hashlib.sha256(raw).hexdigest() != slot.pyz_sha256:
         raise BootstrapError("updater_slot_digest_mismatch")
     return path
+
+
+def _require_accepted_program(releases: Path, record: dict) -> None:
+    try:
+        _verified_pyz(releases, Slot.read(record["accepted"]))
+    except FileNotFoundError as error:
+        raise BootstrapError("updater_accepted_program_missing") from error
+    except (OSError, RuntimeError) as error:
+        if isinstance(error, BootstrapError) and str(error) == "updater_slot_digest_mismatch":
+            raise BootstrapError("updater_accepted_program_digest_mismatch") from error
+        raise BootstrapError("updater_accepted_program_unreadable") from error
 
 
 def _boot_sha256() -> str:
@@ -403,6 +441,14 @@ def arm_prepared_trial(
         os.close(directory)
 
 
+def _switch_held(root: Path) -> bool:
+    try:
+        with _controller(root, switch=True):
+            return False
+    except ControllerBusy:
+        return True
+
+
 def select_updater(
     state_root: Path, releases: Path, *, restore: bool = False,
     ipc: bool = False, boot_sha256: str | None = None, now: int | None = None,
@@ -421,13 +467,12 @@ def select_updater(
             return predecessor, "RESTORING"
         if ipc and phase == "SWITCHING":
             target = Slot.read(record["transaction"]["candidate"])
-            try:
-                with _controller(state_root):
-                    pass
-            except ControllerBusy:
+            if _switch_held(state_root):
                 path = _verified_pyz(releases, target)
-                _write_record(state_root, directory, ACTIVATION_RECORD, {**record, "phase": "VERIFYING"})
-                return path, "VERIFYING"
+                if _switch_held(state_root) and _trial_live(record, boot_sha256, now):
+                    _write_record(state_root, directory, ACTIVATION_RECORD, {**record, "phase": "VERIFYING"})
+                    if _switch_held(state_root):
+                        return path, "VERIFYING"
             _mark_restoring(state_root, directory, record, installed)
             return predecessor, "RESTORING"
         return predecessor, phase
@@ -685,30 +730,31 @@ def activate_trial(root: Path, releases: Path, runtime: HostRuntime, *, host_roo
             path = _verified_pyz(releases, target)
             if runtime.verify_slot(path) != runtime.verify_slot(previous):
                 raise BootstrapError("updater_slot_business_status_changed")
-            with _locked_state(root) as directory:
-                if _required_activation(directory) != record:
-                    raise BootstrapError("updater_trial_state_changed")
-                _require_trial(directory, record, "STARTING")
-                _verified_pyz(releases, target)
-                record = {**record, "phase": "SWITCHING"}
-                _write_record(root, directory, ACTIVATION_RECORD, record)
-            runtime.restart_ipc()
-            identity = runtime.verify_ipc(path)
-            with _locked_state(root) as directory:
-                record = {**record, "phase": "VERIFYING"}
-                if _required_activation(directory) != record:
-                    raise BootstrapError("updater_trial_state_changed")
-                _require_trial(directory, record, "VERIFYING")
-                runtime.require_same_process(_verified_pyz(releases, target), identity)
-                _require_trial(directory, record, "VERIFYING")
-                record = {**record, "phase": "COMMITTING"}
-                _write_record(root, directory, ACTIVATION_RECORD, record)
-                _write_installed_slot(root, directory, record, target)
-                runtime.require_same_process(_verified_pyz(releases, target), identity)
-                _require_trial(directory, record, "COMMITTING")
-                _write_record(root, directory, ACTIVATION_RECORD, {
-                    **record, "phase": "COMMITTED", "accepted": asdict(target),
-                })
+            with _controller(root, switch=True):
+                with _locked_state(root) as directory:
+                    if _required_activation(directory) != record:
+                        raise BootstrapError("updater_trial_state_changed")
+                    _require_trial(directory, record, "STARTING")
+                    _verified_pyz(releases, target)
+                    record = {**record, "phase": "SWITCHING"}
+                    _write_record(root, directory, ACTIVATION_RECORD, record)
+                runtime.restart_ipc()
+                identity = runtime.verify_ipc(path)
+                with _locked_state(root) as directory:
+                    record = {**record, "phase": "VERIFYING"}
+                    if _required_activation(directory) != record:
+                        raise BootstrapError("updater_trial_state_changed")
+                    _require_trial(directory, record, "VERIFYING")
+                    runtime.require_same_process(_verified_pyz(releases, target), identity)
+                    _require_trial(directory, record, "VERIFYING")
+                    record = {**record, "phase": "COMMITTING"}
+                    _write_record(root, directory, ACTIVATION_RECORD, record)
+                    _write_installed_slot(root, directory, record, target)
+                    runtime.require_same_process(_verified_pyz(releases, target), identity)
+                    _require_trial(directory, record, "COMMITTING")
+                    _write_record(root, directory, ACTIVATION_RECORD, {
+                        **record, "phase": "COMMITTED", "accepted": asdict(target),
+                    })
         except (OSError, BootstrapError):
             phase = _finish_recovery(root, releases, runtime, force=True)
             return {"phase": phase, "recovery_required": phase in ACTIVE_PHASES}
@@ -718,7 +764,29 @@ def activate_trial(root: Path, releases: Path, runtime: HostRuntime, *, host_roo
 def resume_recovery(root: Path, releases: Path, runtime: HostRuntime, *, force: bool = False) -> dict:
     with _controller(root):
         phase = _finish_recovery(root, releases, runtime, force=force)
+        if phase in TERMINAL_PHASES:
+            with _locked_state(root) as directory:
+                record = _required_activation(directory)
+                if record["phase"] != phase:
+                    raise BootstrapError("updater_trial_state_changed")
+                try:
+                    _require_accepted_program(releases, record)
+                except BootstrapError as error:
+                    return {"phase": phase, "recovery_required": True, "reason": str(error)}
     return {"phase": phase, "recovery_required": phase in ACTIVE_PHASES}
+
+
+def _exec_if_candidate(root: Path, releases: Path, path: Path, args: list[str]) -> None:
+    # A second IPC invocation in VERIFYING selects the predecessor, never the trial.
+    with _locked_state(root) as directory:
+        record = _required_activation(directory)
+        if path == _verified_pyz(releases, Slot.read(record["accepted"])):
+            return
+        _require_trial(directory, record, "VERIFYING")
+        if path != _verified_pyz(releases, Slot.read(record["transaction"]["candidate"])) or not _switch_held(root):
+            raise BootstrapError("updater_switch_lost")
+        os.execv(sys.executable, (sys.executable, "-I", str(path), *args))
+        raise BootstrapError("updater_exec_returned")
 
 
 def main(
@@ -742,9 +810,11 @@ def main(
                 else resume_recovery(state_root, releases, runtime, force=args == [RECOVERY_COMMAND])
             )
             print(json.dumps(result, sort_keys=True))
-            return int(activating and result["phase"] != "COMMITTED")
+            return int("reason" in result or (activating and result["phase"] != "COMMITTED"))
         try:
-            path, _ = select_updater(state_root, releases, ipc=args == ["--serve-ipc"])
+            path, phase = select_updater(state_root, releases, ipc=args == ["--serve-ipc"])
+            if args == ["--serve-ipc"] and phase == "VERIFYING":
+                _exec_if_candidate(state_root, releases, path, args)
         except StateLockBusy:
             if len(args) != 1 or args[0] not in _GUARD_PROBES:
                 raise

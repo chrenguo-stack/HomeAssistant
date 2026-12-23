@@ -220,3 +220,44 @@ def test_production_activator_is_enable_only_and_separate_from_f3() -> None:
     assert "enable --now" not in script
     assert "systemctl start" not in script
     assert "systemctl restart" not in script
+
+
+def test_dispatcher_remembers_running_group_and_operator_cancel(tmp_path):
+    import subprocess
+
+    pending = tmp_path / "n3wfc4-network-recovery.pending"
+    script = read(DISPATCHER).replace("/run/n3wfc4-", f"{tmp_path}/n3wfc4-")
+    for prefix in ("/usr/bin/timeout 20s ", "/usr/bin/timeout 30s ", ""):
+        script = script.replace(prefix + "/usr/bin/systemctl ", "ctl ")
+    assert "systemctl" not in script
+    mock = """
+ctl() {
+    echo "$@"
+    if [ "$*" = "--quiet is-active n3wfc4-services-activation.service" ]; then
+        return "$INACTIVE"
+    fi
+    if [ "$*" = "$FAIL" ]; then return 1; fi
+    return 0
+}
+"""
+    def event(*args, inactive=False, fault=""):
+        result = subprocess.run(
+            ("/bin/sh", "-c", mock + script, "dispatch", *args),
+            capture_output=True, text=True, timeout=5, env={"INACTIVE": str(int(inactive)), "FAIL": fault},
+        )
+        assert result.returncode == int(bool(fault)), result.stderr
+        return result.stdout.splitlines()
+
+    for failure in ("reload-or-restart n3wfc4-broker-ingress-guard.service",
+                    "reload-or-restart n3wfc4-registration-ingress-guard.service",
+                    "start n3wfc4-broker-activation.service"):
+        assert event("eth0", "up", inactive=True, fault=failure)[-1] == "stop n3wfc4-broker-activation.service"
+        assert not pending.exists()
+        event("eth0", "up", fault=failure)
+        assert pending.is_file() and pending.stat().st_mode & 0o077 == 0
+        event("eth0", "up", inactive=True, fault="reload-or-restart n3wfc4-broker-ingress-guard.service")
+        assert event("eth0", "up", inactive=True)[-1] == "--no-block start n3w-t1-ha-recovery-retry.service"
+        assert pending.exists()
+        assert event("--operator-stop") == ["stop n3wfc4-services-activation.service"]
+        assert not pending.exists()
+        assert event("eth0", "up", inactive=True)[-1] == "start n3wfc4-broker-activation.service"

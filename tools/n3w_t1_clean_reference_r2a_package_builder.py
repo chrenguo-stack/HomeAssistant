@@ -7,11 +7,20 @@ import json
 import os
 import re
 import shutil
+import subprocess
 from collections.abc import Sequence
 from pathlib import Path
 
 SCHEMA = "gh.n3w-t1-clean-reference-r2a-package/1"
 PRODUCT_SOURCE_HEAD = "24382caae4a1f5d459297f86e8d18f10a848ca64"
+
+# R2A is a historical reference package, not a consumer of current OTA changes.
+FROZEN_PRODUCT_FILES = frozenset({
+    "tools/n3w_t1_broker_authenticated_readiness.py",
+    "tools/n3w_broker_certificate_lifecycle.py",
+    "infra/n3w-t1/systemd/n3wfc4-broker-certificate-lifecycle.timer",
+    "infra/n3w-t1/NetworkManager/dispatcher.d/90-n3wfc4-broker-ingress-guard",
+})
 
 PACKAGE_FILES = {
     "tools/n3w_t1_clean_reference_r2a.py": 0o755,
@@ -55,7 +64,16 @@ def build_package(
                 raise R2APackageError(f"source_invalid:{relative}")
             target = destination / relative
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source, target)
+            if relative in FROZEN_PRODUCT_FILES:
+                result = subprocess.run(
+                    ("git", "--no-replace-objects", "cat-file", "blob", f"{PRODUCT_SOURCE_HEAD}:{relative}"),
+                    cwd=repo_root, capture_output=True, check=False,
+                )
+                if result.returncode or not result.stdout:
+                    raise R2APackageError(f"frozen_product_source_missing:{relative}")
+                target.write_bytes(result.stdout)
+            else:
+                shutil.copyfile(source, target)
             os.chmod(target, mode)
             records.append(
                 {

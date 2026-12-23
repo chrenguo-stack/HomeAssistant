@@ -54,7 +54,14 @@ jobs:
         run: |
           set -euo pipefail
           git cat-file -e "$PRODUCT_SOURCE_HEAD^{commit}"
-          git diff --exit-code "$PRODUCT_SOURCE_HEAD" --             tools/n3w_t1_broker_authenticated_readiness.py             tools/n3w_broker_certificate_lifecycle.py             infra/n3w-t1/systemd/n3wfc4-broker-certificate-lifecycle.timer             infra/n3w-t1/NetworkManager/dispatcher.d/90-n3wfc4-broker-ingress-guard
+          python tools/n3w_t1_clean_reference_r2a_package_builder.py --repo-root . \
+            --destination "$RUNNER_TEMP/r2a-package" --control-plane-head "$(git rev-parse HEAD)"
+          for path in tools/n3w_t1_broker_authenticated_readiness.py \
+                      tools/n3w_broker_certificate_lifecycle.py \
+                      infra/n3w-t1/systemd/n3wfc4-broker-certificate-lifecycle.timer \
+                      infra/n3w-t1/NetworkManager/dispatcher.d/90-n3wfc4-broker-ingress-guard; do
+            git --no-replace-objects show "$PRODUCT_SOURCE_HEAD:$path" | cmp - "$RUNNER_TEMP/r2a-package/$path"
+          done
 
       - name: Run R2A source tests
         run: |
@@ -68,17 +75,25 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
+      PRODUCT_SOURCE_HEAD: 24382caae4a1f5d459297f86e8d18f10a848ca64
       CONTROL_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
 
       - name: Build exact R2A control package
         run: |
           set -euo pipefail
           python tools/n3w_t1_clean_reference_r2a_package_builder.py             --repo-root .             --destination "$RUNNER_TEMP/r2a-package"             --control-plane-head "$CONTROL_HEAD"             | tee "$RUNNER_TEMP/build-report.json"
           grep -q '"status":"PASS"' "$RUNNER_TEMP/build-report.json"
+          for path in tools/n3w_t1_broker_authenticated_readiness.py \
+                      tools/n3w_broker_certificate_lifecycle.py \
+                      infra/n3w-t1/systemd/n3wfc4-broker-certificate-lifecycle.timer \
+                      infra/n3w-t1/NetworkManager/dispatcher.d/90-n3wfc4-broker-ingress-guard; do
+            git --no-replace-objects show "$PRODUCT_SOURCE_HEAD:$path" | cmp - "$RUNNER_TEMP/r2a-package/$path"
+          done
 
       - name: Independently validate package manifest
         run: |
