@@ -1,4 +1,5 @@
 from datetime import UTC, datetime
+from pathlib import Path
 
 from greenhouse_manager.runtime.n3w_canonical_ingress import N3wCanonicalIngressCoordinator
 from greenhouse_manager.runtime.n3w_path_lease_legacy import (
@@ -171,3 +172,75 @@ def test_initialization_imports_legacy_path_high_water_before_path_removal(tmp_p
     assert stale.status == "rejected"
     assert stale.code == "stale_sequence"
     assert advanced.status == "accepted"
+
+
+def test_kf194_trims_replay_seen_to_64_seq_window_and_on_startup(tmp_path: Path) -> None:
+    database = tmp_path / "replay.sqlite3"
+    with ReplayRegistry(database) as replay:
+        canonical = N3wCanonicalIngressCoordinator(
+            replay_registry=replay,
+            ingress_allowed=lambda _node_id: True,
+        )
+        for seq in range(1, 201):
+            decision = canonical.process(
+                node_id=NODE_ID,
+                boot_id=boot(10),
+                seq=seq,
+                source="direct",
+                now=NOW,
+            )
+            assert decision.status == "accepted"
+        count = replay._connection.execute(
+            "SELECT COUNT(*) FROM n3w_replay_seen WHERE node_id = ?", (NODE_ID,)
+        ).fetchone()[0]
+        assert count == 64
+        assert replay.audit()["status"] == "passed"
+
+    with ReplayRegistry(database) as replay:
+        canonical = N3wCanonicalIngressCoordinator(
+            replay_registry=replay,
+            ingress_allowed=lambda _node_id: True,
+        )
+        assert canonical.snapshot(NODE_ID).seq == 200
+        stale = canonical.process(
+            node_id=NODE_ID, boot_id=boot(10), seq=10, source="direct", now=NOW
+        )
+        assert stale.code == "stale_sequence"
+        dup = canonical.process(
+            node_id=NODE_ID, boot_id=boot(10), seq=200, source="direct", now=NOW
+        )
+        assert dup.status == "duplicate"
+        assert replay.audit()["status"] == "passed"
+
+    # Sparse/jumped sequences trim everything <= max_seq - 64.
+    sparse_db = tmp_path / "sparse.sqlite3"
+    with ReplayRegistry(sparse_db) as replay:
+        for seq in (1, 10, 50, 136, 137, 200):
+            replay.commit(node_id=NODE_ID, boot_id=boot(11), seq=seq)
+        canonical = N3wCanonicalIngressCoordinator(
+            replay_registry=replay,
+            ingress_allowed=lambda _node_id: True,
+        )
+        seqs = [
+            row[0]
+            for row in replay._connection.execute(
+                "SELECT seq FROM n3w_replay_seen WHERE node_id = ? ORDER BY seq",
+                (NODE_ID,),
+            ).fetchall()
+        ]
+        assert seqs == [137, 200]
+        assert replay.audit()["status"] == "passed"
+
+    # Legacy pre-existing DB with > 200 rows is trimmed automatically at startup.
+    legacy_db = tmp_path / "legacy.sqlite3"
+    with ReplayRegistry(legacy_db) as replay:
+        for seq in range(1, 251):
+            replay.commit(node_id=NODE_ID, boot_id=boot(12), seq=seq)
+        assert replay._connection.execute("SELECT COUNT(*) FROM n3w_replay_seen").fetchone()[0] == 250
+        canonical = N3wCanonicalIngressCoordinator(
+            replay_registry=replay,
+            ingress_allowed=lambda _node_id: True,
+        )
+        assert canonical.snapshot(NODE_ID).seq == 250
+        assert replay._connection.execute("SELECT COUNT(*) FROM n3w_replay_seen").fetchone()[0] == 64
+        assert replay.audit()["status"] == "passed"
