@@ -1144,6 +1144,16 @@ print(json.dumps({"status": "PASS"}))
             "explicit_provisioning_required": True,
             "production_service_start": False,
         }
+        factory = product_source / "ota-factory"
+        if factory.exists():
+            release["ota_factory"] = {
+                name: _sha256_file(factory / name)
+                for name in ("manifest.json", "recovery/recovery.pyz", "recovery/ha-ota-candidate.compose.yml")
+            }
+            policy = product_source / "ota-factory-policy.json"
+            if policy.exists():
+                os.chmod(policy, 0o600)
+                release["ota_policy_sha256"] = _sha256_file(policy)
         (production / "fresh-release.json").write_text(
             json.dumps(release, sort_keys=True, indent=2) + "\n",
             encoding="utf-8",

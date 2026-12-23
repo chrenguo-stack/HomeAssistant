@@ -25,6 +25,7 @@ F4_MUTATION_ACTIONS = (
     "F4_PERSISTENCE",
     "F4_CERT_AUDIT",
     "F4_CERT_TIMER",
+    "F4_OTA_ASSEMBLY",
 )
 F4_INTERNAL_ACTIONS = (
     *F4_MUTATION_ACTIONS,
@@ -295,10 +296,16 @@ class R2Orchestrator:
             }
             for action in F4_MUTATION_ACTIONS:
                 stage = action
-                _pass(
+                report = _pass(
                     self.adapter.f4_action(action, action_ids[action]),
                     action.casefold(),
                 )
+
+                if action == "F4_OTA_ASSEMBLY" and (
+                    report.get("ota_assembly_complete") is not True
+                    or report.get("pre_reboot_ready") is not True
+                ):
+                    raise ProductionV2R2Error("factory_ota_not_ready")
 
             stage = "REBOOT_CONTROL"
             _pass(

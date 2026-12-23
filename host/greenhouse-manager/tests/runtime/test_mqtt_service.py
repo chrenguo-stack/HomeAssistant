@@ -45,3 +45,29 @@ def test_subscribes_to_pairing_hello_only_when_enabled(
     assert "gh/v1/dev/ingress/gateway/+/+/frame" not in topics
     assert service.registration_registry is not None
     service.registration_registry.close()
+
+
+@patch("greenhouse_manager.runtime.mqtt_service.mqtt.Client")
+def test_pending_factory_withdraws_controls_and_never_queues(client_class, tmp_path, monkeypatch):
+    from greenhouse_manager.runtime import mqtt_service
+    from greenhouse_manager.runtime.service_identity_plan import T1_DISCOVERY
+    from greenhouse_manager.runtime.topics import t1_homeassistant_ota_control_topic
+
+    marker = tmp_path / "factory-pending"
+    monkeypatch.setattr(mqtt_service, "_FACTORY_PENDING", marker)
+    marker.touch()
+    service = ManagerMqttService(Settings(system_id="dev"))
+    service.ota_manager = Mock()
+    service.ha_update = Mock()
+    service._publish = Mock(return_value=True)
+    service._publish_ota_surface()
+    service._publish_ota_surface()
+    assert [c.args[0].topic for c in service._publish.call_args_list] == list(T1_DISCOVERY)
+    assert all(c.args[0].retain and c.args[0].payload == b"" for c in service._publish.call_args_list)
+    message = Mock(topic=t1_homeassistant_ota_control_topic("dev"), qos=1, retain=False)
+    assert service._on_ota_message(message)
+    service.ota_manager.handle_control.assert_not_called()
+    marker.unlink()
+    service.ha_update.messages.return_value = []
+    service._publish_ota_surface()
+    service.ota_manager.project.assert_called_once()

@@ -63,6 +63,7 @@ from .topics import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+_FACTORY_PENDING = Path("/run/n3w/t1-ota/factory-pending")
 _OTA_SELF_TEST_REQUEST = Path("/dev/shm/n3w-ota-monitoring-request.json")
 _OTA_SELF_TEST_MAX_AGE_NS = 12_000_000_000
 
@@ -172,6 +173,7 @@ class ManagerMqttService:
             enabled=settings.ha_discovery_enabled,
         )
         self.ota_manager = ota_manager
+        self._ota_discovery_withdrawn = False
         self.ha_update = (
             HomeAssistantUpdateSurface(
                 system_id=settings.system_id,
@@ -373,6 +375,15 @@ class ManagerMqttService:
     def _publish_ota_surface(self) -> None:
         if self.ota_manager is None or self.ha_update is None:
             return
+        if _FACTORY_PENDING.exists():
+            from .service_identity_plan import T1_DISCOVERY
+
+            if not self._ota_discovery_withdrawn:
+                self._ota_discovery_withdrawn = all(
+                    self._publish(PublishMessage(topic, b"")) for topic in T1_DISCOVERY
+                )
+            return
+        self._ota_discovery_withdrawn = False
         projection = self.ota_manager.project()
         url_path = Path(self.settings.n3w_t1_ota_manifest_path).expanduser().with_name(STATUS_URL_FILENAME)
         for outgoing in self.ha_update.messages(
@@ -547,11 +558,18 @@ class ManagerMqttService:
             if self.settings.n3l_ha_control_enabled:
                 topics.append(n3l_ha_control_subscription(self.settings.system_id))
         for topic in topics:
-            result, _mid = client.subscribe(topic, qos=1)
+            if topic == t1_homeassistant_ota_control_topic(self.settings.system_id):
+                # Preserve RETAIN even for live deliveries so the intent guard sees it.
+                result, _mid = client.subscribe(
+                    topic, options=mqtt.SubscribeOptions(qos=1, retainAsPublished=True)
+                )
+            else:
+                result, _mid = client.subscribe(topic, qos=1)
             if result != mqtt.MQTT_ERR_SUCCESS:
                 _LOGGER.error("MQTT subscribe failed topic=%s rc=%s", topic, result)
                 continue
             _LOGGER.info("Subscribed to %s", topic)
+        self._ota_discovery_withdrawn = False
         self._publish_ota_surface()
         self._publish_node_ota_surface()
         self._publish_n3l_diagnostics()
@@ -669,6 +687,9 @@ class ManagerMqttService:
             != t1_homeassistant_ota_control_topic(self.settings.system_id)
         ):
             return False
+        if _FACTORY_PENDING.exists():
+            _LOGGER.warning("Rejected OTA intent during factory verification")
+            return True
         if bool(getattr(message, "retain", False)):
             _LOGGER.warning(
                 "Rejected Home Assistant OTA intent reason=ota_intent_retained_rejected"
