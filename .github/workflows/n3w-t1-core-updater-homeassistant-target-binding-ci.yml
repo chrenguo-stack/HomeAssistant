@@ -95,7 +95,7 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE_HEAD"
           docker compose version
-          python -m pip install "pytest>=8,<9"
+          python -m pip install "pytest>=8,<9" "host/greenhouse-manager[pairing]"
           python -m py_compile \
             tools/n3w_t1_core_updater_v2.py \
             tools/n3w_t1_core_updater_release_contract.py \

@@ -796,8 +796,22 @@ def verify() -> dict[str, object]:
     module._runtime_image_acceptance(release, inspects)
     module._product_container_guard(release, inspects)
     module._broker_runtime_contract(inspects["broker"])
-    module._manager_runtime_contract(inspects["manager"])
-    module._homeassistant_runtime_contract(inspects["homeassistant"])
+    if "ota_factory" in release:
+        if transaction.get("ota_assembly_complete") is not True:
+            raise VerifyError("factory_ota_not_assembled")
+        module._manager_runtime_contract(inspects["manager"], ota=True)
+        module._homeassistant_runtime_contract(inspects["homeassistant"], ota=True)
+        module._run((
+            "docker", "exec", "--user", "999:999", inspects["manager"]["Id"],
+            "python3", "-I", "-B", "-c",
+            ("from greenhouse_manager.runtime.config import Settings\n"
+            "from greenhouse_manager.runtime.n3w_manager_runtime_wiring import build_t1_ota_manager\n"
+            "manager = build_t1_ota_manager(Settings.from_env())\n"
+            "manager.runtime_state_provider.get_homeassistant_ota_runtime_state()"),
+        ), timeout=20)
+    else:
+        module._manager_runtime_contract(inspects["manager"])
+        module._homeassistant_runtime_contract(inspects["homeassistant"])
     module._service_identity_runtime_binding(
         inspects["manager"],
         expected_system_id=str(verified["system_id"]),

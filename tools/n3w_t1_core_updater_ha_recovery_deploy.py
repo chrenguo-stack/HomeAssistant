@@ -418,8 +418,8 @@ def check_candidate_activation(
         raise UpdaterError("ha_recovery_candidate_install_incomplete")
     with store.lock():
         _require_idle(store)
-        for name, destination in DESTINATIONS.items():
-            if not _validate_path(root, root / destination, payload[name]):
+        for name, target in _installed_targets(root, payload).items():
+            if not _validate_path(root, target, payload[name]):
                 raise UpdaterError("ha_recovery_candidate_install_incomplete")
         socket = root / IPC_SOCKET.relative_to("/")
         metadata = socket.lstat()
@@ -501,8 +501,8 @@ def activate_candidate_runtime(
 
     with store.lock():
         _require_idle(store)
-        for name, destination in DESTINATIONS.items():
-            if not _validate_path(root, root / destination, payload[name]):
+        for name, target in _installed_targets(root, payload).items():
+            if not _validate_path(root, target, payload[name]):
                 raise UpdaterError("ha_recovery_candidate_install_incomplete")
         if runtime.candidate_manager_monitoring_self_test_available() is not True:
             raise UpdaterError("ha_recovery_candidate_manager_monitoring_self_test_required")
@@ -808,7 +808,7 @@ def install(package: Path, expected: str, *, root: Path = Path("/"), systemctl=_
     store = V2StateStore(root / STATE_ROOT_V2.relative_to("/"))
     with store.lock():
         _require_idle(store)
-        targets = {name: root / relative for name, relative in DESTINATIONS.items()}
+        targets = _installed_targets(root, payload)
         existing = {name: _validate_path(root, target, payload[name]) for name, target in targets.items()}
         created: list[Path] = []
         to_enable: list[str] = []
@@ -853,8 +853,254 @@ def install(package: Path, expected: str, *, root: Path = Path("/"), systemctl=_
     return {"schema": SCHEMA, "source_head": source_head, "installed": True, "units_started": False}
 
 
+FACTORY_SCHEMA = "gh.n3w-t1-factory-ota/1"
+FACTORY_ARCHIVES = {"recovery": "recovery.pyz", "launcher": "launcher.pyz"}
+
+
+def build_factory(repo: Path, source_head: str, destination: Path, manager_image_id: str) -> str:
+    if not re.fullmatch(r"sha256:[a-f0-9]{64}", manager_image_id):
+        raise UpdaterError("factory_manager_image_invalid")
+    destination.mkdir(mode=0o755)
+    binding = {"schema": FACTORY_SCHEMA, "source_head": source_head, "platform": "linux/arm64",
+               "manager_image_id": manager_image_id}
+    for role, builder in (("recovery", build), ("launcher", build_updater_bootstrap)):
+        folder = destination / role
+        binding[role] = builder(repo, source_head, folder)
+        (folder / ARCHIVE).rename(folder / FACTORY_ARCHIVES[role])
+    raw = canonical(binding) + b"\n"
+    (destination / MANIFEST).write_bytes(raw)
+    return sha256_bytes(raw)
+
+
+def _factory_inputs(package: Path, authority: Path, work: Path, machine: str):
+    from n3w_t1_core_updater_bootstrap import Slot, _unique_fields
+    from n3w_t1_core_updater_ha_ipc import read_local_release_input
+    from n3w_t1_core_updater_self_update import _updater_trust_key
+
+    def read(path, limit=16384, private=False):
+        return read_local_release_input(path, limit=limit, private=private)
+
+    policy = json.loads(read(authority, private=True), object_pairs_hook=_unique_fields)
+    raw = read(package / MANIFEST)
+    binding = json.loads(raw, object_pairs_hook=_unique_fields)
+    if (machine not in ("aarch64", "arm64") or binding["platform"] != "linux/arm64"
+            or binding["schema"] != FACTORY_SCHEMA or policy["schema"] != FACTORY_SCHEMA
+            or policy["manifest_sha256"] != sha256_bytes(raw)
+            or binding["source_head"] != policy["source_head"]
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", binding["manager_image_id"])
+            or {p.name for p in package.iterdir()} != {MANIFEST, *FACTORY_ARCHIVES}):
+        raise UpdaterError("factory_binding_invalid")
+    for role, filename in FACTORY_ARCHIVES.items():
+        folder = package / role
+        names = set(DESTINATIONS) if role == "recovery" else {ARCHIVE, *BOOTSTRAP_UNITS}
+        if {p.name for p in folder.iterdir()} != (names - {ARCHIVE}) | {filename, MANIFEST}:
+            raise UpdaterError("factory_inventory_invalid")
+        stage = work / role
+        stage.mkdir(mode=0o700)
+        for name in (*names, MANIFEST):
+            (stage / name).write_bytes(read(folder / (filename if name == ARCHIVE else name), 16 << 20))
+    head, payload = _verified_package(work / "recovery", binding["recovery"])
+    launcher = work / "launcher"
+    raw = (launcher / MANIFEST).read_bytes()
+    manifest = json.loads(raw, object_pairs_hook=_unique_fields)
+    files = {name: (launcher / name).read_bytes() for name in (ARCHIVE, *BOOTSTRAP_UNITS)}
+    if (head != binding["source_head"] or sha256_bytes(raw) != binding["launcher"]
+            or manifest != {"schema": BOOTSTRAP_INSTALL_SCHEMA, "source_head": head,
+                            "files": {k: sha256_bytes(v) for k, v in files.items()}}
+            or payload[ARCHIVE] == files[ARCHIVE]):
+        raise UpdaterError("factory_launcher_invalid")
+    slot = Slot.read({"version": policy["updater_version"], "pyz_sha256": sha256_bytes(payload[ARCHIVE])})
+    trust = {"updater-trust.json": policy["updater_trust"], "signed-releases/trust.json": policy["business_trust"]}
+    (work / "signed-releases").mkdir(mode=0o700)
+    for name, document in trust.items():
+        (work / name).write_bytes(canonical(document))
+        (work / name).chmod(0o600)
+    _updater_trust_key(work)
+    return binding, payload, files, manifest, slot, trust
+
+
+def _enroll_factory(root, payload, files, manifest, slot, trust):
+    from dataclasses import asdict
+
+    import n3w_t1_core_updater_bootstrap as boot
+    from n3w_t1_core_updater_self_update import _stage_trial_pyz, _updater_trust_key, _verify_bootstrap_enrollment
+
+    state = root / STATE_ROOT_V2.relative_to("/")
+    releases = root / boot.RELEASES_ROOT.relative_to("/")
+    store = V2StateStore(state)
+    targets = {root / DESTINATIONS[ARCHIVE]: files[ARCHIVE],
+               **{root / "etc/systemd/system" / name: files[name] for name in BOOTSTRAP_UNITS}}
+    _validate_path(root, state / ".factory-path-check", b"")
+    with store.lock():
+        if os.path.lexists(state / boot.ACTIVATION_RECORD):
+            store.require_idle_for_updater()
+            accepted, path = boot.read_accepted_slot(state, releases)
+            if not os.path.lexists(state / "updater-bootstrap.json"):
+                if accepted != slot or not all(_validate_path(root, p, v) for p, v in targets.items()):
+                    raise UpdaterError("factory_enrollment_incomplete")
+                fd = boot._private_directory(state)
+                try:
+                    if boot._read_activation(fd)["transaction"] is not None:
+                        raise UpdaterError("factory_enrollment_incomplete")
+                    boot._write_record(state, fd, "updater-bootstrap.json", manifest)
+                finally:
+                    os.close(fd)
+            _verify_bootstrap_enrollment(state, root)
+            _updater_trust_key(state)
+            if not (state / "signed-releases/trust.json").is_file():
+                raise UpdaterError("factory_business_trust_missing")
+            return path
+        store.require_idle_for_updater()
+        installed = {"schema": boot.INSTALLED_SCHEMA, "updater_version": slot.version,
+                     "updater_pyz_sha256": slot.pyz_sha256, "highest_accepted_version": slot.version}
+        records = {**trust, boot.INSTALLED_RECORD: installed}
+        for name, document in records.items():
+            path = state / name
+            if path.parent.is_symlink():
+                raise UpdaterError("factory_state_path_invalid")
+            if os.path.lexists(path):
+                with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+                    entry = os.fstat(stream.fileno())
+                    if (not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1 or entry.st_uid != os.geteuid()
+                            or stat.S_IMODE(entry.st_mode) != 0o600 or entry.st_size > 16384
+                            or json.load(stream, object_pairs_hook=boot._unique_fields) != document):
+                        raise UpdaterError("factory_state_conflict")
+        for name, destination in DESTINATIONS.items():
+            if name != ARCHIVE:
+                _validate_path(root, root / destination, payload[name])
+        existing = {path: _validate_path(root, path, data) for path, data in targets.items()}
+        _validate_path(root, releases / slot.version / ARCHIVE, payload[ARCHIVE])
+        releases.mkdir(mode=0o755, parents=True, exist_ok=True)
+        _stage_trial_pyz(releases, slot.version, payload[ARCHIVE])
+        for path, data in targets.items():
+            if not existing[path]:
+                _publish(path, data, [])
+        for name, document in records.items():
+            path = state / name
+            path.parent.mkdir(mode=0o700, exist_ok=True)
+            fd = boot._private_directory(path.parent)
+            try:
+                if not os.path.lexists(path):
+                    boot._write_record(path.parent, fd, path.name, document)
+            finally:
+                os.close(fd)
+        _updater_trust_key(state)
+        fd = boot._private_directory(state)
+        try:
+            boot._write_record(state, fd, boot.ACTIVATION_RECORD, {
+                "schema": boot.ACTIVATION_SCHEMA, "phase": "COMMITTED",
+                "accepted": asdict(slot), "transaction": None,
+            })
+            boot._write_record(state, fd, "updater-bootstrap.json", manifest)
+            _verify_bootstrap_enrollment(state, root)
+        finally:
+            os.close(fd)
+        return boot.read_accepted_slot(state, releases)[1]
+
+
+def _installed_targets(root, payload):
+    """A registered launcher is never the ordinary recovery installation target."""
+    import n3w_t1_core_updater_bootstrap as boot
+    from n3w_t1_core_updater_self_update import _verify_bootstrap_enrollment
+
+    state = root / STATE_ROOT_V2.relative_to("/")
+    targets = {name: root / relative for name, relative in DESTINATIONS.items()}
+    if os.path.lexists(state / boot.ACTIVATION_RECORD):
+        _verify_bootstrap_enrollment(state, root)
+        accepted, path = boot.read_accepted_slot(state, root / boot.RELEASES_ROOT.relative_to("/"))
+        if accepted.pyz_sha256 != sha256_bytes(payload[ARCHIVE]):
+            raise UpdaterError("factory_accepted_version_differs")
+        targets[ARCHIVE] = path
+    return targets
+
+
+def _sync_factory_roles(image: str, system_id: str) -> None:
+    broker_host = os.environ.get("GH_BROKER_TLS_HOST")
+    command = (
+        "/usr/bin/docker", "run", "--rm", "--pull=never", "--network=host",
+        *(["--env", f"GH_BROKER_TLS_HOST={broker_host}"] if broker_host else []),
+        "--add-host=armbian:127.0.0.1", "--read-only", "--cap-drop=ALL", "--user=0:0",
+        "--security-opt=no-new-privileges",
+        "--mount=type=bind,src=/opt/greenhouse-secrets/broker/dynsec-admin-password,dst=/run/admin,readonly",
+        "--mount=type=bind,src=/etc/n3wfc4/tls/ca.pem,dst=/run/ca.pem,readonly",
+        "--entrypoint=python", image, "-I", "-c",
+        ("import sys; from greenhouse_manager.bootstrap.fresh_broker import sync_factory_roles; "
+         "sync_factory_roles(sys.argv[1])"), system_id,
+    )
+    completed = subprocess.run(command, check=False, timeout=120)
+    if completed.returncode != 0:
+        raise UpdaterError("factory_role_sync_failed")
+
+
+def install_factory(package, authority, *, root=Path("/"), systemctl=_systemctl, runtime=None,
+                    machine=None, render=_render_candidate_compose, sync_roles=_sync_factory_roles):
+    import n3w_t1_core_updater_bootstrap as boot
+
+    runtime = runtime or LocalHaPredecessorRuntime()
+    with boot.registered_maintenance_idle(root), tempfile.TemporaryDirectory(prefix="t1-factory-") as temp:
+        work = Path(temp)
+        binding, payload, files, manifest, slot, trust = _factory_inputs(
+            package, authority, work, machine or os.uname().machine,
+        )
+        active = root / COMPOSE.relative_to("/")
+        config = render(active)["services"]["manager"]["environment"]
+        system_id = config["GH_SYSTEM_ID"]
+        enabled = config.get("GH_N3W_T1_OTA_ENABLED") == "true"
+        registered = os.path.lexists(root / boot.STATE_ROOT.relative_to("/") / boot.ACTIVATION_RECORD)
+        manager = runtime._runtime("manager")
+        if (not re.fullmatch(r"[A-Za-z0-9_-]{3,64}", system_id)
+                or (enabled and not registered)
+                or (not enabled and manager["image_id"] != binding["manager_image_id"])):
+            raise UpdaterError("factory_manager_binding_invalid")
+        _enroll_factory(root, payload, files, manifest, slot, trust)
+        recovery = work / "recovery"
+        digest = binding["recovery"]
+        if not enabled:
+            install(recovery, digest, root=root, systemctl=systemctl)
+        for unit in (*PERSISTENT_UNITS, *BOOTSTRAP_UNITS):
+            if systemctl("is-enabled", unit, check=False) == "disabled":
+                systemctl("enable", unit)
+            if systemctl("is-enabled", unit) != "enabled":
+                raise UpdaterError("factory_unit_unverified")
+        systemctl("start", IPC_SOCKET_UNIT, RECOVERY_TIMER, BOOTSTRAP_UNITS[1])
+        boot.HostRuntime._run(
+            (sys.executable, "-I", str(root / DESTINATIONS[ARCHIVE]), "--probe-updater-ipc"),
+            timeout=5, user=MANAGER_PEER_UID, group=MANAGER_PEER_UID, extra_groups=(),
+        )
+
+        def verify():
+            if enabled:
+                observed = render(active)["services"]
+                version = ha_image_version(runtime._runtime("homeassistant")["image_ref"])
+                if (not version or any(config.get(k) != v for k, v in _candidate_settings(version).items())
+                        or observed["homeassistant"]["environment"].get("GH_SYSTEM_ID") != system_id):
+                    raise UpdaterError("factory_environment_drift")
+                _matching_read_only_bind(observed["homeassistant"]["volumes"],
+                                         f"/{DESTINATIONS[MONITORING_CONFIG]}", HA_CONFIG_TARGET,
+                                         "factory_monitoring_config_invalid")
+                for service, target in (("manager", str(IPC_SOCKET.parent)), ("homeassistant", MONITORING_TARGET)):
+                    _matching_read_only_bind(observed[service]["volumes"], (
+                        str(IPC_SOCKET.parent) if service == "manager" else str(MONITORING_DESTINATION)
+                    ), target, "factory_mount_invalid")
+                proof = runtime.acceptance_observer().run_monitoring_self_test()
+                if proof.verdict != "PASS" or not proof.sha256 or not SHA256.fullmatch(proof.sha256):
+                    raise UpdaterError("factory_monitoring_failed")
+                return {"status": "REGISTERED_RUNTIME_VERIFIED", "source_head": binding["source_head"]}
+            return activate_candidate_runtime(recovery, digest, root=root, systemctl=systemctl,
+                                              runtime=runtime, render=render)
+
+        sync_roles(binding["manager_image_id"], system_id)
+        return verify()
+
+
 def bundle_main() -> int:
     action = sys.argv[1:2]
+    if action == ["factory-install"]:
+        if len(sys.argv) != 2 or os.geteuid() != 0:
+            raise UpdaterError("factory_install_requires_root")
+        print(json.dumps(install_factory(Path(sys.argv[0]).resolve().parents[1],
+                                         Path(sys.argv[0]).resolve().parents[2] / "ota-factory-policy.json")))
+        return 0
     if action in (["check-updater-release"], ["arm-updater-trial"]):
         from n3w_t1_core_updater_bootstrap import ACTIVATION_RECORD, RELEASES_ROOT, BootstrapError, read_accepted_slot
         from n3w_t1_core_updater_self_update import arm_local_updater_trial, check_updater_release
@@ -928,7 +1174,35 @@ def main() -> int:
     parser.add_argument("--source-head", required=True)
     parser.add_argument("--destination", required=True, type=Path)
     parser.add_argument("--updater-bootstrap", action="store_true", help="build the separate bootstrap artifact")
+    parser.add_argument("--factory-manager-image-id")
     args = parser.parse_args()
+    if args.factory_manager_image_id:
+        if args.updater_bootstrap:
+            parser.error("factory already includes the bootstrap")
+        digest = build_factory(Path(__file__).resolve().parents[1], args.source_head, args.destination,
+                               args.factory_manager_image_id)
+        print(digest)
+        public = os.environ.get("N3W_T1_FACTORY_PUBLIC_POLICY")
+        if public:
+            policy = json.loads(public)
+            if (set(policy) != {"updater_version", "updater_trust", "business_trust"}
+                    or set(policy["updater_trust"]) != {"schema", "public_key_der_base64"}
+                    or set(policy["business_trust"]) != {
+                        "schema", "public_key_der_base64", "base_url", "minimum_index_sequence"
+                    }):
+                raise UpdaterError("factory_public_policy_invalid")
+            policy.update(schema=FACTORY_SCHEMA, source_head=args.source_head, manifest_sha256=digest)
+            path = args.destination.parent / "ota-factory-policy.json"
+            with tempfile.TemporaryDirectory() as tmp:
+                candidate = Path(tmp) / "policy"
+                candidate.write_bytes(canonical(policy))
+                candidate.chmod(0o600)
+                _factory_inputs(args.destination.resolve(), candidate, Path(tmp), "aarch64")
+                with path.open("xb") as output:
+                    output.write(candidate.read_bytes())
+        else:
+            print("REVIEW_ONLY: missing factory public policy, activation unavailable", file=sys.stderr)
+        return 0
     build_package = build_updater_bootstrap if args.updater_bootstrap else build
     print(build_package(Path(__file__).resolve().parents[1], args.source_head, args.destination))
     return 0
