@@ -173,11 +173,27 @@ jobs:
           retention-days: 30
 
       - name: Re-download the Manager OTA verification files
-        uses: actions/download-artifact@v4
-        with:
-          artifact-ids: ${{ steps.upload-manager-ota.outputs.artifact-id }}
-          path: ${{ runner.temp }}/r6-manager-ota-redownload
-          merge-multiple: true
+        timeout-minutes: 4
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ steps.upload-manager-ota.outputs.artifact-id }}
+          ZIP_SHA256: ${{ steps.upload-manager-ota.outputs.artifact-digest }}
+        run: |
+          set -euo pipefail
+          [[ "$ARTIFACT_ID" =~ ^[0-9]+$ && "$ZIP_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          zip="$RUNNER_TEMP/manager-ota.zip"
+          for delay in 1 2 4 8 16 0; do
+            if timeout 90s gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" > "$zip" 2>"$zip.err"; then
+              break
+            fi
+            if [ "$delay" = 0 ] || ! grep -q 'HTTP 404' "$zip.err"; then
+              echo "Manager artifact download unavailable" >&2
+              exit 1
+            fi
+            sleep "$delay"
+          done
+          printf '%s  %s\n' "$ZIP_SHA256" "$zip" | sha256sum --strict --check
+          python -m zipfile -e "$zip" "$RUNNER_TEMP/r6-manager-ota-redownload"
 
       - name: Verify the downloaded Manager OTA files
         working-directory: ${{ runner.temp }}/r6-manager-ota-redownload
