@@ -148,15 +148,20 @@ def test_kf192_inflight_accepted_callback_cannot_republish_after_retirement(
     from greenhouse_manager.runtime.mqtt_service import PublishMessage
     from greenhouse_manager.runtime.n3w_multi_ingress_router import MultiIngressResult
     from greenhouse_manager.runtime.n3w_simplified_isolated_mqtt_service import (
-        N3wSimplifiedIsolatedManagerMqttService,
+        N3wSimplifiedIsolatedMqttService,
     )
 
     database, retirement_id = retired_database(tmp_path)
-    service = object.__new__(N3wSimplifiedIsolatedManagerMqttService)
+    service = object.__new__(N3wSimplifiedIsolatedMqttService)
     service.settings = Settings(system_id="greenhouse", pairing_db_path=str(database))
     service._lifecycle_lock = threading.RLock()
     service._node_publish_locks = {}
     service.registration_registry = RegistrationRegistry(database)
+    service.registration_registry.mark_credentials_revoked(
+        retirement_id,
+        evidence="test_revocation",
+        now=NOW,
+    )
     service.discovery = Mock()
     service.discovery.retirement_messages.return_value = (
         PublishMessage(f"homeassistant/device/{NODE_ID}/config", b"", qos=1, retain=True),

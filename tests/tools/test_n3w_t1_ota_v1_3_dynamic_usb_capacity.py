@@ -973,9 +973,14 @@ def test_u1_prepare_with_sub_14gib_usb_still_fails_closed_at_u1_media_qualificat
 
 
 def test_kf198_capacity_event_completes_32nd_and_rejects_33rd() -> None:
-    from n3w_t1_core_updater_ha_usb_state import record_usb_capacity_event
-
-    tx = _transaction()
+    tx = new_transaction(
+        current_image_ref="local/n3w-homeassistant:2026.10.0-test",
+        current_image_identity={"test": "predecessor"},
+        target_manifest_identity={"release_identity": "homeassistant-test"},
+        target_image_ref="local/n3w-homeassistant:2026.10.4-test",
+        target_archive_sha256="a" * 64,
+        target_archive_size=100,
+    )
     for _ in range(31):
         tx = record_usb_capacity_event(
             tx,
