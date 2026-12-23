@@ -3492,3 +3492,63 @@ def test_prepared_authorization_history_repair_rejects_non_null_history(
             "f" * 64,
             "1" * 40,
         )
+
+
+def test_factory_ota_requires_independent_authority_and_verifies_retry(tmp_path, monkeypatch):
+    tool = load_tool()
+    package = tmp_path / "ota-factory"
+    (package / "recovery").mkdir(parents=True)
+    files = ("manifest.json", "recovery/recovery.pyz", "recovery/ha-ota-candidate.compose.yml")
+    for name in files:
+        (package / name).write_bytes(name.encode())
+    state = verified(tool)
+    state["ota_factory"] = {name: tool._sha256_file(package / name) for name in files}
+    policy = tmp_path / "ota-factory-policy.json"
+    policy.write_text(json.dumps({"source_head": state["release_id"]}))
+    active = tmp_path / "docker-compose.yml"
+    active.write_bytes(b"base")
+    tx = {"stage": "PERSISTENCE_ENABLED", "certificate_timer_enabled": True, "persistence_enabled": True,
+          "pre_reboot_ready": False, "installed_files": {str(active): tool._file_binding(active)},
+          "certificate_timer_authorization_id": "N3W_T1_F4_CERT"}
+    monkeypatch.setattr(tool, "PRODUCT_ROOT", tmp_path)
+    monkeypatch.setattr(tool, "COMPOSE_TARGET", active)
+    monkeypatch.setattr(tool, "_exclusive_f4", lambda: nullcontext())
+    monkeypatch.setattr(tool, "_provision_verify", lambda: state)
+    monkeypatch.setattr(tool, "_validate_transaction_binding", lambda _: tx)
+    monkeypatch.setattr(tool, "_validate_factory_binding", lambda _: None)
+    monkeypatch.setattr(tool, "_validate_runtime_acceptance_binding", lambda _: None)
+    monkeypatch.setattr(tool, "_read_release", lambda: {"ota_policy_sha256": tool._sha256_file(policy)})
+    monkeypatch.setattr(tool, "_read_json_file", lambda path, **kw: json.loads(path.read_text()))
+    monkeypatch.setattr(tool, "_advance_transaction", lambda stage, **fields: tx.update(fields))
+
+    def check(document):
+        assert document["installed_files"][str(active)] == tool._file_binding(active)
+
+    def run(argv, **kwargs):
+        assert argv[-1] == "factory-install"
+        active.write_bytes(files[-1].encode())
+        if len(tx["ota_authorizations"]) == 1:
+            raise tool.F4Error("lost_reply")
+        return json.dumps({"status": "REGISTERED_RUNTIME_VERIFIED", "source_head": state["release_id"]})
+
+    monkeypatch.setattr(tool, "_verify_installed_material", check)
+    monkeypatch.setattr(tool, "_run", run)
+    original_stat = Path.stat
+
+    def stat(path, **kwargs):
+        result = original_stat(path, **kwargs)
+        if path in (package / files[0], package / files[1]):
+            values = list(result)
+            values[4] = 0
+            return os.stat_result(values)
+        return result
+
+    monkeypatch.setattr(Path, "stat", stat)
+    with pytest.raises(tool.F4Error, match="not_distinct"):
+        tool._assemble_ota("N3W_T1_F4_CERT")
+    with pytest.raises(tool.F4Error, match="lost_reply"):
+        tool._assemble_ota("N3W_T1_F4_OTA_1")
+    assert not tx["pre_reboot_ready"]
+    with pytest.raises(tool.F4Error, match="replay"):
+        tool._assemble_ota("N3W_T1_F4_OTA_1")
+    assert tool._assemble_ota("N3W_T1_F4_OTA_2")["pre_reboot_ready"]

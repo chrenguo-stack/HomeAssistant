@@ -1148,7 +1148,7 @@ print(json.dumps({"status": "PASS"}))
         if factory.exists():
             release["ota_factory"] = {
                 name: _sha256_file(factory / name)
-                for name in ("manifest.json", "recovery/recovery.pyz")
+                for name in ("manifest.json", "recovery/recovery.pyz", "recovery/ha-ota-candidate.compose.yml")
             }
             policy = product_source / "ota-factory-policy.json"
             if policy.exists():

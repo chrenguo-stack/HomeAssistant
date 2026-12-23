@@ -901,3 +901,102 @@ def test_factory_enrollment_retry_and_watermark(factory, tmp_path, monkeypatch, 
     with pytest.raises(FileNotFoundError):
         deploy._enroll_factory(root, *inputs)
     assert not accepted.exists()
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_empty_factory_composes_and_retries_with_real_manager(factory, monkeypatch, failure):
+    if not shutil.which("docker"):
+        pytest.skip("Docker Compose unavailable")
+    import n3w_t1_core_updater_bootstrap as boot
+    from greenhouse_manager.runtime import config
+    from greenhouse_manager.runtime.n3w_manager_runtime_wiring import build_t1_ota_manager
+
+    folder, policy, root, image = factory
+    active = root / deploy.COMPOSE.relative_to("/")
+    active.parent.mkdir(parents=True)
+    base = (REPO / deploy.BASE_COMPOSE).read_bytes()
+    active.write_bytes(base)
+    config_path = root / deploy.ACTIVE_HA_CONFIG.removeprefix("/")
+    config_path.parent.mkdir(parents=True)
+    config_path.write_bytes((REPO / deploy.BASE_HA_CONFIG).read_bytes())
+    config_path.chmod(0o644)
+    ref = "local/n3w-homeassistant:2026.10.0-01234567"
+    env_path = root / deploy.COMPOSE_ENV.relative_to("/")
+    env_path.write_text(
+        f"GH_HOMEASSISTANT_IMAGE={ref}\nGH_MANAGER_IMAGE=local/greenhouse-manager:fixture\n"
+        "GH_SYSTEM_ID=fixture\nGH_BROKER_IMAGE=local/n3w-mosquitto:fixture\n"
+        "GH_MQTT_USERNAME=fixture\nGH_MQTT_CLIENT_ID=fixture\nGH_N3W_PAIRING_MANAGER_ID=fixture\n"
+        "GH_N3W_PROVISIONING_USERNAME=fixture\nGH_N3W_PROVISIONING_CLIENT_ID=fixture\n"
+    )
+    original_env = env_path.read_bytes()
+
+    def render(path, *, predecessor_version=None):
+        env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"]}
+        if predecessor_version:
+            env["GH_N3W_T1_OTA_INSTALLED_VERSION"] = predecessor_version
+        return json.loads(subprocess.check_output((
+            "docker", "compose", "--env-file", str(env_path), "--profile", "*", "-f", str(path),
+            "config", "--format", "json",
+        ), env=env))
+
+    units = Systemd(root)
+    sock = root / IPC_SOCKET.relative_to("/")
+    sock.parent.mkdir(parents=True)
+    sock.parent.chmod(0o755)
+    sock.touch()
+    lstat = Path.lstat
+    monkeypatch.setattr(Path, "lstat", lambda p: SimpleNamespace(
+        st_mode=stat.S_IFSOCK | 0o660, st_uid=os.geteuid(), st_gid=deploy.MANAGER_PEER_UID,
+    ) if p == sock else lstat(p))
+    events = []
+
+    def systemctl(*args, **kwargs):
+        if args[0] == "enable":
+            units.enabled.add(args[1])
+        elif args[0] == "show":
+            return "listening"
+        elif args[0] != "start":
+            return units(*args, **kwargs)
+
+    def probe(argv, **kwargs):
+        assert argv[-1] == "--probe-updater-ipc" and kwargs["user"] == kwargs["group"] == 999
+        assert kwargs["extra_groups"] == ()
+        events.append("probe")
+
+    def sync(expected, system_id, verify):
+        assert expected == image and system_id == "fixture" and events[-1] == "probe"
+        events.append("sync")
+        return verify()
+
+    monkeypatch.setattr(boot.HostRuntime, "_run", staticmethod(probe))
+    monkeypatch.setattr(config, "_read_private_secret", lambda *args, **kwargs: "fixture")
+    binding = {"images": {name: {"reference": spec["image"]}
+                          for name, spec in render(active)["services"].items()}}
+    proof = SimpleNamespace(verdict="FAIL" if failure else "PASS", sha256="a" * 64)
+    runtime = SimpleNamespace(
+        _runtime=lambda name: {"image_ref": ref, "image_id": image},
+        image_binding_modes_v2=lambda: {"homeassistant": "dynamic"},
+        capture_start_binding=lambda doc: binding,
+        candidate_manager_monitoring_self_test_available=lambda: True,
+        stop_services=lambda: events.append("stop"),
+        start_services=lambda **opts: events.append("start"),
+        _replace_product_file=lambda path, data, **opts: path.write_bytes(data),
+        acceptance_observer=lambda: SimpleNamespace(run_monitoring_self_test=lambda: proof),
+    )
+
+    def install():
+        return deploy.install_factory(folder, policy, root=root, machine="arm64", runtime=runtime,
+                                      systemctl=systemctl, render=render, sync_roles=sync)
+
+    if failure:
+        with pytest.raises(UpdaterError, match="monitoring_self_test_failed"):
+            install()
+        assert active.read_bytes() == base and env_path.read_bytes() == original_env
+        proof.verdict = "PASS"
+    assert install()["status"] == "CANDIDATE_RUNTIME_ACTIVATED"
+    assert install()["status"] == "REGISTERED_RUNTIME_VERIFIED"
+    assert events[-2:] == ["probe", "sync"]
+    with monkeypatch.context() as patch:
+        for key, value in render(active)["services"]["manager"]["environment"].items():
+            patch.setenv(key, value)
+        assert build_t1_ota_manager(config.Settings.from_env()) is not None

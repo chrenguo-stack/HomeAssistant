@@ -4820,7 +4820,15 @@ def _assemble_ota(authorization_id: str) -> dict[str, object]:
                 or tx.get("persistence_enabled") is not True or tx.get("pre_reboot_ready") is not False
                 or not isinstance(verified.get("ota_factory"), dict)):
             raise F4Error("factory_ota_stage_invalid")
-        _verify_installed_material(tx)
+        # Retry only the exact preflighted Compose after a lost success reply.
+        installed = dict(tx["installed_files"])
+        if tx.get("ota_authorizations"):
+            observed = _file_binding(COMPOSE_TARGET)
+            candidate = verified["ota_factory"].get("recovery/ha-ota-candidate.compose.yml")
+            if observed["sha256"] == candidate:
+                installed[str(COMPOSE_TARGET)] = {**installed[str(COMPOSE_TARGET)],
+                                                  "sha256": candidate, "size": observed["size"]}
+        _verify_installed_material({**tx, "installed_files": installed})
         _validate_successor_authorization(
             tx, authorization_id, claimed_field="ota_assembly_complete",
             invalid_code="factory_ota_authorization_invalid", replay_code="factory_ota_replay",
@@ -4831,7 +4839,7 @@ def _assemble_ota(authorization_id: str) -> dict[str, object]:
         package = PRODUCT_ROOT / "ota-factory"
         release = _read_release()
         policy = PRODUCT_ROOT / "ota-factory-policy.json"
-        if (release.get("ota_policy_sha256") != _sha256_file(policy)
+        if (not policy.is_file() or release.get("ota_policy_sha256") != _sha256_file(policy)
                 or _read_json_file(policy, mode=0o600).get("source_head") != verified["release_id"]):
             raise F4Error("factory_ota_policy_invalid")
         for name in ("manifest.json", "recovery/recovery.pyz"):
@@ -4846,8 +4854,11 @@ def _assemble_ota(authorization_id: str) -> dict[str, object]:
         if (result.get("source_head") != verified["release_id"]
                 or result.get("status") not in {"CANDIDATE_RUNTIME_ACTIVATED", "REGISTERED_RUNTIME_VERIFIED"}):
             raise F4Error("factory_ota_readback_failed")
-        installed = dict(tx["installed_files"])
-        installed[str(COMPOSE_TARGET)] = _file_binding(COMPOSE_TARGET)
+        updated = _file_binding(COMPOSE_TARGET)
+        if updated["sha256"] != verified["ota_factory"].get("recovery/ha-ota-candidate.compose.yml"):
+            raise F4Error("factory_ota_compose_drift")
+        installed[str(COMPOSE_TARGET)] = updated
+        _verify_installed_material({**tx, "installed_files": installed})
         _advance_transaction("PERSISTENCE_ENABLED", installed_files=installed,
                              ota_assembly_complete=True, pre_reboot_ready=True)
         return {"status": "PASS", "state": "PRE_REBOOT_READY", "pre_reboot_ready": True,

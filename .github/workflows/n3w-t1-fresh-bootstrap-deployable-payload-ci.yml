@@ -592,6 +592,19 @@ jobs:
               text=True,
               env=env,
           )
+          sys.path.insert(0, "tools")
+          import n3w_t1_core_updater_ha_recovery_deploy as ota
+          version = ota.ha_image_version(env["GH_HOMEASSISTANT_IMAGE"])
+          if not version:
+              raise RuntimeError("factory_ha_version_unknown")
+          factory = payload / "runtime-source/opt/HomeAssistant/ota-factory"
+          candidate = subprocess.check_output(
+              ["docker", "compose", "--profile", "*", "-f", str(factory / "recovery" / ota.CANDIDATE_COMPOSE),
+               "config", "--format", "json"],
+              env={**env, "GH_N3W_T1_OTA_INSTALLED_VERSION": version},
+          )
+          ota._verify_candidate_delta(json.loads(rendered), json.loads(candidate), version)
+          print("FRESH_OTA_COMPOSE_DELTA=PASS")
           compose_json = payload / "fresh-compose.json"
           compose_json.write_text(rendered, encoding="utf-8")
           subprocess.run(

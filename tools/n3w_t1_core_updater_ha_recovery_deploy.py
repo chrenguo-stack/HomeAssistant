@@ -949,7 +949,7 @@ def _enroll_factory(root, payload, files, manifest, slot, trust):
             _updater_trust_key(state)
             if not (state / "signed-releases/trust.json").is_file():
                 raise UpdaterError("factory_business_trust_missing")
-            return boot.read_accepted_slot(state, releases)[1]
+            return path
         store.require_idle_for_updater()
         installed = {"schema": boot.INSTALLED_SCHEMA, "updater_version": slot.version,
                      "updater_pyz_sha256": slot.pyz_sha256, "highest_accepted_version": slot.version}
@@ -1024,8 +1024,8 @@ def _sync_factory_roles(image, system_id, verify):
         "--mount=type=bind,src=/opt/greenhouse-secrets/broker/dynsec-admin-password,dst=/run/admin,readonly",
         "--mount=type=bind,src=/etc/n3wfc4/tls/ca.pem,dst=/run/ca.pem,readonly",
         "--entrypoint=python", image, "-I", "-c",
-        "import sys; from greenhouse_manager.bootstrap.fresh_broker import verify_factory_roles; "
-        "verify_factory_roles(sys.argv[1])", system_id,
+        ("import sys; from greenhouse_manager.bootstrap.fresh_broker import verify_factory_roles; "
+         "verify_factory_roles(sys.argv[1])"), system_id,
     )
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
         try:
@@ -1052,7 +1052,7 @@ def install_factory(package, authority, *, root=Path("/"), systemctl=_systemctl,
     import n3w_t1_core_updater_bootstrap as boot
 
     runtime = runtime or LocalHaPredecessorRuntime()
-    with tempfile.TemporaryDirectory(prefix="t1-factory-") as temp:
+    with boot.registered_maintenance_idle(root), tempfile.TemporaryDirectory(prefix="t1-factory-") as temp:
         work = Path(temp)
         binding, payload, files, manifest, slot, trust = _factory_inputs(
             package, authority, work, machine or os.uname().machine,
@@ -1060,13 +1060,17 @@ def install_factory(package, authority, *, root=Path("/"), systemctl=_systemctl,
         active = root / COMPOSE.relative_to("/")
         config = render(active)["services"]["manager"]["environment"]
         system_id = config["GH_SYSTEM_ID"]
+        enabled = config.get("GH_N3W_T1_OTA_ENABLED") == "true"
+        registered = os.path.lexists(root / boot.STATE_ROOT.relative_to("/") / boot.ACTIVATION_RECORD)
+        manager = runtime._runtime("manager")
         if (not re.fullmatch(r"[A-Za-z0-9_-]{3,64}", system_id)
-                or runtime._runtime("manager")["image_id"] != binding["manager_image_id"]):
+                or (enabled and not registered)
+                or (not enabled and manager["image_id"] != binding["manager_image_id"])):
+
             raise UpdaterError("factory_manager_binding_invalid")
         _enroll_factory(root, payload, files, manifest, slot, trust)
         recovery = work / "recovery"
         digest = binding["recovery"]
-        enabled = config.get("GH_N3W_T1_OTA_ENABLED") == "true"
         if not enabled:
             install(recovery, digest, root=root, systemctl=systemctl)
         for unit in (*PERSISTENT_UNITS, *BOOTSTRAP_UNITS):
@@ -1083,6 +1087,13 @@ def install_factory(package, authority, *, root=Path("/"), systemctl=_systemctl,
         def verify():
             if enabled:
                 observed = render(active)["services"]
+                version = ha_image_version(runtime._runtime("homeassistant")["image_ref"])
+                if (not version or any(config.get(k) != v for k, v in _candidate_settings(version).items())
+                        or observed["homeassistant"]["environment"].get("GH_SYSTEM_ID") != system_id):
+                    raise UpdaterError("factory_environment_drift")
+                _matching_read_only_bind(observed["homeassistant"]["volumes"],
+                                         f"/{DESTINATIONS[MONITORING_CONFIG]}", HA_CONFIG_TARGET,
+                                         "factory_monitoring_config_invalid")
                 for service, target in (("manager", str(IPC_SOCKET.parent)), ("homeassistant", MONITORING_TARGET)):
                     _matching_read_only_bind(observed[service]["volumes"], (
                         str(IPC_SOCKET.parent) if service == "manager" else str(MONITORING_DESTINATION)
