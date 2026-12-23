@@ -547,7 +547,13 @@ class ManagerMqttService:
             if self.settings.n3l_ha_control_enabled:
                 topics.append(n3l_ha_control_subscription(self.settings.system_id))
         for topic in topics:
-            result, _mid = client.subscribe(topic, qos=1)
+            if topic == t1_homeassistant_ota_control_topic(self.settings.system_id):
+                # Preserve RETAIN even for live deliveries so the intent guard sees it.
+                result, _mid = client.subscribe(
+                    topic, options=mqtt.SubscribeOptions(qos=1, retainAsPublished=True)
+                )
+            else:
+                result, _mid = client.subscribe(topic, qos=1)
             if result != mqtt.MQTT_ERR_SUCCESS:
                 _LOGGER.error("MQTT subscribe failed topic=%s rc=%s", topic, result)
                 continue
