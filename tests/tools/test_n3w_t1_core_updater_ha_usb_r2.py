@@ -3622,3 +3622,80 @@ def test_install_lookup_rejects_request_replaced_before_lock(monkeypatch, change
 
     with pytest.raises(UpdaterV2Error, match="ha_usb_install_worker_not_admitted"):
         runtime.install_requested(store)
+
+
+@pytest.mark.parametrize("fault", ["none", "guard", "condition", "readiness", "auth", "maintenance", "operator", "cert"])
+def test_network_recovery_waits_for_full_health_and_respects_cancel(tmp_path, monkeypatch, fault):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    import n3w_t1_core_updater_bootstrap as boot
+    import n3w_t1_core_updater_ha_recovery_startup as recovery
+    from n3w_t1_core_updater_v2_state import V2StateStore
+
+    marker = tmp_path / "pending"
+    monkeypatch.setattr(recovery, "NETWORK_PENDING", marker)
+    monkeypatch.setattr(recovery, "NETWORK_LOCK", tmp_path / "lock")
+    monkeypatch.setattr(boot, "registered_maintenance_idle", lambda root: nullcontext())
+    store = V2StateStore(tmp_path / "state")
+    active = {"docker.service", *recovery.NETWORK_GUARDS}
+    commands = []
+    runtime = recovery.LocalHaPredecessorRuntime()
+
+    def invoke(argv, **kwargs):
+        if argv[1] == "show":
+            if argv[2] == "--property=NeedDaemonReload":
+                return SimpleNamespace(stdout=b"no")
+            if argv[2] == "--property=ExecStartPre":
+                value = "" if fault == "readiness" else recovery.AUTH_READY
+            else:
+                option = "--check-application-start" if argv[-1] == recovery.SERVICES_UNIT else "--check-broker-start"
+                value = "" if fault == "condition" else recovery.RECOVERY_COMMAND + " " + option
+            return SimpleNamespace(stdout=f"argv[]={value} ; ignore_errors=no".encode())
+        if argv[1] == "reload-or-restart":
+            if fault == "guard":
+                raise recovery.UpdaterError("guard_failed")
+            return
+        commands.append(argv[1:])
+
+    def inspect():
+        if fault == "auth":
+            raise recovery.UpdaterError("mqtt_current_authentication_missing")
+        if fault == "operator":
+            marker.unlink()
+
+    monkeypatch.setattr(runtime, "_run", invoke)
+    monkeypatch.setattr(runtime, "_systemctl", lambda action, unit: "active" if unit in active else "inactive")
+    monkeypatch.setattr(runtime, "inspect_v2", inspect)
+    monkeypatch.setattr(runtime, "broker_cert_lifecycle_active", lambda: fault == "cert")
+    def advance():
+        return recovery._recover_network(runtime, store)
+
+    assert advance() == "NO_PENDING_RECOVERY"
+    marker.touch(mode=0o600)
+    if fault in ("guard", "condition", "readiness", "maintenance"):
+        if fault == "maintenance":
+            def busy():
+                raise recovery.UpdaterError("updater_maintenance_active")
+            monkeypatch.setattr(store, "require_idle", busy)
+        with pytest.raises(recovery.UpdaterError):
+            advance()
+        assert marker.exists()
+        assert commands == ([("stop", recovery.BROKER_UNIT)] if fault == "guard" else [])
+        return
+    if fault == "cert":
+        assert advance() == "NETWORK_RECOVERY_PENDING" and marker.exists() and not commands
+        return
+    for unit in (recovery.BROKER_UNIT, recovery.SERVICES_UNIT):
+        assert advance() == "NETWORK_RECOVERY_PENDING"
+        assert commands[-1] == ("--no-block", "start", unit) and marker.exists()
+        active.add(unit)
+    if fault == "auth":
+        with pytest.raises(recovery.UpdaterError, match="authentication"):
+            advance()
+        assert marker.exists()
+    else:
+        assert advance() == ("NETWORK_RECOVERY_PENDING" if fault == "operator" else "NETWORK_RECOVERED")
+        assert not marker.exists()
+        assert advance() == "NO_PENDING_RECOVERY"
+    assert len(commands) == 2

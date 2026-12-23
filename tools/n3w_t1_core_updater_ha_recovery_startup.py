@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import fcntl
 import hashlib
 import json
 import os
@@ -21,6 +22,7 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from n3w_t1_core_updater_common import (
+    BROKER_UNIT,
     IMAGE_ID,
     SERVICES_UNIT,
     UpdaterError,
@@ -1679,6 +1681,78 @@ def maintenance_submit_approved_release(
     )
 
 
+NETWORK_PENDING = Path("/run/n3wfc4-network-recovery.pending")
+NETWORK_LOCK = Path("/run/n3wfc4-network-recovery.lock")
+NETWORK_GUARDS = ("n3wfc4-broker-ingress-guard.service", "n3wfc4-registration-ingress-guard.service")
+AUTH_READY = (
+    "/usr/local/sbin/n3w-t1-broker-authenticated-readiness "
+    "--metadata-file /opt/greenhouse-secrets/mqtt/homeassistant/mqtt-bootstrap.json "
+    "--password-file /opt/greenhouse-secrets/mqtt/homeassistant/password --timeout-seconds 120"
+)
+
+
+def _network_marker() -> tuple[int, int] | None:
+    try:
+        entry = NETWORK_PENDING.lstat()
+    except FileNotFoundError:
+        return None
+    if (not stat.S_ISREG(entry.st_mode) or entry.st_uid != os.geteuid()
+            or entry.st_nlink != 1 or entry.st_mode & 0o077):
+        raise UpdaterError("network_recovery_marker_invalid")
+    return entry.st_ino, entry.st_ctime_ns
+
+
+def _network_start_contract(runtime, unit: str, property_name: str, command: str) -> None:
+    loaded = runtime._run(("systemctl", "show", "--property=" + property_name, "--value", unit)).stdout.decode()
+    reload = runtime._run(("systemctl", "show", "--property=NeedDaemonReload", "--value", unit)).stdout.strip()
+    if reload != b"no" or f"argv[]={command} ; ignore_errors=no" not in loaded:
+        raise UpdaterError("network_recovery_guard_not_loaded")
+
+
+def _recover_network(runtime, store) -> str:
+    from n3w_t1_core_updater_bootstrap import registered_maintenance_idle
+
+    marker = _network_marker()
+    if marker is None:
+        return "NO_PENDING_RECOVERY"
+    pending = "NETWORK_RECOVERY_PENDING"
+    with registered_maintenance_idle(Path("/")):
+        with store.lock():
+            store.require_idle()
+        if runtime.broker_cert_lifecycle_active() or runtime._systemctl("is-active", "docker.service") != "active":
+            return pending
+        try:
+            for guard in NETWORK_GUARDS:
+                runtime._run(("systemctl", "reload-or-restart", guard), timeout=20)
+                if runtime._systemctl("is-active", guard) != "active":
+                    raise UpdaterError("network_recovery_guard_inactive")
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            runtime._run(("systemctl", "stop", BROKER_UNIT), timeout=30)
+            raise
+        _network_start_contract(runtime, BROKER_UNIT, "ExecCondition", RECOVERY_COMMAND + " --check-broker-start")
+        _network_start_contract(runtime, SERVICES_UNIT, "ExecCondition", RECOVERY_COMMAND + " --check-application-start")
+        _network_start_contract(runtime, SERVICES_UNIT, "ExecStartPre", AUTH_READY)
+        restart = next((unit for unit in (BROKER_UNIT, SERVICES_UNIT)
+                        if runtime._systemctl("is-active", unit) != "active"), None)
+        if restart is None:
+            # Includes both authenticated MQTT clients, HTTP, listeners and runtime bindings.
+            runtime.inspect_v2()
+        with store.lock():
+            store.require_idle()
+            fd = os.open(NETWORK_LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if _network_marker() != marker or runtime.broker_cert_lifecycle_active():
+                    return pending
+                if restart is not None:
+                    runtime._run(("systemctl", "--no-block", "start", restart), timeout=5)
+                    return pending
+                NETWORK_PENDING.unlink()
+                return "NETWORK_RECOVERED"
+            finally:
+                os.close(fd)
+
+
 def main(
     *, application_condition: bool = False, pending_only: bool = False,
     install_requested: bool = False, serve_ipc: bool = False,
@@ -1751,6 +1825,12 @@ def main(
             store, runtime, provider, lambda document: provider(document, require_original=True),
             pending_only=pending_only, health=runtime, media_mounts=mounts,
         )
+        if pending_only and status == "NO_PENDING_RECOVERY" and _network_marker() is not None:
+            # Active OTA recovery takes precedence. Never dispatch new work ahead of a stopped group.
+            with manager_store.lock():
+                _, owner = manager_store.read_transaction_snapshot()
+            if owner is None:
+                status = _recover_network(runtime, manager_store)
         if pending_only and status == "NO_PENDING_RECOVERY":
             status = _dispatch_pending_candidate(store, runtime)
         if pending_only and status in ("COMMITTED", "NO_PENDING_RECOVERY"):
