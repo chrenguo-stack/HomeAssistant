@@ -458,6 +458,8 @@ def _provision_verify() -> dict[str, object]:
     for key in ("host_instance_id", "system_id"):
         if not isinstance(document.get(key), str) or not document.get(key):
             raise F4Error(f"provision_verify_{key}_invalid")
+    if "ota_factory" in release:
+        document["ota_factory"] = release["ota_factory"]
     return document
 
 
@@ -4778,18 +4780,19 @@ def _enable_certificate_timer(authorization_id: str) -> dict[str, object]:
             ):
                 raise F4Error("certificate_timer_runtime_changed")
             _validate_runtime_acceptance_binding(transaction)
+            pending = "ota_factory" in verified
             _advance_transaction(
                 "PERSISTENCE_ENABLED",
                 certificate_timer_enabled=True,
                 certificate_timer_active_before_reboot=False,
-                pre_reboot_ready=True,
+                pre_reboot_ready=not pending,
                 production_service_start=True,
                 persistence_enabled=True,
             )
             return {
                 "status": "PASS",
-                "state": "PRE_REBOOT_READY",
-                "pre_reboot_ready": True,
+                "state": "OTA_ASSEMBLY_REQUIRED" if pending else "PRE_REBOOT_READY",
+                "pre_reboot_ready": not pending,
                 "certificate_timer_enabled": True,
                 "certificate_timer_active_before_reboot": False,
                 "production_service_start": True,
@@ -4804,6 +4807,51 @@ def _enable_certificate_timer(authorization_id: str) -> dict[str, object]:
                     + type(rollback_error).__name__
                 ) from error
             raise
+
+
+def _assemble_ota(authorization_id: str) -> dict[str, object]:
+    """Separate service-changing operation after enable-only and certificate gates."""
+    with _exclusive_f4():
+        verified = _provision_verify()
+        tx = _validate_transaction_binding(verified)
+        _validate_factory_binding(verified)
+        _validate_runtime_acceptance_binding(tx)
+        if (tx.get("stage") != "PERSISTENCE_ENABLED" or tx.get("certificate_timer_enabled") is not True
+                or tx.get("persistence_enabled") is not True or tx.get("pre_reboot_ready") is not False
+                or not isinstance(verified.get("ota_factory"), dict)):
+            raise F4Error("factory_ota_stage_invalid")
+        _verify_installed_material(tx)
+        _validate_successor_authorization(
+            tx, authorization_id, claimed_field="ota_assembly_complete",
+            invalid_code="factory_ota_authorization_invalid", replay_code="factory_ota_replay",
+        )
+        history = tx.get("ota_authorizations", [])
+        if not isinstance(history, list) or authorization_id in history:
+            raise F4Error("factory_ota_authorization_replay")
+        package = PRODUCT_ROOT / "ota-factory"
+        release = _read_release()
+        policy = PRODUCT_ROOT / "ota-factory-policy.json"
+        if (release.get("ota_policy_sha256") != _sha256_file(policy)
+                or _read_json_file(policy, mode=0o600).get("source_head") != verified["release_id"]):
+            raise F4Error("factory_ota_policy_invalid")
+        for name in ("manifest.json", "recovery/recovery.pyz"):
+            path = _safe_package_file(package, name)
+            if (path.resolve() != path or path.stat().st_uid != 0 or path.stat().st_mode & 0o022
+                    or _sha256_file(path) != verified["ota_factory"].get(name)):
+                raise F4Error("factory_ota_payload_drift")
+        _advance_transaction("PERSISTENCE_ENABLED", ota_authorizations=[*history, authorization_id])
+        raw = _run(("/usr/bin/python3", "-I", str(package / "recovery/recovery.pyz"),
+                    "factory-install"), timeout=1800)
+        result = json.loads(raw)
+        if (result.get("source_head") != verified["release_id"]
+                or result.get("status") not in {"CANDIDATE_RUNTIME_ACTIVATED", "REGISTERED_RUNTIME_VERIFIED"}):
+            raise F4Error("factory_ota_readback_failed")
+        installed = dict(tx["installed_files"])
+        installed[str(COMPOSE_TARGET)] = _file_binding(COMPOSE_TARGET)
+        _advance_transaction("PERSISTENCE_ENABLED", installed_files=installed,
+                             ota_assembly_complete=True, pre_reboot_ready=True)
+        return {"status": "PASS", "state": "PRE_REBOOT_READY", "pre_reboot_ready": True,
+                "ota_assembly_complete": True, "board_access": False}
 
 
 def _status() -> dict[str, object]:
@@ -4978,6 +5026,7 @@ def _parser() -> argparse.ArgumentParser:
         "enable-persistence",
         "certificate-audit",
         "enable-certificate-timer",
+        "assemble-ota",
     ):
         item = subparsers.add_parser(command)
         item.add_argument("--authorization-id", required=True)
@@ -5063,6 +5112,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             report = _enable_persistence(args.authorization_id)
         elif args.command == "certificate-audit":
             report = _certificate_first_audit(args.authorization_id)
+        elif args.command == "assemble-ota":
+            report = _assemble_ota(args.authorization_id)
         else:
             report = _enable_certificate_timer(args.authorization_id)
         _emit({**report, "schema": SCHEMA})

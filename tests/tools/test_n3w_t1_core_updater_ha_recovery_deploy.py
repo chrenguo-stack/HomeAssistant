@@ -798,3 +798,106 @@ def test_recovery_install_can_retry_after_reload_failure(package, tmp_path):
     assert not manager.enabled
     assert all(not (root / dest).exists() for dest in deploy.DESTINATIONS.values())
     assert deploy.install(staged, digest, root=root, systemctl=manager)["installed"]
+
+
+@pytest.fixture
+def factory(tmp_path):
+    import base64
+
+    import n3w_t1_core_updater_self_update as updater
+    import n3w_t1_core_updater_signed_release as business
+    from test_n3w_t1_core_updater_release_contract import make_signer
+
+    head = subprocess.check_output(("git", "rev-parse", "HEAD"), cwd=REPO, text=True).strip()
+    folder = tmp_path / "factory"
+    image = "sha256:" + "a" * 64
+    digest = deploy.build_factory(REPO, head, folder, image)
+    policy = tmp_path / "authority.json"
+
+    def key():
+        return base64.b64encode(make_signer(tmp_path)[0]).decode()
+
+    policy.write_text(json.dumps({
+        "schema": deploy.FACTORY_SCHEMA, "source_head": head, "manifest_sha256": digest,
+        "updater_version": "0.2.0",
+        "updater_trust": {"schema": updater.TRUST_SCHEMA, "public_key_der_base64": key()},
+        "business_trust": {"schema": business.TRUST_SCHEMA, "public_key_der_base64": key(),
+                           "base_url": "https://example.org/releases", "minimum_index_sequence": 7},
+    }))
+    policy.chmod(0o600)
+    root = tmp_path / "host"
+    root.mkdir()
+    return folder, policy, root, image
+
+
+@pytest.mark.parametrize("fault", ["swap", "missing", "source", "architecture", "version", "trust", "unsafe"])
+def test_factory_rejects_unbound_material_before_write(factory, tmp_path, fault):
+    folder, policy, root, _ = factory
+    raw = json.loads(policy.read_bytes())
+    machine = "aarch64"
+    recovery = folder / "recovery/recovery.pyz"
+    launcher = folder / "launcher/launcher.pyz"
+    if fault == "swap":
+        a, b = recovery.read_bytes(), launcher.read_bytes()
+        recovery.write_bytes(b)
+        launcher.write_bytes(a)
+    elif fault == "missing":
+        launcher.unlink()
+    elif fault == "source":
+        raw["source_head"] = "f" * 40
+    elif fault == "architecture":
+        machine = "x86_64"
+    elif fault == "version":
+        raw["updater_version"] = "../1"
+    elif fault == "trust":
+        raw["updater_trust"]["public_key_der_base64"] = raw["business_trust"]["public_key_der_base64"]
+    else:
+        launcher.chmod(0o666)
+    policy.write_text(json.dumps(raw))
+    from n3w_t1_core_updater_bootstrap import BootstrapError
+    with pytest.raises((UpdaterError, UpdaterV2Error, BootstrapError)):
+        deploy.install_factory(folder, policy, root=root, machine=machine)
+    assert not list(root.iterdir())
+
+
+@pytest.mark.parametrize("interrupted", [None, "updater-installed.json", "updater-activation.json", "updater-bootstrap.json"])
+def test_factory_enrollment_retry_and_watermark(factory, tmp_path, monkeypatch, interrupted):
+    import n3w_t1_core_updater_bootstrap as boot
+
+    folder, policy, root, _ = factory
+    work = tmp_path / "work"
+    work.mkdir()
+    binding, *inputs = deploy._factory_inputs(folder, policy, work, "aarch64")
+    state = root / boot.STATE_ROOT.relative_to("/")
+    systemd = Systemd(root)
+    if interrupted:
+        write = boot._write_record
+
+        def fail(path, fd, name, value):
+            if name == interrupted:
+                raise OSError("interrupted")
+            write(path, fd, name, value)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(boot, "_write_record", fail)
+            with pytest.raises(OSError, match="interrupted"):
+                deploy._enroll_factory(root, *inputs)
+        assert not systemd.enabled
+    accepted = deploy._enroll_factory(root, *inputs)
+    assert accepted.read_bytes() == (folder / "recovery/recovery.pyz").read_bytes()
+    launcher = root / deploy.DESTINATIONS[deploy.ARCHIVE]
+    assert launcher.read_bytes() == (folder / "launcher/launcher.pyz").read_bytes()
+    deploy.install(work / "recovery", binding["recovery"], root=root, systemctl=systemd)
+    record = state / boot.INSTALLED_RECORD
+    installed = json.loads(record.read_bytes())
+    installed["highest_accepted_version"] = "1.0.0"
+    record.write_text(json.dumps(installed))
+    before = {p: p.read_bytes() for p in state.rglob("*") if p.is_file()}
+    assert deploy._enroll_factory(root, *inputs) == accepted
+    deploy.install(work / "recovery", binding["recovery"], root=root, systemctl=systemd)
+    assert all(p.read_bytes() == raw for p, raw in before.items())
+    assert launcher.read_bytes() == (folder / "launcher/launcher.pyz").read_bytes()
+    accepted.unlink()
+    with pytest.raises(FileNotFoundError):
+        deploy._enroll_factory(root, *inputs)
+    assert not accepted.exists()
