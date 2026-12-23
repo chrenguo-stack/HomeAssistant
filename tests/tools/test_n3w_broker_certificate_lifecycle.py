@@ -726,3 +726,77 @@ def test_directory_fsync_failure_after_replace_enters_rollback(
     assert document["rollback_attempted"] is True
     assert material["server_cert"].read_bytes() == old_bytes
     assert restarts == [tool.EXPECTED_ACTIVATION_UNIT]
+
+
+@pytest.mark.parametrize("error", [ConnectionRefusedError(), TimeoutError(), OSError(), PermissionError()])
+def test_wait_tls_only_retries_transient_causes(tmp_path, monkeypatch, error):
+    tool = load_tool()
+    config = config_for(tool, tmp_path, make_material(tmp_path, server_days=20))
+    calls = []
+
+    def probe(*args, timeout):
+        calls.append(timeout)
+        if len(calls) == 1:
+            raise tool.LifecycleError("tls_verified_probe_failed") from error
+        return "good"
+
+    monkeypatch.setattr(tool, "_probe_verified", probe)
+    monkeypatch.setattr(tool.time, "sleep", lambda seconds: None)
+    if isinstance(error, (TimeoutError, ConnectionRefusedError)):
+        tool._wait_tls(config, "good", "wrong")
+        assert len(calls) == 2
+    else:
+        with pytest.raises(tool.LifecycleError, match="tls_verified_probe_failed"):
+            tool._wait_tls(config, "good", "wrong")
+        assert len(calls) == 1
+
+
+@pytest.mark.parametrize("fault", ["chain", "wrong", "timeout"])
+def test_wait_tls_deadline_and_identity(tmp_path, monkeypatch, fault):
+    tool = load_tool()
+    config = config_for(tool, tmp_path, make_material(tmp_path, server_days=20))
+    clock = [0.0]
+    calls = []
+    monkeypatch.setattr(tool.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(tool.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+
+    def probe(*args, timeout):
+        calls.append(timeout)
+        if fault == "wrong":
+            return "bad"
+        cause = TimeoutError() if fault == "timeout" else tool.ssl.SSLCertVerificationError()
+        raise tool.LifecycleError("tls_verified_probe_failed") from cause
+
+    monkeypatch.setattr(tool, "_probe_verified", probe)
+    tool._deadline.set(0.75)
+    with pytest.raises(tool.LifecycleError, match={
+        "chain": "tls_verified_probe_failed", "wrong": "wrong", "timeout": "deadline_exceeded",
+    }[fault]):
+        tool._wait_tls(config, "good", "wrong")
+    assert calls == ([0.75, 0.25] if fault == "timeout" else [0.75])
+
+
+def test_slow_restart_reserves_one_bounded_rollback(tmp_path, monkeypatch):
+    tool = load_tool()
+    config = config_for(tool, tmp_path, make_material(tmp_path, server_days=20))
+    original = config.server_cert.read_bytes()
+    clock = [0.0]
+    monkeypatch.setattr(tool.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(tool, "_unit_is_active", lambda unit: True)
+    calls = []
+    run = tool._run
+
+    def bounded(argv, **kwargs):
+        if argv[0] != "systemctl":
+            return run(argv, **kwargs)
+        calls.append(kwargs["timeout"])
+        clock[0] += kwargs["timeout"]
+        raise tool.LifecycleError("subprocess_unavailable")
+
+    monkeypatch.setattr(tool, "_run", bounded)
+    monkeypatch.setattr(tool, "_require_prechange_endpoint", lambda *args, **kwargs: None)
+    document, code = tool.auto_renew(config)
+    assert calls == [65, 75]
+    assert config.server_cert.read_bytes() == original
+    assert code == 3 and document["result"] == "rollback_unproven"
+    assert tool._deadline.get() is None
