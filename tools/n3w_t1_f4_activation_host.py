@@ -890,6 +890,21 @@ def _validate_runtime_acceptance_binding(
     return report
 
 
+def _verify_ota_transition(transaction: dict[str, object], verified: dict[str, object]) -> None:
+    # During restart the service guard can see the original or the release-bound
+    # Compose. Keep the original owner/mode and every other installed binding.
+    factory = verified.get("ota_factory")
+    if (transaction.get("stage") == "PERSISTENCE_ENABLED" and transaction.get("ota_authorizations")
+            and transaction.get("pre_reboot_ready") is False and isinstance(factory, dict)):
+        observed = _file_binding(COMPOSE_TARGET)
+        if observed["sha256"] == factory.get("recovery/ha-ota-candidate.compose.yml"):
+            installed = dict(transaction["installed_files"])
+            installed[str(COMPOSE_TARGET)] = {**installed[str(COMPOSE_TARGET)],
+                                               "sha256": observed["sha256"], "size": observed["size"]}
+            transaction = {**transaction, "installed_files": installed}
+    _verify_installed_material(transaction)
+
+
 def _activation_eligibility(phase: str) -> dict[str, object]:
     verified = _provision_verify()
     marker = _validate_factory_binding(verified)
@@ -936,7 +951,10 @@ def _activation_eligibility(phase: str) -> dict[str, object]:
             or _sha256_file(CERT_STATUS_FILE) != status_sha256
         ):
             raise F4Error("certificate_runtime_not_authorized")
-    _verify_installed_material(transaction)
+    if phase == "services":
+        _verify_ota_transition(transaction, verified)
+    else:
+        _verify_installed_material(transaction)
     runtime = _runtime_activity()
     return {
         "status": "PASS",
@@ -3369,7 +3387,7 @@ def _manager_tmpfs_contract(host: dict[str, object]) -> None:
         raise F4Error("manager_tmpfs_contract_invalid")
 
 
-def _manager_runtime_contract(document: dict[str, object]) -> None:
+def _manager_runtime_contract(document: dict[str, object], *, ota: bool = False) -> None:
     config = document.get("Config")
     host = document.get("HostConfig")
     if not isinstance(config, dict) or not isinstance(host, dict):
@@ -3414,9 +3432,18 @@ def _manager_runtime_contract(document: dict[str, object]) -> None:
         == values["GH_N3W_PROVISIONING_CLIENT_ID"]
     ):
         raise F4Error("manager_service_identity_not_distinct")
+    if ota:
+        required_ota = {
+            "GH_N3W_T1_OTA_ENABLED": "true",
+            "GH_N3W_T1_OTA_MANIFEST_PATH": "/run/n3w/t1-ota/approved-homeassistant.json",
+            "GH_N3W_T1_OTA_SOCKET_PATH": "/run/n3w/t1-ota/ha-ota.sock",
+        }
+        if any(values.get(k) != v for k, v in required_ota.items()):
+            raise F4Error("manager_ota_environment_invalid")
     _mount_contract(
         document,
         {
+            **({"/run/n3w/t1-ota": ("/run/n3w/t1-ota", False)} if ota else {}),
             "/var/lib/greenhouse-manager/manager": (
                 "/var/lib/greenhouse-manager/manager",
                 True,
@@ -3443,7 +3470,7 @@ def _manager_runtime_contract(document: dict[str, object]) -> None:
     _manager_tmpfs_contract(host)
 
 
-def _homeassistant_runtime_contract(document: dict[str, object]) -> None:
+def _homeassistant_runtime_contract(document: dict[str, object], *, ota: bool = False) -> None:
     host = document.get("HostConfig")
     if not isinstance(host, dict) or host.get("NetworkMode") != "host":
         raise F4Error("homeassistant_network_contract_invalid")
@@ -3455,12 +3482,12 @@ def _homeassistant_runtime_contract(document: dict[str, object]) -> None:
                 True,
             ),
             "/config/configuration.yaml": (
-                (
-                    "/opt/HomeAssistant/infra/n3w-t1/production/"
-                    "homeassistant-configuration.yaml"
-                ),
+                "/opt/n3w-t1-core-updater/ha-ota-monitoring.configuration.yaml" if ota else
+                "/opt/HomeAssistant/infra/n3w-t1/production/homeassistant-configuration.yaml",
                 False,
             ),
+            **({"/config/custom_components/n3w_ota_monitoring":
+                ("/opt/n3w-t1-core-updater/n3w_ota_monitoring", False)} if ota else {}),
             "/config/custom_components/n3w_mqtt_bootstrap": (
                 (
                     "/opt/HomeAssistant/infra/n3w-t1/homeassistant/"
@@ -4820,15 +4847,8 @@ def _assemble_ota(authorization_id: str) -> dict[str, object]:
                 or tx.get("persistence_enabled") is not True or tx.get("pre_reboot_ready") is not False
                 or not isinstance(verified.get("ota_factory"), dict)):
             raise F4Error("factory_ota_stage_invalid")
-        # Retry only the exact preflighted Compose after a lost success reply.
+        _verify_ota_transition(tx, verified)
         installed = dict(tx["installed_files"])
-        if tx.get("ota_authorizations"):
-            observed = _file_binding(COMPOSE_TARGET)
-            candidate = verified["ota_factory"].get("recovery/ha-ota-candidate.compose.yml")
-            if observed["sha256"] == candidate:
-                installed[str(COMPOSE_TARGET)] = {**installed[str(COMPOSE_TARGET)],
-                                                  "sha256": candidate, "size": observed["size"]}
-        _verify_installed_material({**tx, "installed_files": installed})
         _validate_successor_authorization(
             tx, authorization_id, claimed_field="ota_assembly_complete",
             invalid_code="factory_ota_authorization_invalid", replay_code="factory_ota_replay",
@@ -4857,7 +4877,8 @@ def _assemble_ota(authorization_id: str) -> dict[str, object]:
         updated = _file_binding(COMPOSE_TARGET)
         if updated["sha256"] != verified["ota_factory"].get("recovery/ha-ota-candidate.compose.yml"):
             raise F4Error("factory_ota_compose_drift")
-        installed[str(COMPOSE_TARGET)] = updated
+        installed[str(COMPOSE_TARGET)] = {**installed[str(COMPOSE_TARGET)],
+                                          "sha256": updated["sha256"], "size": updated["size"]}
         _verify_installed_material({**tx, "installed_files": installed})
         _advance_transaction("PERSISTENCE_ENABLED", installed_files=installed,
                              ota_assembly_complete=True, pre_reboot_ready=True)

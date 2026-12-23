@@ -3527,6 +3527,7 @@ def test_factory_ota_requires_independent_authority_and_verifies_retry(tmp_path,
     def run(argv, **kwargs):
         assert argv[-1] == "factory-install"
         active.write_bytes(files[-1].encode())
+        tool._verify_ota_transition(tx, state)
         if len(tx["ota_authorizations"]) == 1:
             raise tool.F4Error("lost_reply")
         return json.dumps({"status": "REGISTERED_RUNTIME_VERIFIED", "source_head": state["release_id"]})

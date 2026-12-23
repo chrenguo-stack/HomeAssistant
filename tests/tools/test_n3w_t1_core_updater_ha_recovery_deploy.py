@@ -1000,3 +1000,30 @@ def test_empty_factory_composes_and_retries_with_real_manager(factory, monkeypat
         for key, value in render(active)["services"]["manager"]["environment"].items():
             patch.setenv(key, value)
         assert build_t1_ota_manager(config.Settings.from_env()) is not None
+
+
+@pytest.mark.parametrize("fault", [None, "review_only", "substitution"])
+def test_f5_checks_nested_factory_inputs_before_ssh(factory, tmp_path, fault):
+    import n3w_t1_production_v2_executor as executor
+
+    folder, policy, _, _ = factory
+    base = "runtime-source/opt/HomeAssistant/"
+    if fault == "substitution":
+        (folder / "launcher/launcher.pyz").write_bytes((folder / "recovery/recovery.pyz").read_bytes())
+    runtime = tmp_path / "runtime-payload.tar.gz"
+    with tarfile.open(runtime, "w:gz") as archive:
+        archive.add(folder, arcname=base + "ota-factory")
+        if fault != "review_only":
+            archive.add(policy, arcname=base + "ota-factory-policy.json")
+    sidecar = tmp_path / "runtime-payload.sha256"
+    sidecar.write_text(sha256_bytes(runtime.read_bytes()))
+    payload = tmp_path / "f3"
+    with tarfile.open(payload, "w") as archive:
+        archive.add(runtime, arcname=runtime.name)
+        archive.add(sidecar, arcname=sidecar.name)
+    head = json.loads(policy.read_bytes())["source_head"]
+    if fault:
+        with pytest.raises(executor.ProductionExecutorError):
+            executor._check_factory_payload(payload, head)
+    else:
+        executor._check_factory_payload(payload, head)
