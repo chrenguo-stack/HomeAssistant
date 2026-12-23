@@ -45,7 +45,7 @@ def test_broker(tmp_path, signer, request):  # noqa: F811
     name = "t103-" + secrets.token_hex(6)
     admin = secrets.token_hex(24)
     cfg = Path("infra/n3w-t1/broker/mosquitto.conf").resolve()
-    material = make_material(tmp_path, server_name="localhost")
+    material = make_material(tmp_path, server_name="localhost,DNS:armbian")
     tls = tmp_path / "tls"
     tls.mkdir()
     tls.chmod(0o755)
@@ -194,6 +194,43 @@ def test_broker(tmp_path, signer, request):  # noqa: F811
         with pytest.raises(RuntimeError, match="fixture"):
             sync(lambda: (_ for _ in ()).throw(RuntimeError("fixture")))
         assert not api.DynsecProvisioner(transport).inspect_plan(plan).role_matches
+        if image := os.getenv("T1_MANAGER_LAB"):
+            password = tmp_path / "admin"
+            password.write_text(admin)
+            password.chmod(0o600)
+            address = run(
+                "docker",
+                "inspect",
+                "-f",
+                "{{.NetworkSettings.Networks.bridge.IPAddress}}",
+                name,
+            )
+            assert (
+                run(
+                    "docker",
+                    "run",
+                    "--rm",
+                    "-i",
+                    "--pull=never",
+                    "--read-only",
+                    "--cap-drop=ALL",
+                    f"--user={os.geteuid()}:{os.getegid()}",
+                    "--security-opt=no-new-privileges",
+                    "--add-host=armbian:" + address,
+                    "-v",
+                    f"{password}:/run/admin:ro",
+                    "-v",
+                    f"{material['ca_cert']}:/run/ca.pem:ro",
+                    "--entrypoint=python",
+                    image,
+                    "-I",
+                    "-c",
+                    "from greenhouse_manager.bootstrap.fresh_broker import verify_factory_roles; verify_factory_roles('review03')",
+                    input="COMMIT\n",
+                )
+                == "ROLES_VERIFIED"
+            )
+            assert api.DynsecProvisioner(transport).inspect_plan(plan).exact_match
         sync()
         sync()
         m = connect(*creds["manager"])
