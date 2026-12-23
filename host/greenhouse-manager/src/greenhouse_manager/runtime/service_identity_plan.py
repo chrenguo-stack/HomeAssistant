@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 from .dynsec_plan import DynsecAcl, DynsecDefaultAccess
+from .topics import t1_homeassistant_ota_control_topic
 
 ServiceKind = Literal["provisioning", "manager", "homeassistant"]
 _ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{3,64}$")
@@ -51,6 +52,29 @@ def _allow_topic(topic: str) -> tuple[DynsecAcl, ...]:
         DynsecAcl("publishClientReceive", topic, True, 100),
         DynsecAcl("unsubscribePattern", topic, True, 100),
     )
+
+
+# Deliberate allowlist. New UI actions need an explicit security review.
+T1_DISCOVERY = (
+    "homeassistant/update/n3w_t1_homeassistant/config",
+    "homeassistant/button/n3w_t1_homeassistant_prepare/config",
+    "homeassistant/sensor/n3w_t1_system_ota/config",
+    *(f"homeassistant/button/n3w_t1_{component}_{action}/config"
+      for component in ("manager", "broker")
+      for action in ("check", "prepare", "install", "upgrade")),
+)
+
+
+def ota_service_acls(system_id: str, service: ServiceKind) -> tuple[DynsecAcl, ...]:
+    control = t1_homeassistant_ota_control_topic(system_id)
+    if service == "manager":
+        return (
+            *(DynsecAcl("publishClientSend", topic, True, 100) for topic in T1_DISCOVERY),
+            *_allow_topic(control),
+        )
+    if service == "homeassistant":
+        return (DynsecAcl("publishClientSend", control, True, 100),)
+    return ()
 
 
 def _manager_acls(
@@ -161,7 +185,7 @@ def build_service_identity_plan(
             system_id,
             include_n3l_control_acls=include_n3l_control_acls,
         ),
-    }[service]
+    }[service] + ota_service_acls(system_id, service)
     return ServiceIdentityPlan(
         system_id=system_id,
         service=service,

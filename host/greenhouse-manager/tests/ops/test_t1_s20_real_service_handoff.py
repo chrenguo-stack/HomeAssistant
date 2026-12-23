@@ -114,8 +114,8 @@ def test_applied_dynsec_is_exact_three_services_and_zero_nodes() -> None:
     assert report["node_client_created"] is False
     assert report["acl_counts"] == {
         "provisioning": 10,
-        "manager": 17,
-        "homeassistant": 9,
+        "manager": 31,
+        "homeassistant": 10,
     }
 
 

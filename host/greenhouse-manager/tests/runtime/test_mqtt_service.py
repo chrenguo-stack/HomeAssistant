@@ -45,3 +45,26 @@ def test_subscribes_to_pairing_hello_only_when_enabled(
     assert "gh/v1/dev/ingress/gateway/+/+/frame" not in topics
     assert service.registration_registry is not None
     service.registration_registry.close()
+
+
+@patch("greenhouse_manager.runtime.mqtt_service.mqtt.Client")
+def test_ota_control_subscription_preserves_retain_flag(client_class):
+    import paho.mqtt.client as mqtt
+
+    from greenhouse_manager.runtime.topics import t1_homeassistant_ota_control_topic
+
+    client = client_class.return_value
+    client.subscribe.return_value = (mqtt.MQTT_ERR_SUCCESS, 1)
+    service = ManagerMqttService(Settings(system_id="dev"))
+    service.ota_manager = Mock()
+    service._publish_ota_surface = Mock()
+    service._publish_node_ota_surface = Mock()
+    service._publish_n3l_diagnostics = Mock()
+    service._on_connect(client, None, {}, Mock(is_failure=False), None)
+
+    control_topic = t1_homeassistant_ota_control_topic("dev")
+    matching = [c for c in client.subscribe.call_args_list if c.args == (control_topic,)]
+    assert len(matching) == 1
+    options = matching[0].kwargs["options"]
+    assert options.QoS == 1
+    assert options.retainAsPublished is True
