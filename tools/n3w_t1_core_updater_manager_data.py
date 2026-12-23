@@ -18,13 +18,16 @@ from n3w_t1_core_updater_ha_backup import (
     ProtectedHaDataBackup,
     backup_record_from_document,
 )
-from n3w_t1_core_updater_v2_common import SHA256, TERMINAL_TX_V2, UpdaterV2Error, canonical, sha256_bytes
+from n3w_t1_core_updater_v2_common import SHA256, TERMINAL_TX_V2, UpdaterV2Error, canonical, sha256_bytes, sha256_file
 
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 DATA_SCHEMA = "gh.n3w-t1-manager-recovery-data/1"
 MANAGER_RECOVERY_GUARD = "MANAGER_RECOVERY_GUARD_V2"
 MANAGER_TARGET_ACCEPTANCE_CAPABILITY = "MANAGER_TARGET_ACCEPTANCE_V1"
 DATA_ROLES = {"manager", "n3w"}
+N3L_SCHEMA = "gh.n3w-t1-manager-recovery-data/2"
+N3L_CAPABILITY = "MANAGER_N3L_RECOVERY_V1"
+ROLES_BY_SCHEMA = {DATA_SCHEMA: DATA_ROLES, N3L_SCHEMA: DATA_ROLES | {"n3l"}}
 DATABASE_SUFFIXES = {".db", ".sqlite", ".sqlite3"}
 SIDECARS = ("-wal", "-journal", "-shm")
 
@@ -43,24 +46,29 @@ def _valid_identity(identity: Any) -> bool:
 
 def validate_manager_data(tx: dict[str, Any]) -> dict[str, Any]:
     data = tx.get("manager_data")
-    if not isinstance(data, dict) or data.get("schema") != DATA_SCHEMA or tx.get("component") != "manager":
+    if not isinstance(data, dict) or not isinstance(data.get("schema"), str) or tx.get("component") != "manager":
         raise UpdaterV2Error("manager_data_transaction_invalid")
+    roles = ROLES_BY_SCHEMA.get(data["schema"])
     roots = data.get("roots")
-    if (not isinstance(roots, dict) or roots.keys() != DATA_ROLES
+    if (not isinstance(roots, dict) or roots.keys() != roles
         or not all(_valid_identity(identity) for identity in roots.values())
         or type(data.get("target_writes_possible")) is not bool or not isinstance(data.get("capacity"), list)):
         raise UpdaterV2Error("manager_data_transaction_invalid")
     if "backups" in data or data["target_writes_possible"]:
         backups = data.get("backups")
-        if not isinstance(backups, dict) or backups.keys() != DATA_ROLES:
+        if not isinstance(backups, dict) or backups.keys() != roles:
             raise UpdaterV2Error("manager_backup_incomplete")
+        if "n3l" in roles:
+            digest = data.get("n3l_database_sha256")
+            if not isinstance(digest, str) or SHA256.fullmatch(digest) is None:
+                raise UpdaterV2Error("manager_n3l_receipt_invalid")
         for receipt in backups.values():
             if (not isinstance(receipt, dict) or type(receipt.get("restore_stage_bytes")) is not int
                 or receipt["restore_stage_bytes"] <= 0):
                 raise UpdaterV2Error("manager_backup_receipt_invalid")
             backup_record_from_document(receipt.get("archive"))
     steps = data.get("restore", {})
-    if not isinstance(steps, dict) or not steps.keys() <= DATA_ROLES:
+    if not isinstance(steps, dict) or not steps.keys() <= roles:
         raise UpdaterV2Error("manager_restore_progress_invalid")
     for role, step in steps.items():
         if (not isinstance(step, dict) or step.get("step") not in {"STAGED", "PUBLISHED"}
@@ -99,7 +107,7 @@ def validate_manager_data(tx: dict[str, Any]) -> dict[str, Any]:
         start_boot = data.get("predecessor_start_boot")
         if (not isinstance(start_boot, str) or SHA256.fullmatch(start_boot) is None
             or (data["target_writes_possible"] and any(
-                steps.get(role, {}).get("step") != "PUBLISHED" for role in DATA_ROLES
+                steps.get(role, {}).get("step") != "PUBLISHED" for role in roles
             ))):
             raise UpdaterV2Error("manager_predecessor_health_progress_invalid")
     return data
@@ -223,9 +231,19 @@ class _ProtectedManagerRoot(ProtectedHaDataBackup):
             self._verify_database(database)
 
 
+def _n3l_database_digest(root: Path) -> str:
+    # Both databases contain monotonic state. Include uncheckpointed WAL and journals.
+    files, _ = _tree(root)
+    _databases(files)
+    return sha256_bytes(canonical({
+        str(path.relative_to(root)): sha256_file(path) for path in files
+        if path.name.endswith((".sqlite3", ".sqlite3-wal", ".sqlite3-journal"))
+    }))
+
+
 class ManagerDataRecovery:
     def __init__(self, state_root: Path, roots: dict[str, Path], *, key: Path = DEFAULT_SYSTEM_ROOT_KEY):
-        if roots.keys() != DATA_ROLES or len(set(roots.values())) != len(DATA_ROLES):
+        if roots.keys() not in ROLES_BY_SCHEMA.values() or len(set(roots.values())) != len(roots):
             raise UpdaterV2Error("manager_data_roots_invalid")
         self.state_root = state_root
         self.roots = roots
@@ -241,10 +259,12 @@ class ManagerDataRecovery:
             scope[role] = identity
         # Fail before quiescing when the established system-root key is absent or unsafe.
         ProtectedHaDataBackup(work_root=self.state_root, system_root_key=self.key)._root_key()
-        return {"schema": DATA_SCHEMA, "roots": scope, "target_writes_possible": False, "capacity": []}
+        return {"schema": N3L_SCHEMA if "n3l" in scope else DATA_SCHEMA, "roots": scope, "target_writes_possible": False, "capacity": []}
 
     def verify_live_roots(self, tx: dict[str, Any]) -> None:
         saved = validate_manager_data(tx)
+        if self.roots.keys() != saved["roots"].keys():
+            raise UpdaterV2Error("manager_data_scope_changed")
         for role, root in self.roots.items():
             expected = saved["roots"][role]
             if saved["target_writes_possible"]:
@@ -283,6 +303,8 @@ class ManagerDataRecovery:
         scope = validate_manager_data(tx)["roots"]
         if scope != self.capture()["roots"]:
             raise UpdaterV2Error("manager_data_scope_changed_during_stop")
+        if "n3l" in scope:
+            tx["manager_data"]["n3l_database_sha256"] = _n3l_database_digest(self.roots["n3l"])
         receipts = {}
         with self._archives(tx, create=True) as archive_root:
             for role, root in self.roots.items():
@@ -321,12 +343,18 @@ class ManagerDataRecovery:
             if verification_peak:
                 _capacity(archive_root, "restore_verification", "all", verification_peak + shared_staging,
                           record_capacity)
+        if "n3l" in scope and _n3l_database_digest(self.roots["n3l"]) != tx["manager_data"]["n3l_database_sha256"]:
+            raise UpdaterV2Error("manager_backup_changed_during_capture")
         return receipts
 
     def restore(self, tx: dict[str, Any], record_capacity, persist: Callable[[], None]) -> None:
         saved = validate_manager_data(tx)
+        if self.roots.keys() != saved["roots"].keys():
+            raise UpdaterV2Error("manager_data_scope_changed")
         if "backups" not in saved:
             raise UpdaterV2Error("manager_backup_required_for_restore")
+        if "n3l" in self.roots and _n3l_database_digest(self.roots["n3l"]) != saved["n3l_database_sha256"]:
+            raise UpdaterV2Error("manager_n3l_progress_changed")
         steps = saved.setdefault("restore", {})
         with self._archives(tx) as archive_root:
             for role, root in self.roots.items():
@@ -377,6 +405,8 @@ class ManagerDataRecovery:
                         persist()
                     if previous["identity"] != _identity(staged) or previous["identity"][0] != original[0]:
                         raise UpdaterV2Error("manager_restore_staging_drift")
+                    if role == "n3l" and _n3l_database_digest(staged) != saved["n3l_database_sha256"]:
+                        raise UpdaterV2Error("manager_n3l_staging_drift")
                     parent_fd = os.open(root.parent, DIRECTORY_FLAGS)
                     try:
                         _exchange_directories(stage_fd, staged.name, parent_fd, root.name)
