@@ -89,6 +89,9 @@ public:
     }
 
     std::size_t read(std::uint8_t* out, std::size_t max_len, std::uint32_t timeout_ms) override {
+        if (rx_queue.empty() && on_read) {
+            on_read(timeout_ms);
+        }
         if (rx_queue.empty()) {
             if (advance_clock_on_read_timeout && timeout_ms > 0) {
                 now_ += timeout_ms;
@@ -124,6 +127,7 @@ public:
     std::vector<CapturedTx> tx_frames;
     std::vector<std::uint8_t> rx_queue;
     std::function<void(const CapturedTx&)> on_tx;
+    std::function<void(std::uint32_t)> on_read;
 };
 
 NodeConfig base_config(NodeRoleCode role, std::uint16_t addr = kNodeAddr) {
@@ -1279,6 +1283,133 @@ void test_kf188_gateway_reboot_recovery_dual_and_single_gateway() {
     }
 }
 
+void test_kf188_battery_cycle_reboot_recovery() {
+    const auto& crypto = default_crypto_backend();
+
+    // Case A: Battery node dual-gateway single-wake KF-188 recovery.
+    // Rebooted kGw2Addr replies !accepting on unicast PROBE_PING -> node immediately emits
+    // broadcast discovery PROBE_PING on the SAME wake -> kGw2Addr replies first, then kGw1Addr
+    // replies healthy -> node MUST hand over to kGw1Addr (pv 1->2) AND emit post-handover TELEM
+    // in that exact same run_battery_cycle() wake!
+    {
+        MemoryStateStore store;
+        MockEwmPort port;
+        port.advance_clock_on_read_timeout = true;
+        Ewm22mDriver radio(port);
+        NodeConfig cfg = base_config(NodeRoleCode::sensor_battery, kSensorAddr);
+        cfg.primary_gw_short = kGw2Addr;
+        cfg.backup_gw_short = kGw1Addr;
+        cfg.probe_interval_ms = 30000;
+        cfg.probe_timeout_ms = 2000;
+        N3lNode node(cfg, radio, crypto, store);
+        assert(node.begin(0) == NodeResult::ok);
+        assert(node.persisted_state().active_gw == kGw2Addr);
+        assert(node.persisted_state().path_ver == 1);
+
+        int bcast_reads = 0;
+        std::vector<std::vector<std::uint8_t>> delayed_pongs;
+        port.on_tx = [&](const CapturedTx& tx) {
+            FrameHeader h{};
+            if (peek_header(tx.frame.data(), tx.frame.size(), h) != WireError::ok) {
+                return;
+            }
+            if (h.type == FrameType::probe_ping && tx.target_addr == kGw2Addr) {
+                ProbePingPayload p{};
+                assert(open_probe_ping(crypto, kSystemId, cfg.cluster_link_key, tx.frame.data(),
+                                       tx.frame.size(), h, p) == WireError::ok);
+                // Rebooted kGw2Addr replies accepting=0 (KF-188) on blocking RX wait.
+                delayed_pongs.push_back(make_pong(
+                    crypto, cfg.cluster_link_key, kGw2Addr, kSensorAddr, h.boot_id, h.seq,
+                    p.path_version, p.nonce_u32,
+                    static_cast<std::uint8_t>(kGwFlagMqttUp | kGwFlagMains)));
+            } else if (h.type == FrameType::probe_ping && tx.target_addr == kShortBroadcast) {
+                ++bcast_reads;
+                ProbePingPayload p{};
+                assert(open_probe_ping(crypto, kSystemId, cfg.cluster_link_key, tx.frame.data(),
+                                       tx.frame.size(), h, p) == WireError::ok);
+                // Simulate realistic RF stagger: kGw2Addr arrives first, then backup kGw1Addr
+                // arrives ~150 ms later (requiring a non-zero blocking RX wait, NOT timeout=0!).
+                delayed_pongs.push_back(make_pong(
+                    crypto, cfg.cluster_link_key, kGw2Addr, kSensorAddr, h.boot_id, h.seq,
+                    p.path_version, p.nonce_u32,
+                    static_cast<std::uint8_t>(kGwFlagHealthyMask | kGwFlagMains)));
+                delayed_pongs.push_back(make_pong(
+                    crypto, cfg.cluster_link_key, kGw1Addr, kSensorAddr, h.boot_id, h.seq,
+                    p.path_version, p.nonce_u32,
+                    static_cast<std::uint8_t>(kGwFlagHealthyMask | kGwFlagMains)));
+            }
+        };
+        port.on_read = [&](std::uint32_t timeout_ms) {
+            if (timeout_ms > 0 && !delayed_pongs.empty()) {
+                port.push_rx(delayed_pongs.front());
+                delayed_pongs.erase(delayed_pongs.begin());
+            }
+        };
+
+        TelemetrySample sample{};
+        sample.vbat_mv = 4080;
+        port.tx_frames.clear();
+        assert(node.run_battery_cycle(45000, sample, /*allow_probe=*/true) == NodeResult::ok);
+        assert(bcast_reads == 1);
+        assert(node.persisted_state().active_gw == kGw1Addr);
+        assert(node.persisted_state().path_ver == 2);
+        assert(node.stats().handovers_completed == 1);
+        assert(node.stats().telem_sent == 2); // Initial TELEM to gw2 + immediate recovery TELEM to gw1
+        assert(port.tx_frames.back().target_addr == kGw1Addr);
+    }
+
+    // Case B: Battery node single-gateway single-wake KF-188 recovery.
+    // Only rebooted kGw2Addr is alive: replies !accepting on unicast, healthy on broadcast.
+    // Node MUST re-announce HANDOVER (pv 1->2) to kGw2Addr AND send immediate recovery TELEM
+    // in that exact same wake!
+    {
+        MemoryStateStore store;
+        MockEwmPort port;
+        port.advance_clock_on_read_timeout = true;
+        Ewm22mDriver radio(port);
+        NodeConfig cfg = base_config(NodeRoleCode::sensor_battery, kSensorAddr);
+        cfg.primary_gw_short = kGw2Addr;
+        cfg.backup_gw_short = kGw1Addr;
+        cfg.probe_interval_ms = 30000;
+        cfg.probe_timeout_ms = 2000;
+        N3lNode node(cfg, radio, crypto, store);
+        assert(node.begin(0) == NodeResult::ok);
+
+        port.on_tx = [&](const CapturedTx& tx) {
+            FrameHeader h{};
+            if (peek_header(tx.frame.data(), tx.frame.size(), h) != WireError::ok) {
+                return;
+            }
+            if (h.type == FrameType::probe_ping && tx.target_addr == kGw2Addr) {
+                ProbePingPayload p{};
+                assert(open_probe_ping(crypto, kSystemId, cfg.cluster_link_key, tx.frame.data(),
+                                       tx.frame.size(), h, p) == WireError::ok);
+                port.push_rx(make_pong(crypto, cfg.cluster_link_key, kGw2Addr, kSensorAddr,
+                                       h.boot_id, h.seq, p.path_version, p.nonce_u32,
+                                       static_cast<std::uint8_t>(kGwFlagMqttUp | kGwFlagMains)));
+            } else if (h.type == FrameType::probe_ping && tx.target_addr == kShortBroadcast) {
+                ProbePingPayload p{};
+                assert(open_probe_ping(crypto, kSystemId, cfg.cluster_link_key, tx.frame.data(),
+                                       tx.frame.size(), h, p) == WireError::ok);
+                port.push_rx(make_pong(
+                    crypto, cfg.cluster_link_key, kGw2Addr, kSensorAddr, h.boot_id, h.seq,
+                    p.path_version, p.nonce_u32,
+                    static_cast<std::uint8_t>(kGwFlagHealthyMask | kGwFlagMains)));
+            }
+        };
+
+        TelemetrySample sample{};
+        sample.vbat_mv = 4080;
+        port.tx_frames.clear();
+        assert(node.run_battery_cycle(45000, sample, /*allow_probe=*/true) == NodeResult::ok);
+        assert(node.persisted_state().active_gw == kGw2Addr);
+        assert(node.persisted_state().path_ver == 2);
+        assert(node.stats().handovers_completed == 1);
+        assert(node.stats().telem_sent == 2); // Initial dropped TELEM + post-HANDOVER recovery TELEM
+        assert(port.tx_frames.back().target_addr == kGw2Addr);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1290,6 +1421,7 @@ int main() {
     test_m6_07_cold_reboot_recovery_and_stream_fragmentation();
     test_kf181_kf182_kf184_node_regressions();
     test_kf188_gateway_reboot_recovery_dual_and_single_gateway();
-    std::cout << "test_greenhouse_n3l_node: ALL 8 TEST SUITES PASSED\n";
+    test_kf188_battery_cycle_reboot_recovery();
+    std::cout << "test_greenhouse_n3l_node: ALL 9 TEST SUITES PASSED\n";
     return 0;
 }
