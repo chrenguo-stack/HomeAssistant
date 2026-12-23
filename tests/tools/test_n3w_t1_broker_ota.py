@@ -368,7 +368,7 @@ def test_synchronize_ota_roles_idempotent_conflict_and_readback_rollback():
             self.added = 0
             for service in ("manager", "homeassistant"):
                 plan = build_service_identity_plan(system_id=SYSTEM, service=service, generation=1)
-                self.clients[plan.username] = {"username": plan.username, "clientid": plan.client_id, "roles": [{"rolename": plan.role_name}]}
+                self.clients[plan.username] = {"username": plan.username, "clientid": plan.client_id, "roles": [{"rolename": plan.role_name, "priority": 100}]}
                 acls = [
                     {"acltype": a.acl_type, "topic": a.topic, "allow": a.allow, "priority": a.priority}
                     for a in plan.acls
@@ -390,7 +390,25 @@ def test_synchronize_ota_roles_idempotent_conflict_and_readback_rollback():
             out = []
             for cmd in commands:
                 name = cmd["command"]
-                if name == "getClient":
+                if name == "listClients":
+                    out.append({"command": name, "data": {"clients": list(self.clients)}})
+                elif name == "listRoles":
+                    out.append({"command": name, "data": {"roles": list(self.roles)}})
+                elif name == "getDefaultACLAccess":
+                    out.append(
+                        {
+                            "command": name,
+                            "data": {
+                                "acls": [
+                                    {"acltype": "publishClientSend", "allow": False},
+                                    {"acltype": "publishClientReceive", "allow": False},
+                                    {"acltype": "subscribe", "allow": False},
+                                    {"acltype": "unsubscribe", "allow": False},
+                                ]
+                            },
+                        }
+                    )
+                elif name == "getClient":
                     c = self.clients[cmd["username"]]
                     out.append({"command": name, "data": {"client": c}})
                 elif name == "getRole":

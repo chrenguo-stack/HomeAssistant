@@ -60,11 +60,11 @@ def test_ota_control_subscription_preserves_retain_flag(client_class):
     service._publish_ota_surface = Mock()
     service._publish_node_ota_surface = Mock()
     service._publish_n3l_diagnostics = Mock()
-    service._on_connect(client, None, {}, 0, None)
+    service._on_connect(client, None, {}, Mock(is_failure=False), None)
 
     control_topic = t1_homeassistant_ota_control_topic("dev")
     matching = [c for c in client.subscribe.call_args_list if c.args == (control_topic,)]
     assert len(matching) == 1
     options = matching[0].kwargs["options"]
-    assert options.qos == 1
+    assert options.QoS == 1
     assert options.retainAsPublished is True
