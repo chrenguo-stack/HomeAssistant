@@ -136,3 +136,101 @@ def test_retained_canonical_state_cannot_resurrect_retired_node(
     client_class.return_value.publish.assert_not_called()
     assert service.processor.stale_messages(now=NOW) == ()
     service.registration_registry.close()
+
+
+@patch("greenhouse_manager.runtime.mqtt_service.mqtt.Client")
+def test_kf192_inflight_accepted_callback_cannot_republish_after_retirement(
+    client_class: object,
+    tmp_path: Path,
+) -> None:
+    import threading
+
+    from greenhouse_manager.runtime.mqtt_service import PublishMessage
+    from greenhouse_manager.runtime.n3w_multi_ingress_router import MultiIngressResult
+    from greenhouse_manager.runtime.n3w_simplified_isolated_mqtt_service import (
+        N3wSimplifiedIsolatedManagerMqttService,
+    )
+
+    database, retirement_id = retired_database(tmp_path)
+    service = object.__new__(N3wSimplifiedIsolatedManagerMqttService)
+    service.settings = Settings(system_id="greenhouse", pairing_db_path=str(database))
+    service._lifecycle_lock = threading.RLock()
+    service._node_publish_locks = {}
+    service.registration_registry = RegistrationRegistry(database)
+    service.discovery = Mock()
+    service.discovery.retirement_messages.return_value = (
+        PublishMessage(f"homeassistant/device/{NODE_ID}/config", b"", qos=1, retain=True),
+        PublishMessage(f"homeassistant/binary_sensor/{NODE_ID}_connectivity/config", b"", qos=1, retain=True),
+    )
+    service.discovery.messages_for_telemetry.return_value = (
+        PublishMessage(f"homeassistant/device/{NODE_ID}/config", b'{"name":"ghost"}', qos=1, retain=True),
+    )
+    service.ha_node_ota = None
+    service.node_ota_manager = None
+    service.ha_n3l = None
+    service.n3l_ingress = None
+    service.processor = Mock()
+    service.processor.retirement_messages.return_value = (
+        PublishMessage(f"gh/v1/greenhouse/state/{NODE_ID}/telemetry", b"", qos=1, retain=True),
+    )
+
+    retained: dict[str, bytes] = {
+        f"homeassistant/device/{NODE_ID}/config": b'{"name":"old"}',
+    }
+    first_tombstone_sent = threading.Event()
+    release_cleanup = threading.Event()
+
+    def fake_publish(message: PublishMessage, *, wait_for_ack: bool = False) -> bool:
+        if message.payload == b"" and not first_tombstone_sent.is_set():
+            first_tombstone_sent.set()
+            assert release_cleanup.wait(timeout=3)
+        if message.retain:
+            if message.payload == b"":
+                retained.pop(message.topic, None)
+            else:
+                retained[message.topic] = (
+                    message.payload if isinstance(message.payload, bytes) else b"nonempty"
+                )
+        return True
+
+    service._publish = fake_publish
+    cleanup_thread = threading.Thread(target=service._process_retirement_jobs)
+    cleanup_thread.start()
+    assert first_tombstone_sent.wait(timeout=3)
+
+    stale_result = MultiIngressResult(
+        status="accepted",
+        source="direct",
+        node_id=NODE_ID,
+        gateway_id=None,
+        dedup_key="boot_0000000000000001:1",
+        code=None,
+        detail=None,
+        messages=(
+            PublishMessage(
+                f"gh/v1/greenhouse/state/{NODE_ID}/telemetry",
+                telemetry(),
+                qos=1,
+                retain=True,
+            ),
+        ),
+    )
+    callback_done = threading.Event()
+
+    def run_callback() -> None:
+        service._handle_simplified_result(stale_result)
+        callback_done.set()
+
+    cb_thread = threading.Thread(target=run_callback)
+    cb_thread.start()
+    # Callback must block behind the per-node lock while retirement publishes tombstones.
+    assert not callback_done.wait(timeout=0.05)
+
+    release_cleanup.set()
+    cleanup_thread.join(timeout=3)
+    cb_thread.join(timeout=3)
+    assert callback_done.is_set()
+    assert retained == {}
+    assert service.registration_registry.get_retirement_job(retirement_id).state is RetirementState.COMPLETED
+    service.discovery.messages_for_telemetry.assert_not_called()
+    service.registration_registry.close()
