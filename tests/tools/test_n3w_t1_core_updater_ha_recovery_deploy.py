@@ -905,7 +905,7 @@ def test_factory_enrollment_retry_and_watermark(factory, tmp_path, monkeypatch, 
     assert all(p.read_bytes() == raw for p, raw in before.items())
     assert launcher.read_bytes() == (folder / "launcher/launcher.pyz").read_bytes()
     accepted.unlink()
-    with pytest.raises(FileNotFoundError):
+    with pytest.raises(UpdaterV2Error, match="updater_accepted_program_missing"):
         deploy._enroll_factory(root, *inputs)
     assert not accepted.exists()
 
