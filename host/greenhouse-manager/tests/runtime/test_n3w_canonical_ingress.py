@@ -202,8 +202,14 @@ def test_kf194_trims_replay_seen_to_64_seq_window_and_on_startup(tmp_path: Path)
             ingress_allowed=lambda _node_id: True,
         )
         assert canonical.snapshot(NODE_ID).seq == 200
-        assert canonical.process(node_id=NODE_ID, boot_id=boot(10), seq=10, source="direct", now=NOW).code == "stale_sequence"
-        assert canonical.process(node_id=NODE_ID, boot_id=boot(10), seq=200, source="direct", now=NOW).status == "duplicate"
+        stale = canonical.process(
+            node_id=NODE_ID, boot_id=boot(10), seq=10, source="direct", now=NOW
+        )
+        assert stale.code == "stale_sequence"
+        dup = canonical.process(
+            node_id=NODE_ID, boot_id=boot(10), seq=200, source="direct", now=NOW
+        )
+        assert dup.status == "duplicate"
         assert replay.audit()["status"] == "passed"
 
     # Sparse/jumped sequences trim everything <= max_seq - 64.
