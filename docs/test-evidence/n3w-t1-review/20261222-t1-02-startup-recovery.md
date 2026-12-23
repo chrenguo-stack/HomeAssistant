@@ -55,3 +55,24 @@ python -m pytest -q -rs --tb=short tests/tools/test_n3w_{broker_ingress_guard_li
 4. 暂时失败采用有界退避，超时保留原因和待处理状态。网络再次失效立即终止本次恢复。人工停机、许可拒绝与故障超时分别记录，避免持续重启。
 
 **回归与回退** 扩展 check_service_recovery.py 的命令序列断言，再用真实 systemd 测正常恢复、重复通知、慢认证、人工停机、维护中断及并发 OTA。确认主动停止的服务未被拉起，保护失败期间无对外暴露。回退时停用新增恢复任务并恢复原单元，保留网络保护和待核查记录。
+
+---
+
+## 审议意见 [AGY]
+
+2026-12-23 · REVIEW_ONLY · 原则：**保稳定、不增加不必要的系统复杂度**。
+
+1. **同意问题定位**：核对 [90-n3wfc4-broker-ingress-guard](../../../infra/n3w-t1/NetworkManager/dispatcher.d/90-n3wfc4-broker-ingress-guard) 与 [n3wfc4-services-activation.service](../../../infra/n3w-t1/systemd/n3wfc4-services-activation.service) 后确认问题属实。网络保护失败时脚本执行 `systemctl stop n3wfc4-broker-activation.service`，因 `Requires=` 会级联停止应用组；下次网络事件恢复时脚本只 `start` Broker，应用组可能停留在停止状态。
+2. **反对拟议方案的过度设计**：拟议方案计划新增“独立短时恢复任务 + 事件序号 + 启动周期状态文件 + 有界退避重试循环 + 维护取消接口”。这相当于在 systemd 之上再自建一套服务编排状态机，会引入新的并发状态漂移、锁竞争和排障黑盒，风险高于原问题本身。
+3. **推荐最小稳定替代方案（约 10–15 行 Shell，零新增服务）**：
+   - 在 [90-n3wfc4-broker-ingress-guard](../../../infra/n3w-t1/NetworkManager/dispatcher.d/90-n3wfc4-broker-ingress-guard) 的失败分支（执行 `systemctl stop n3wfc4-broker-activation.service` 之前），先检查 `systemctl --quiet is-active n3wfc4-services-activation.service`：
+     - 若原本处于活跃态，则在内存文件系统 `/run/` 下写一个极简标记文件（如 `/run/n3wfc4-guard-stopped-services`），再停止 Broker；若原本已人工停机或未初始化，则不写标记（注意重复失败时不清除既有标记）。
+   - 在成功分支（`systemctl start n3wfc4-broker-activation.service` 成功后），若该 `/run/` 标记存在，则直接执行 `systemctl start --no-block n3wfc4-services-activation.service` 并清理标记。
+   - **为什么该方案更稳更简**：
+     - `/run/` 为 tmpfs，主机重启自动消失，天然杜绝跨启动周期脏状态；
+     - 人工停机与未初始化主机不会写标记，绝不误拉起；
+     - 拉起仍走既有 systemd 单元，完整经过现有 `ExecCondition`（OTA 维护门禁自动拦截）和 120 秒 Broker 认证就绪 `ExecStartPre`，零绕过、零重复造轮子；
+     - 不新增任何常驻/定时 systemd 单元，回退只需还原一个 dispatcher 脚本。
+
+—— **[AGY]**
+
