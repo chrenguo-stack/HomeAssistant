@@ -1,20 +1,20 @@
-### 2026-12-23 — N3-W T1 整改方案 V2.0（13 项 OPEN / REVIEW_ONLY）
+### 2026-12-23 — N3-W T1 整改方案 V2.0（13 项：云端整改与联合回归完成，待备用 T1 实机签收）
 
-[方案定稿与历史编号映射](../test-evidence/n3w-t1-review/REMEDIATION.md)。以下均待实施或验证，所列为原始复核证据，后缀统一省略 EV-20261222-。
+[方案定稿与历史编号映射](../test-evidence/n3w-t1-review/REMEDIATION.md) · [云端联合验收与备用 T1 交接报告](../test-evidence/n3w-t1-fix-d/ACCEPTANCE_AND_LIVE_HANDOFF.md)。云端证据：`EV-20261223-002`（`#850`）、`003`（`#851`）、`004`（`#852`）、`005`（`#853`）、`006`（`T1-FIX-D`）；以下原始复核证据后缀统一省略 `EV-20261222-`，均保留追溯且不作为整改通过证据。未过备用 T1 实机的 P1 项不提前关闭。
 
-- KF-201（P1）[出厂装配](../test-evidence/n3w-t1-review/20261222-t1-software-ota-review.md) · 051、052、053、054
-- KF-190（P1）[默认角色最小授权](../test-evidence/n3w-t1-review/20261222-t1-03-broker.md) · 021、022
-- KF-199（P1）[激活期间专用锁](../test-evidence/n3w-t1-review/20261222-t1-08-updater.md) · 043、044
-- KF-200（P3）[终态与程序可用性分离](../test-evidence/n3w-t1-review/20261222-t1-08-updater.md) · 043、044、047、048
-- KF-189（P1）[网络保护后的按需恢复](../test-evidence/n3w-t1-review/20261222-t1-02-startup-recovery.md) · 017
-- KF-191（P1）[证书续签与回退](../test-evidence/n3w-t1-review/20261222-t1-03-broker.md) · 021、022
-- KF-192（P1）[节点退役与并发发布](../test-evidence/n3w-t1-review/20261222-t1-04-manager.md) · 025、026、029、030
-- KF-193（P2）[周期遥测尽力交付](../test-evidence/n3w-t1-review/20261222-t1-04-manager.md) · 025、026
-- KF-194（P2）[自动限制去重明细](../test-evidence/n3w-t1-review/20261222-t1-04-manager.md) · 025、026
-- KF-195（P2）[HA 离线退役](../test-evidence/n3w-t1-review/20261222-t1-05-home-assistant.md) · 029、030
-- KF-196（P3）[升级按钮](../test-evidence/n3w-t1-review/20261222-t1-06-ota.md) · 033、034
-- KF-197（P2）[历史数据保护](../test-evidence/n3w-t1-review/20261222-t1-07-ha-usb.md) · 039、040
-- KF-198（P3）[USB 容量记录](../test-evidence/n3w-t1-review/20261222-t1-07-ha-usb.md) · 039、040
+- KF-201（P1 · 隔离通过待实机 · `#850`/`#851`）[出厂装配](../test-evidence/n3w-t1-review/20261222-t1-software-ota-review.md) · 051、052、053、054
+- KF-190（P1 · 隔离通过待实机 · `#851`）[默认角色最小授权](../test-evidence/n3w-t1-review/20261222-t1-03-broker.md) · 021、022
+- KF-199（P1 · 隔离通过待实机 · `#852`）[激活期间专用锁](../test-evidence/n3w-t1-review/20261222-t1-08-updater.md) · 043、044
+- KF-200（P3 · 云端边界回归通过待实机合拢 · `#852`）[终态与程序可用性分离](../test-evidence/n3w-t1-review/20261222-t1-08-updater.md) · 043、044、047、048
+- KF-189（P1 · 隔离通过待实机 · `#852`）[网络保护后的按需恢复](../test-evidence/n3w-t1-review/20261222-t1-02-startup-recovery.md) · 017
+- KF-191（P1 · 隔离通过待实机 · `#852`）[证书续签与回退](../test-evidence/n3w-t1-review/20261222-t1-03-broker.md) · 021、022
+- KF-192（P1 · 隔离通过待实机 · `#853`）[节点退役与并发发布](../test-evidence/n3w-t1-review/20261222-t1-04-manager.md) · 025、026、029、030
+- KF-193（P2 · 评审接受限制 · `#853`）[周期遥测尽力交付](../test-evidence/n3w-t1-review/20261222-t1-04-manager.md) · 025、026
+- KF-194（P2 · 隔离通过待实机 · `#853`）[自动限制去重明细](../test-evidence/n3w-t1-review/20261222-t1-04-manager.md) · 025、026
+- KF-195（P2 · 评审接受限制 · `#853`）[HA 离线退役](../test-evidence/n3w-t1-review/20261222-t1-05-home-assistant.md) · 029、030
+- KF-196（P3 · 云端边界回归通过待实机合拢 · `#853`）[升级按钮](../test-evidence/n3w-t1-review/20261222-t1-06-ota.md) · 033、034
+- KF-197（P2 · 隔离通过待实机 · `#853`）[历史数据保护](../test-evidence/n3w-t1-review/20261222-t1-07-ha-usb.md) · 039、040
+- KF-198（P3 · 云端边界回归通过待实机合拢 · `#853`）[USB 容量记录](../test-evidence/n3w-t1-review/20261222-t1-07-ha-usb.md) · 039、040
 
 ### 2026-12-14 — KF-178 N3-W 远端 ESP-NOW 子节点无无线授时导致 LCD 右下角常显 `--:--` 及午夜 DLI 不清零（OPEN / DEFERRED：登记留档，待 N3-L 完成后补充开发）
 
