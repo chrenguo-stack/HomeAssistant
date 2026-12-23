@@ -965,6 +965,7 @@ def test_empty_factory_composes_and_retries_with_real_manager(factory, monkeypat
 
     def sync(expected, system_id, verify):
         assert expected == image and system_id == "fixture" and events[-1] == "probe"
+        assert (sock.parent / "factory-pending").is_file()
         events.append("sync")
         return verify()
 
@@ -991,11 +992,13 @@ def test_empty_factory_composes_and_retries_with_real_manager(factory, monkeypat
     if failure:
         with pytest.raises(UpdaterError, match="monitoring_self_test_failed"):
             install()
+        assert (sock.parent / "factory-pending").is_file()
         assert active.read_bytes() == base and env_path.read_bytes() == original_env
         proof.verdict = "PASS"
     assert install()["status"] == "CANDIDATE_RUNTIME_ACTIVATED"
     assert install()["status"] == "REGISTERED_RUNTIME_VERIFIED"
     assert events[-2:] == ["probe", "sync"]
+    assert not (sock.parent / "factory-pending").exists()
     with monkeypatch.context() as patch:
         for key, value in render(active)["services"]["manager"]["environment"].items():
             patch.setenv(key, value)

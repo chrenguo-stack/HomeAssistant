@@ -1066,7 +1066,6 @@ def install_factory(package, authority, *, root=Path("/"), systemctl=_systemctl,
         if (not re.fullmatch(r"[A-Za-z0-9_-]{3,64}", system_id)
                 or (enabled and not registered)
                 or (not enabled and manager["image_id"] != binding["manager_image_id"])):
-
             raise UpdaterError("factory_manager_binding_invalid")
         _enroll_factory(root, payload, files, manifest, slot, trust)
         recovery = work / "recovery"
@@ -1105,7 +1104,16 @@ def install_factory(package, authority, *, root=Path("/"), systemctl=_systemctl,
             return activate_candidate_runtime(recovery, digest, root=root, systemctl=systemctl,
                                               runtime=runtime, render=render)
 
-        return sync_roles(binding["manager_image_id"], system_id, verify)
+        # The read-only IPC mount is already shared with Manager. Keep control
+        # closed across service restarts until both role and runtime checks pass.
+        pending = root / IPC_SOCKET.parent.relative_to("/") / "factory-pending"
+        marker = b"factory verification pending\n"
+        if not _validate_path(root, pending, marker):
+            _publish(pending, marker, [])
+        result = sync_roles(binding["manager_image_id"], system_id, verify)
+        pending.unlink()
+        _sync_directory(pending.parent)
+        return result
 
 
 def bundle_main() -> int:
