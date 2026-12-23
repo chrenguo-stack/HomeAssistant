@@ -568,3 +568,79 @@ def test_legacy_ipc_only_accepts_idle_or_terminal_replies(tmp_path, monkeypatch,
         finally:
             server.join(timeout=3)
             assert not server.is_alive()
+
+
+@pytest.mark.parametrize("cut", ["normal", "before", "after", "written", "recovery", "fork"])
+def test_ipc_switch_process_output(ready_switch, tmp_path, cut):
+    state, releases, _, _, activation, record = ready_switch
+    write_record(activation, {**record, "phase": "SWITCHING"})
+    # The lock holder is a separate process. The fork child stays alive across owner death.
+    controller = subprocess.Popen(
+        [sys.executable, "-c", """
+import os, sys
+from pathlib import Path
+import n3w_t1_core_updater_bootstrap as b
+from contextlib import nullcontext
+root = Path(sys.argv[1])
+with b._controller(root), (nullcontext() if sys.argv[2] == 'recovery' else b._controller(root, switch=True)):
+    if sys.argv[2] == 'fork' and os.fork() == 0:
+        os.close(1)
+        sys.stdin.read()
+        os._exit(0)
+    print('ready', flush=True)
+    sys.stdin.read()
+""", str(state), cut], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        env={**os.environ, "PYTHONPATH": str(ROOT / "tools")},
+    )
+    try:
+        assert controller.stdout.readline() == "ready\n"
+        if cut == "fork":
+            controller.kill()
+            controller.wait(timeout=5)
+        command = [sys.executable, "-c", """
+import os, sys, time
+from pathlib import Path
+import n3w_t1_core_updater_bootstrap as b
+state, releases = map(Path, sys.argv[1:3])
+pid, cut = int(sys.argv[3]), sys.argv[4]
+probe, write, execute = b._switch_held, b._write_record, os.execv
+def kill():
+    os.kill(pid, 9)
+    for _ in range(500):
+        if not probe(state):
+            return
+        time.sleep(.005)
+    raise RuntimeError('switch lock not released')
+def check(root):
+    if cut == 'before':
+        kill()
+    held = probe(root)
+    if cut == 'after' and held:
+        kill()
+    return held
+def publish(*args):
+    write(*args)
+    if cut == 'written' and args[-1]['phase'] == 'VERIFYING':
+        kill()
+def launch(*args):
+    if cut == 'exec':
+        kill()
+    execute(*args)
+b._switch_held, b._write_record, os.execv = check, publish, launch
+sys.exit(b.main(['--serve-ipc'], state_root=state, releases=releases))
+""", str(state), str(releases), str(controller.pid), cut]
+        result = subprocess.run(command, text=True, capture_output=True, timeout=8,
+                                env={**os.environ, "PYTHONPATH": str(ROOT / "tools")})
+        assert result.returncode == 0, result.stderr
+        if cut == "normal":
+            assert result.stdout.strip() == "trial candidate process"
+            second = subprocess.check_output(command, text=True, timeout=8,
+                                             env={**os.environ, "PYTHONPATH": str(ROOT / "tools")})
+            assert second.strip() == "accepted predecessor process"
+        else:
+            assert result.stdout.strip() == "accepted predecessor process"
+            assert json.loads(activation.read_bytes())["phase"] == "RESTORING"
+    finally:
+        controller.stdin.close()
+        controller.wait(timeout=5)
+        controller.stdout.close()
