@@ -1815,6 +1815,7 @@ def cli(argv: Sequence[str] | None = None) -> int:
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--check-application-start", action="store_true")
     action.add_argument("--manager-recovery-capability", action="store_true")
+    action.add_argument("--manager-n3l-capability", action="store_true")
     action.add_argument("--manager-target-acceptance-capability", action="store_true")
     action.add_argument("--check-broker-start", action="store_true")
     action.add_argument("--check-broker-cert-lifecycle", action="store_true")
@@ -1843,6 +1844,11 @@ def cli(argv: Sequence[str] | None = None) -> int:
             print(MANAGER_RECOVERY_GUARD)
             return 0
         return 1
+    if args.manager_n3l_capability:
+        from n3w_t1_core_updater_manager_data import N3L_CAPABILITY
+
+        print(N3L_CAPABILITY)
+        return 0
     if args.manager_target_acceptance_capability:
         from n3w_t1_core_updater_manager_data import MANAGER_TARGET_ACCEPTANCE_CAPABILITY
         from n3w_t1_core_updater_v2 import MultiComponentCoreUpdater

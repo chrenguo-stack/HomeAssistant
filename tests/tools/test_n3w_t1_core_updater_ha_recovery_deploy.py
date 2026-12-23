@@ -947,9 +947,12 @@ def test_empty_factory_composes_and_retries_with_real_manager(factory, monkeypat
         ), env=env))
 
     def check_runtime(ota):
+        import n3w_t1_core_updater_host as updater_host
         import n3w_t1_f4_activation_host as host
 
         services = render(active)["services"]
+        assert updater_host.N3L_ROOT in updater_host._compose_data_binds(services["manager"])
+        updater_host._validate_manager_data_paths(services["manager"]["environment"])
         for name in ("homeassistant", "manager"):
             spec = services[name]
             doc = {
