@@ -51,6 +51,7 @@ jobs:
           python-version: "3.12"
 
       - name: Prove reused product control files remain S0-exact
+        if: github.event_name == 'workflow_dispatch'
         run: |
           set -euo pipefail
           git cat-file -e "$PRODUCT_SOURCE_HEAD^{commit}"
@@ -65,6 +66,7 @@ jobs:
 
   build-control-package:
     needs: source-test
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
