@@ -272,6 +272,11 @@ def _read_activation(directory: int) -> dict | None:
     return record
 
 
+def _business_releases() -> Path:
+    # Never derive the trusted program directory from a mutable state record.
+    return RELEASES_ROOT
+
+
 def require_updater_idle(root: Path) -> None:
     """Called with the existing host lock before allowing a new business write."""
     directory = _private_directory(root)
@@ -281,6 +286,7 @@ def require_updater_idle(root: Path) -> None:
             if record["phase"] in ACTIVE_PHASES:
                 raise BootstrapError("updater_maintenance_active")
             _validated_installation(directory, record)
+            _require_accepted_program(_business_releases(), record)
     finally:
         os.close(directory)
 
@@ -305,6 +311,17 @@ def _verified_pyz(releases: Path, slot: Slot) -> Path:
     if len(raw) != entry.st_size or hashlib.sha256(raw).hexdigest() != slot.pyz_sha256:
         raise BootstrapError("updater_slot_digest_mismatch")
     return path
+
+
+def _require_accepted_program(releases: Path, record: dict) -> None:
+    try:
+        _verified_pyz(releases, Slot.read(record["accepted"]))
+    except FileNotFoundError as error:
+        raise BootstrapError("updater_accepted_program_missing") from error
+    except (OSError, RuntimeError) as error:
+        if isinstance(error, BootstrapError) and str(error) == "updater_slot_digest_mismatch":
+            raise BootstrapError("updater_accepted_program_digest_mismatch") from error
+        raise BootstrapError("updater_accepted_program_unreadable") from error
 
 
 def _boot_sha256() -> str:
@@ -747,6 +764,15 @@ def activate_trial(root: Path, releases: Path, runtime: HostRuntime, *, host_roo
 def resume_recovery(root: Path, releases: Path, runtime: HostRuntime, *, force: bool = False) -> dict:
     with _controller(root):
         phase = _finish_recovery(root, releases, runtime, force=force)
+        if phase in TERMINAL_PHASES:
+            with _locked_state(root) as directory:
+                record = _required_activation(directory)
+                if record["phase"] != phase:
+                    raise BootstrapError("updater_trial_state_changed")
+                try:
+                    _require_accepted_program(releases, record)
+                except BootstrapError as error:
+                    return {"phase": phase, "recovery_required": True, "reason": str(error)}
     return {"phase": phase, "recovery_required": phase in ACTIVE_PHASES}
 
 
@@ -784,7 +810,7 @@ def main(
                 else resume_recovery(state_root, releases, runtime, force=args == [RECOVERY_COMMAND])
             )
             print(json.dumps(result, sort_keys=True))
-            return int(activating and result["phase"] != "COMMITTED")
+            return int("reason" in result or (activating and result["phase"] != "COMMITTED"))
         try:
             path, phase = select_updater(state_root, releases, ipc=args == ["--serve-ipc"])
             if args == ["--serve-ipc"] and phase == "VERIFYING":

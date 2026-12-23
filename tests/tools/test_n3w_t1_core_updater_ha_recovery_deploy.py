@@ -806,9 +806,10 @@ def test_recovery_install_can_retry_after_reload_failure(package, tmp_path):
 
 
 @pytest.fixture
-def factory(tmp_path):
+def factory(tmp_path, monkeypatch):
     import base64
 
+    import n3w_t1_core_updater_bootstrap as bootstrap
     import n3w_t1_core_updater_self_update as updater
     import n3w_t1_core_updater_signed_release as business
     from test_n3w_t1_core_updater_release_contract import make_signer
@@ -832,6 +833,7 @@ def factory(tmp_path):
     policy.chmod(0o600)
     root = tmp_path / "host"
     root.mkdir()
+    monkeypatch.setattr(bootstrap, "_business_releases", lambda: root / bootstrap.RELEASES_ROOT.relative_to("/"))
     return folder, policy, root, image
 
 

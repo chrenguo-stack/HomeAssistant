@@ -33,10 +33,11 @@ def write_record(path: Path, record: dict) -> None:
 
 
 @pytest.fixture
-def host(tmp_path):
+def host(tmp_path, monkeypatch):
     state = tmp_path / "state"
     state.mkdir(mode=0o700)
     releases = tmp_path / "releases"
+    monkeypatch.setattr(bootstrap, "RELEASES_ROOT", releases)
     previous = releases / "0.1.0" / "ha-recovery.pyz"
     previous.parent.mkdir(parents=True)
     with ZipFile(previous, "w") as archive:
@@ -644,3 +645,31 @@ sys.exit(b.main(['--serve-ipc'], state_root=state, releases=releases))
         controller.stdin.close()
         controller.wait(timeout=5)
         controller.stdout.close()
+
+
+@pytest.mark.parametrize("phase", ["COMMITTED", "ROLLED_BACK"])
+@pytest.mark.parametrize("fault", ["missing", "unreadable", "digest_mismatch"])
+def test_terminal_health_does_not_rewrite_accepted_history(ready_switch, tmp_path, phase, fault):
+    state, releases, previous, candidate, activation, _ = ready_switch
+    runtime = IsolatedRuntime(state, releases, previous, fault="candidate_start" if phase == "ROLLED_BACK" else None)
+    assert bootstrap.activate_trial(state, releases, runtime, host_root=tmp_path)["phase"] == phase
+    path = candidate if phase == "COMMITTED" else previous
+    records = (activation, state / bootstrap.INSTALLED_RECORD)
+    before = [p.read_bytes() for p in records]
+    original = path.read_bytes()
+    if fault == "missing":
+        path.unlink()
+    elif fault == "unreadable":
+        path.chmod(0o666)
+    else:
+        path.write_bytes(b"not the accepted slot")
+    code = "updater_accepted_program_" + fault
+    assert bootstrap.resume_recovery(state, releases, runtime) == {
+        "phase": phase, "recovery_required": True, "reason": code,
+    }
+    with pytest.raises(UpdaterV2Error, match=code):
+        V2StateStore(state).require_idle()
+    assert [p.read_bytes() for p in records] == before
+    path.write_bytes(original)
+    path.chmod(0o644)
+    V2StateStore(state).require_idle()

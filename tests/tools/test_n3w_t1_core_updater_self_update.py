@@ -354,11 +354,12 @@ def test_independent_bootstrap_artifact_never_expands_the_signed_recovery_zip(of
 
 
 @pytest.fixture
-def enrolled_host(offer, tmp_path):
+def enrolled_host(offer, tmp_path, monkeypatch):
     import n3w_t1_core_updater_bootstrap as bootstrap
 
     host = tmp_path / "host"
     releases = host / "opt/n3w-t1-core-updater/releases"
+    monkeypatch.setattr(bootstrap, "_business_releases", lambda: releases)
     previous = releases / "0.1.0" / deploy.ARCHIVE
     previous.parent.mkdir(parents=True)
     previous.write_bytes(offer.installed.read_bytes())
