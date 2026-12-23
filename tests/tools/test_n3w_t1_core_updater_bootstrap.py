@@ -414,7 +414,12 @@ def test_reboot_reconciles_each_switch_boundary(
     assert bootstrap.select_updater(state, releases, ipc=True) == (
         selected, "COMMITTED" if committed else "RESTORING",
     )
-    assert bootstrap.resume_recovery(state, releases, retry) == {"phase": outcome, "recovery_required": False}
+    assert bootstrap.resume_recovery(state, releases, retry) == {
+        "phase": outcome,
+        "recovery_required": False,
+        "accepted_slot_available": True,
+        "accepted_slot_error": None,
+    }
     assert retry.restarts == ([] if committed else [previous])
     terminal_bytes = activation.read_bytes()
     assert bootstrap.resume_recovery(state, releases, retry, force=True)["phase"] == outcome
@@ -568,3 +573,76 @@ def test_legacy_ipc_only_accepts_idle_or_terminal_replies(tmp_path, monkeypatch,
         finally:
             server.join(timeout=3)
             assert not server.is_alive()
+
+
+def test_kf199_recovery_holding_controller_lock_never_selects_orphaned_candidate(ready_switch):
+    state, releases, previous, candidate, activation, trial = ready_switch
+    # Simulate activator dying right after writing SWITCHING.
+    switching = {**trial, "phase": "SWITCHING"}
+    activation.write_text(json.dumps(switching, sort_keys=True) + "\n", encoding="utf-8")
+
+    # Even while recovery holds updater-controller.lock, updater-switch.lock is FREE.
+    with bootstrap._controller(state):
+        selected, phase = bootstrap.select_updater(state, releases, ipc=True)
+        assert selected == previous
+        assert phase == "RESTORING"
+
+    # When activator holds updater-switch.lock during SWITCHING, candidate is selected once.
+    activation.write_text(json.dumps(switching, sort_keys=True) + "\n", encoding="utf-8")
+    with bootstrap._switch_permit(state):
+        selected, phase = bootstrap.select_updater(state, releases, ipc=True)
+        assert selected == candidate
+        assert phase == "VERIFYING"
+        assert json.loads(activation.read_bytes())["phase"] == "VERIFYING"
+
+
+@pytest.mark.parametrize("terminal_phase", ["COMMITTED", "ROLLED_BACK"])
+@pytest.mark.parametrize("fault,expected_error", [
+    ("missing", "updater_accepted_slot_missing"),
+    ("unreadable", "updater_accepted_slot_unreadable"),
+    ("drift", "updater_slot_digest_mismatch"),
+])
+def test_kf200_terminal_slot_fault_blocks_writes_and_reports_unavailability(
+    ready_switch, tmp_path, terminal_phase, fault, expected_error,
+):
+    from n3w_t1_core_updater_v2_common import UpdaterV2Error
+    from n3w_t1_core_updater_v2_state import V2StateStore
+
+    state, releases, previous, candidate, activation, _trial = ready_switch
+    runtime = IsolatedRuntime(state, releases, previous)
+    if terminal_phase == "COMMITTED":
+        assert bootstrap.activate_trial(state, releases, runtime, host_root=tmp_path)["phase"] == "COMMITTED"
+        active_path = candidate
+    else:
+        assert bootstrap.resume_recovery(state, releases, runtime, force=True)["phase"] == "ROLLED_BACK"
+        active_path = previous
+
+    activation = state / bootstrap.ACTIVATION_RECORD
+    installed = state / bootstrap.INSTALLED_RECORD
+    before_activation = activation.read_bytes()
+    before_installed = installed.read_bytes()
+
+    try:
+        if fault == "missing":
+            active_path.unlink()
+        elif fault == "unreadable":
+            active_path.chmod(0o000)
+        else:
+            active_path.write_bytes(b"corrupted-slot-bytes")
+
+        result = bootstrap.resume_recovery(state, releases, runtime)
+        assert result == {
+            "phase": terminal_phase,
+            "recovery_required": False,
+            "accepted_slot_available": False,
+            "accepted_slot_error": expected_error,
+        }
+        assert activation.read_bytes() == before_activation
+        assert installed.read_bytes() == before_installed
+        with pytest.raises(bootstrap.BootstrapError, match=expected_error):
+            bootstrap.require_updater_idle(state, releases=releases)
+        with pytest.raises(UpdaterV2Error, match=expected_error):
+            V2StateStore(state, releases_root=releases).require_updater_idle()
+    finally:
+        if fault == "unreadable" and active_path.exists():
+            active_path.chmod(0o644)

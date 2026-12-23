@@ -143,8 +143,9 @@ def _read_archive(directory: int, name: str, schema: str, digest: str) -> dict[s
 
 
 class V2StateStore:
-    def __init__(self, root: Path = STATE_ROOT_V2) -> None:
+    def __init__(self, root: Path = STATE_ROOT_V2, *, releases_root: Path | None = None) -> None:
         self.root = root
+        self.releases_root = releases_root
         self.path = root / "upgrade.json"
         self.legacy_path = root / "manager-upgrade.json"
         self.ha_usb_path = root / HA_USB_ACTIVE_FILE_GUARD
@@ -303,7 +304,7 @@ class V2StateStore:
         from n3w_t1_core_updater_bootstrap import BootstrapError, require_updater_idle
 
         try:
-            require_updater_idle(self.root)
+            require_updater_idle(self.root, releases=self.releases_root)
         except BootstrapError as error:
             raise UpdaterV2Error(str(error)) from error
         except OSError as error:

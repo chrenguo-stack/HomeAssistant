@@ -1679,6 +1679,46 @@ def maintenance_submit_approved_release(
     )
 
 
+_GUARD_STOPPED_SERVICES_MARKER = Path("/run/n3wfc4-guard-stopped-services")
+
+
+def _resume_guard_stopped_services(
+    marker: Path = _GUARD_STOPPED_SERVICES_MARKER,
+    *,
+    systemctl: Callable[..., subprocess.CompletedProcess[bytes]] = subprocess.run,
+) -> str:
+    """Resume application services stopped by the network guard once Broker is active."""
+    if not marker.exists():
+        return "NO_MARKER"
+    services = systemctl(
+        ("/usr/bin/systemctl", "--quiet", "is-active", SERVICES_UNIT),
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=15,
+    )
+    if services.returncode == 0:
+        marker.unlink(missing_ok=True)
+        return "CLEARED_ACTIVE"
+    broker = systemctl(
+        ("/usr/bin/systemctl", "--quiet", "is-active", "n3wfc4-broker-activation.service"),
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=15,
+    )
+    if broker.returncode == 0:
+        systemctl(
+            ("/usr/bin/systemctl", "start", "--no-block", SERVICES_UNIT),
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+        )
+        return "START_REQUESTED"
+    return "WAITING_BROKER"
+
+
 def main(
     *, application_condition: bool = False, pending_only: bool = False,
     install_requested: bool = False, serve_ipc: bool = False,
@@ -1774,6 +1814,8 @@ def main(
         if pending_only and status == "NO_PENDING_RECOVERY":
             from n3w_t1_core_updater_product_intent import ProductIntents
             status = ProductIntents(manager_store).dispatch(LocalHost())
+            if status == "NO_PENDING_RECOVERY":
+                _resume_guard_stopped_services()
     except HaRecoveryMediaRequired:
         print(json.dumps({"status": "RECOVERY_MEDIA_REQUIRED"}))
         return 0

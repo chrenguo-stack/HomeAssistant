@@ -26,6 +26,7 @@ INSTALLED_RECORD = "updater-installed.json"
 INSTALLED_SCHEMA = "gh.n3w-t1-core-updater-installed/1"
 MIGRATION_RECORD = "updater-migration.json"
 MIGRATION_SCHEMA = "gh.n3w-t1-updater-migration/1"
+SWITCH_LOCK = "updater-switch.lock"
 RECOVERY_COMMAND = "--recover-updater"
 RESUME_COMMAND = "--resume-updater-recovery"
 CHECK_TRIAL_COMMAND = "--check-updater-trial"
@@ -53,6 +54,10 @@ class BootstrapError(RuntimeError):
 
 class ControllerBusy(BootstrapError):
     """Another controller owns the active switch."""
+
+
+class SwitchPermitBusy(BootstrapError):
+    """The active trial activator holds the dedicated switch permit."""
 
 
 class StateLockBusy(BlockingIOError):
@@ -140,6 +145,35 @@ def _controller(root: Path):
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as error:
                 raise ControllerBusy("updater_controller_busy") from error
+            yield
+        finally:
+            os.close(descriptor)
+    finally:
+        os.close(directory)
+
+
+@contextmanager
+def _switch_permit(root: Path):
+    """Dedicated lock held ONLY by activate_trial across SWITCHING; never acquired by recovery."""
+    directory = _private_directory(root)
+    try:
+        descriptor = os.open(
+            SWITCH_LOCK,
+            os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+            0o600,
+            dir_fd=directory,
+        )
+        try:
+            entry = os.fstat(descriptor)
+            if (
+                not stat.S_ISREG(entry.st_mode) or stat.S_IMODE(entry.st_mode) != 0o600
+                or entry.st_uid != os.geteuid() or entry.st_nlink != 1
+            ):
+                raise BootstrapError("updater_switch_lock_invalid")
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise SwitchPermitBusy("updater_switch_permit_busy") from error
             yield
         finally:
             os.close(descriptor)
@@ -251,7 +285,20 @@ def _read_activation(directory: int) -> dict | None:
     return record
 
 
-def require_updater_idle(root: Path) -> None:
+def _check_accepted_slot(releases: Path, slot: Slot) -> tuple[bool, str | None]:
+    """Return (available, error_code) without mutating activation records."""
+    try:
+        _verified_pyz(releases, slot)
+    except FileNotFoundError:
+        return False, "updater_accepted_slot_missing"
+    except OSError:
+        return False, "updater_accepted_slot_unreadable"
+    except BootstrapError as error:
+        return False, str(error)
+    return True, None
+
+
+def require_updater_idle(root: Path, *, releases: Path | None = None) -> None:
     """Called with the existing host lock before allowing a new business write."""
     directory = _private_directory(root)
     try:
@@ -260,6 +307,11 @@ def require_updater_idle(root: Path) -> None:
             if record["phase"] in ACTIVE_PHASES:
                 raise BootstrapError("updater_maintenance_active")
             _validated_installation(directory, record)
+            target_releases = releases if releases is not None else (RELEASES_ROOT if root == STATE_ROOT else None)
+            if target_releases is not None:
+                available, reason = _check_accepted_slot(target_releases, Slot.read(record["accepted"]))
+                if not available:
+                    raise BootstrapError(reason or "updater_accepted_slot_unavailable")
     finally:
         os.close(directory)
 
@@ -422,9 +474,9 @@ def select_updater(
         if ipc and phase == "SWITCHING":
             target = Slot.read(record["transaction"]["candidate"])
             try:
-                with _controller(state_root):
+                with _switch_permit(state_root):
                     pass
-            except ControllerBusy:
+            except SwitchPermitBusy:
                 path = _verified_pyz(releases, target)
                 _write_record(state_root, directory, ACTIVATION_RECORD, {**record, "phase": "VERIFYING"})
                 return path, "VERIFYING"
@@ -685,30 +737,31 @@ def activate_trial(root: Path, releases: Path, runtime: HostRuntime, *, host_roo
             path = _verified_pyz(releases, target)
             if runtime.verify_slot(path) != runtime.verify_slot(previous):
                 raise BootstrapError("updater_slot_business_status_changed")
-            with _locked_state(root) as directory:
-                if _required_activation(directory) != record:
-                    raise BootstrapError("updater_trial_state_changed")
-                _require_trial(directory, record, "STARTING")
-                _verified_pyz(releases, target)
-                record = {**record, "phase": "SWITCHING"}
-                _write_record(root, directory, ACTIVATION_RECORD, record)
-            runtime.restart_ipc()
-            identity = runtime.verify_ipc(path)
-            with _locked_state(root) as directory:
-                record = {**record, "phase": "VERIFYING"}
-                if _required_activation(directory) != record:
-                    raise BootstrapError("updater_trial_state_changed")
-                _require_trial(directory, record, "VERIFYING")
-                runtime.require_same_process(_verified_pyz(releases, target), identity)
-                _require_trial(directory, record, "VERIFYING")
-                record = {**record, "phase": "COMMITTING"}
-                _write_record(root, directory, ACTIVATION_RECORD, record)
-                _write_installed_slot(root, directory, record, target)
-                runtime.require_same_process(_verified_pyz(releases, target), identity)
-                _require_trial(directory, record, "COMMITTING")
-                _write_record(root, directory, ACTIVATION_RECORD, {
-                    **record, "phase": "COMMITTED", "accepted": asdict(target),
-                })
+            with _switch_permit(root):
+                with _locked_state(root) as directory:
+                    if _required_activation(directory) != record:
+                        raise BootstrapError("updater_trial_state_changed")
+                    _require_trial(directory, record, "STARTING")
+                    _verified_pyz(releases, target)
+                    record = {**record, "phase": "SWITCHING"}
+                    _write_record(root, directory, ACTIVATION_RECORD, record)
+                runtime.restart_ipc()
+                identity = runtime.verify_ipc(path)
+                with _locked_state(root) as directory:
+                    record = {**record, "phase": "VERIFYING"}
+                    if _required_activation(directory) != record:
+                        raise BootstrapError("updater_trial_state_changed")
+                    _require_trial(directory, record, "VERIFYING")
+                    runtime.require_same_process(_verified_pyz(releases, target), identity)
+                    _require_trial(directory, record, "VERIFYING")
+                    record = {**record, "phase": "COMMITTING"}
+                    _write_record(root, directory, ACTIVATION_RECORD, record)
+                    _write_installed_slot(root, directory, record, target)
+                    runtime.require_same_process(_verified_pyz(releases, target), identity)
+                    _require_trial(directory, record, "COMMITTING")
+                    _write_record(root, directory, ACTIVATION_RECORD, {
+                        **record, "phase": "COMMITTED", "accepted": asdict(target),
+                    })
         except (OSError, BootstrapError):
             phase = _finish_recovery(root, releases, runtime, force=True)
             return {"phase": phase, "recovery_required": phase in ACTIVE_PHASES}
@@ -718,7 +771,17 @@ def activate_trial(root: Path, releases: Path, runtime: HostRuntime, *, host_roo
 def resume_recovery(root: Path, releases: Path, runtime: HostRuntime, *, force: bool = False) -> dict:
     with _controller(root):
         phase = _finish_recovery(root, releases, runtime, force=force)
-    return {"phase": phase, "recovery_required": phase in ACTIVE_PHASES}
+        available, reason = False, "updater_maintenance_active"
+        if phase in TERMINAL_PHASES:
+            with _locked_state(root) as directory:
+                accepted = Slot.read(_required_activation(directory)["accepted"])
+            available, reason = _check_accepted_slot(releases, accepted)
+    return {
+        "phase": phase,
+        "recovery_required": phase in ACTIVE_PHASES,
+        "accepted_slot_available": available,
+        "accepted_slot_error": reason,
+    }
 
 
 def main(
