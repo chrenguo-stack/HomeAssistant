@@ -436,7 +436,9 @@ NodeResult N3lNode::run_battery_cycle(std::uint64_t now_ms, const TelemetrySampl
         const std::uint16_t dst = is_disc ? kShortBroadcast : state_.active_gw;
         if (send_probe_ping(cycle_now_ms, dst, is_disc) == NodeResult::ok) {
             drain_rx_and_process(cycle_now_ms, timeout_ms);
-            if (probe_pending_) {
+            // Do NOT prematurely time out a newly-emitted broadcast discovery probe that
+            // handle_probe_pong() just triggered on an unhealthy/inactive active PONG (KF-188).
+            if (probe_pending_ && (is_disc || !probe_is_discovery_)) {
                 cycle_now_ms += timeout_ms;
                 handle_probe_timeout(cycle_now_ms);
             }
@@ -452,12 +454,13 @@ NodeResult N3lNode::run_battery_cycle(std::uint64_t now_ms, const TelemetrySampl
         }
     }
 
-    // KF-180: If this wake switched from a previously bound primary GW and HANDOVER TX succeeded,
-    // immediately deliver a fresh TELEM frame to the new backup GW before returning to Mode 3
-    // so first post-failover sample meets the Q3 <= 120 s SLA without waiting for Wake 3.
+    // KF-180 / KF-188: If this wake committed a monotonic HANDOVER (either switching to a
+    // backup GW or re-activating a rebooted active GW) and HANDOVER TX succeeded, immediately
+    // deliver a fresh TELEM frame before returning to Mode 3 sleep so first post-recovery
+    // sample meets the Q3 <= 120 s SLA without waiting for another wake cycle.
     const bool failover_succeeded =
         (pre_gw != kShortUnbound) && (stats_.handovers_completed > pre_ho_count) &&
-        last_handover_tx_ok_ && (state_.active_gw != pre_gw) && (state_.path_ver > pre_path);
+        last_handover_tx_ok_ && (state_.path_ver > pre_path);
     if (failover_succeeded) {
         telem_res = send_telem_locked(cycle_now_ms, sample);
     } else if (last_handover_result_ != NodeResult::ok) {
@@ -645,8 +648,17 @@ void N3lNode::poll(std::uint64_t now_ms) {
 
 void N3lNode::drain_rx_and_process(std::uint64_t now_ms, std::uint32_t first_read_timeout_ms) {
     std::array<std::uint8_t, kRxChunkSize> buf{};
+    const bool started_discovery = probe_is_discovery_;
+    std::uint32_t follow_up_budget_ms = std::min<std::uint32_t>(first_read_timeout_ms, 800u);
     for (int iter = 0; iter < kMaxRxDrainIterations; ++iter) {
-        const std::uint32_t timeout = (iter == 0) ? first_read_timeout_ms : 0u;
+        std::uint32_t timeout = 0u;
+        if (iter == 0) {
+            timeout = first_read_timeout_ms;
+        } else if (first_read_timeout_ms > 0u && probe_pending_ &&
+                   probe_is_discovery_ == started_discovery && follow_up_budget_ms > 0u) {
+            timeout = std::min<std::uint32_t>(follow_up_budget_ms, 500u);
+            follow_up_budget_ms -= timeout;
+        }
         const std::size_t n = radio_.read_bytes(buf.data(), buf.size(), timeout);
         if (n == 0) {
             break;
@@ -655,6 +667,10 @@ void N3lNode::drain_rx_and_process(std::uint64_t now_ms, std::uint32_t first_rea
         std::vector<std::uint8_t> frame;
         while (extractor_.pop_frame(frame)) {
             process_rx_frame(frame, now_ms);
+        }
+        if (first_read_timeout_ms > 0u &&
+            (!probe_pending_ || probe_is_discovery_ != started_discovery)) {
+            break;
         }
     }
 }
@@ -1025,9 +1041,45 @@ std::size_t EspIdfEwmPort::read(std::uint8_t* out, std::size_t max_len, std::uin
     if (out == nullptr || max_len == 0) {
         return 0;
     }
-    const TickType_t ticks = timeout_ms == 0 ? 0 : pdMS_TO_TICKS(timeout_ms);
-    const int got = uart_read_bytes(static_cast<uart_port_t>(uart_port_), out, max_len, ticks);
-    return got > 0 ? static_cast<std::size_t>(got) : 0;
+    const auto port = static_cast<uart_port_t>(uart_port_);
+    if (timeout_ms == 0) {
+        const int got = uart_read_bytes(port, out, max_len, 0);
+        return got > 0 ? static_cast<std::size_t>(got) : 0;
+    }
+
+    // Read in 20 ms slices and return promptly once an incoming frame burst completes
+    // (20 ms idle gap > 19 byte-times at 9600 bps), instead of blocking the entire
+    // timeout_ms waiting to fill max_len (128 bytes). This avoids 5 s ESP-IDF TWDT
+    // resets during two-phase KF-188 battery recovery and cuts Mode 0 RX time ~10x.
+    constexpr std::uint32_t kSliceMs = 20u;
+    const std::uint64_t deadline = now_ms() + timeout_ms;
+    std::size_t got = 0;
+    while (got < max_len) {
+        std::size_t avail = 0;
+        (void)uart_get_buffered_data_len(port, &avail);
+        if (avail > 0) {
+            const std::size_t to_read = std::min(avail, max_len - got);
+            const int n = uart_read_bytes(port, out + got, to_read, 0);
+            if (n > 0) {
+                got += static_cast<std::size_t>(n);
+                continue;
+            }
+        }
+        const std::uint64_t now = now_ms();
+        if (now >= deadline) {
+            break;
+        }
+        const std::uint32_t rem = static_cast<std::uint32_t>(deadline - now);
+        const std::uint32_t wait_ms = std::min<std::uint32_t>(kSliceMs, rem);
+        const TickType_t ticks = std::max<TickType_t>(1, pdMS_TO_TICKS(wait_ms));
+        const int n = uart_read_bytes(port, out + got, 1, ticks);
+        if (n > 0) {
+            got += static_cast<std::size_t>(n);
+        } else if (got > 0) {
+            break;
+        }
+    }
+    return got;
 }
 
 void EspIdfEwmPort::flush_rx() {
