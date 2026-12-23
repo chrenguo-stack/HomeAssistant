@@ -576,8 +576,7 @@ def test_legacy_ipc_only_accepts_idle_or_terminal_replies(tmp_path, monkeypatch,
 
 
 def test_kf199_recovery_holding_controller_lock_never_selects_orphaned_candidate(ready_switch):
-    state, releases, previous, candidate, trial = ready_switch
-    activation = state / bootstrap.ACTIVATION_RECORD
+    state, releases, previous, candidate, activation, trial = ready_switch
     # Simulate activator dying right after writing SWITCHING.
     switching = {**trial, "phase": "SWITCHING"}
     activation.write_text(json.dumps(switching, sort_keys=True) + "\n", encoding="utf-8")
@@ -609,7 +608,7 @@ def test_kf200_terminal_slot_fault_blocks_writes_and_reports_unavailability(
     from n3w_t1_core_updater_v2_common import UpdaterV2Error
     from n3w_t1_core_updater_v2_state import V2StateStore
 
-    state, releases, previous, candidate, trial = ready_switch
+    state, releases, previous, candidate, activation, _trial = ready_switch
     runtime = IsolatedRuntime(state, releases, previous)
     if terminal_phase == "COMMITTED":
         assert bootstrap.activate_trial(state, releases, runtime, host_root=tmp_path)["phase"] == "COMMITTED"
