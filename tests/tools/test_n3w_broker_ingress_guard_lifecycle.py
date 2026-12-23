@@ -220,3 +220,104 @@ def test_production_activator_is_enable_only_and_separate_from_f3() -> None:
     assert "enable --now" not in script
     assert "systemctl start" not in script
     assert "systemctl restart" not in script
+
+
+def test_kf189_dispatcher_records_marker_and_resumes_only_guard_stopped_services(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    script = read(DISPATCHER)
+    marker = tmp_path / "guard-stopped"
+    log = tmp_path / "calls.log"
+    state_broker = tmp_path / "broker-fail"
+    state_svc = tmp_path / "svc-active"
+    fake_ctl = tmp_path / "systemctl"
+    fake_timeout = tmp_path / "timeout"
+    fake_rm = tmp_path / "rm"
+
+    fake_timeout.write_text("#!/bin/sh\nshift\nexec \"$@\"\n", encoding="utf-8")
+    fake_timeout.chmod(0o755)
+    fake_rm.write_text("#!/bin/sh\n/bin/rm \"$@\"\n", encoding="utf-8")
+    fake_rm.chmod(0o755)
+    fake_ctl.write_text(
+        f"""#!/bin/sh
+echo "$*" >> "{log}"
+if [ "$1" = "--quiet" ] && [ "$2" = "is-active" ] && [ "$3" = "docker.service" ]; then
+    exit 0
+fi
+if [ "$1" = "--quiet" ] && [ "$2" = "is-active" ] && [ "$3" = "n3wfc4-services-activation.service" ]; then
+    [ -f "{state_svc}" ]
+    exit $?
+fi
+if [ "$1" = "reload-or-restart" ] && [ "$2" = "n3wfc4-broker-ingress-guard.service" ] && [ -f "{state_broker}" ]; then
+    exit 1
+fi
+exit 0
+""",
+        encoding="utf-8",
+    )
+    fake_ctl.chmod(0o755)
+    patched = (
+        script.replace("/usr/bin/systemctl", str(fake_ctl))
+        .replace("/usr/bin/timeout", str(fake_timeout))
+        .replace("/usr/bin/rm", str(fake_rm))
+        .replace("/run/n3wfc4-guard-stopped-services", str(marker))
+    )
+    runner = tmp_path / "dispatcher"
+    runner.write_text(patched, encoding="utf-8")
+    runner.chmod(0o755)
+
+    # 1. Manually stopped services + guard failure => NO marker, NO start on recovery.
+    state_broker.touch()
+    assert subprocess.run([str(runner), "eth0", "up"], check=False).returncode == 1
+    assert not marker.exists()
+    state_broker.unlink()
+    assert subprocess.run([str(runner), "eth0", "up"], check=False).returncode == 0
+    assert "start --no-block n3wfc4-services-activation.service" not in log.read_text(encoding="utf-8")
+
+    # 2. Active services + guard failure + repeated failure => marker preserved; recovery starts --no-block.
+    log.write_text("", encoding="utf-8")
+    state_svc.touch()
+    state_broker.touch()
+    assert subprocess.run([str(runner), "eth0", "up"], check=False).returncode == 1
+    assert marker.exists()
+    state_svc.unlink()
+    assert subprocess.run([str(runner), "eth0", "up"], check=False).returncode == 1
+    assert marker.exists()
+    state_broker.unlink()
+    assert subprocess.run([str(runner), "eth0", "up"], check=False).returncode == 0
+    assert "start --no-block n3wfc4-services-activation.service" in log.read_text(encoding="utf-8")
+    assert marker.exists()  # Cleared only after verified active.
+
+    # 3. Once services are active, subsequent recovery event clears the marker.
+    state_svc.touch()
+    assert subprocess.run([str(runner), "eth0", "up"], check=False).returncode == 0
+    assert not marker.exists()
+
+    # 4. Verify systemd unit wiring and _resume_guard_stopped_services helper.
+    f4_services = read(INFRA / "f4/n3wfc4-services-activation.service")
+    retry_unit = read(INFRA / "systemd/n3w-t1-ha-recovery-retry.service")
+    assert "ExecStartPost=-/usr/bin/rm -f /run/n3wfc4-guard-stopped-services" in f4_services
+    assert "ConditionPathExists=|/run/n3wfc4-guard-stopped-services" in retry_unit
+
+    sys.path.insert(0, str(ROOT / "tools"))
+    import n3w_t1_core_updater_ha_recovery_startup as startup
+
+    calls: list[tuple[str, ...]] = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(tuple(argv))
+        is_svc = argv[-1] == "n3wfc4-services-activation.service" and argv[2] == "is-active"
+        return subprocess.CompletedProcess(argv, 1 if is_svc else 0)
+
+    assert startup._resume_guard_stopped_services(marker, systemctl=fake_run) == "NO_MARKER"
+    marker.touch()
+    assert startup._resume_guard_stopped_services(marker, systemctl=fake_run) == "START_REQUESTED"
+    assert marker.exists()
+    assert any(c[-3:] == ("start", "--no-block", "n3wfc4-services-activation.service") for c in calls)
+
+    def active_run(argv, **kwargs):
+        return subprocess.CompletedProcess(argv, 0)
+
+    assert startup._resume_guard_stopped_services(marker, systemctl=active_run) == "CLEARED_ACTIVE"
+    assert not marker.exists()
