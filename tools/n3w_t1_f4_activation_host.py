@@ -3338,7 +3338,9 @@ def _mount_contract(
         source = item.get("Source")
         if not isinstance(source, str):
             raise F4Error(f"{label}_mount_source_invalid")
-        observed[target] = (source, item.get("RW") is True)
+        if target in observed or not isinstance(item.get("RW"), bool):
+            raise F4Error(f"{label}_mount_contract_invalid")
+        observed[target] = (source, item["RW"])
     if observed != expected:
         raise F4Error(f"{label}_mount_contract_invalid")
 
@@ -3387,7 +3389,9 @@ def _manager_tmpfs_contract(host: dict[str, object]) -> None:
         raise F4Error("manager_tmpfs_contract_invalid")
 
 
-def _manager_runtime_contract(document: dict[str, object], *, ota: bool = False) -> None:
+def _manager_runtime_contract(
+    document: dict[str, object], *, ota: bool = False, factory: bool = False,
+) -> None:
     config = document.get("Config")
     host = document.get("HostConfig")
     if not isinstance(config, dict) or not isinstance(host, dict):
@@ -3443,6 +3447,11 @@ def _manager_runtime_contract(document: dict[str, object], *, ota: bool = False)
     _mount_contract(
         document,
         {
+            **({
+                "/var/lib/greenhouse-manager/n3l": ("/var/lib/greenhouse-manager/n3l", True),
+                "/run/n3w/trusted-product-lan": ("/run/n3wfc4-trusted-lan", False),
+                "/run/n3w/registration-tls": ("/etc/n3wfc4/registration-tls", False),
+            } if factory or ota else {}),
             **({"/run/n3w/t1-ota": ("/run/n3w/t1-ota", False)} if ota else {}),
             "/var/lib/greenhouse-manager/manager": (
                 "/var/lib/greenhouse-manager/manager",
@@ -4194,7 +4203,10 @@ def _runtime_acceptance_report() -> dict[str, object]:
     image_bindings = _runtime_image_acceptance(release, inspects)
     product_containers = _product_container_guard(release, inspects)
     _broker_runtime_contract(inspects["broker"])
-    _manager_runtime_contract(inspects["manager"])
+    if "ota_factory" in release:
+        _manager_runtime_contract(inspects["manager"], factory=True)
+    else:
+        _manager_runtime_contract(inspects["manager"])
     _homeassistant_runtime_contract(inspects["homeassistant"])
     identity_binding = _service_identity_runtime_binding(
         inspects["manager"],

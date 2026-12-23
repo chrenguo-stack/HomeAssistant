@@ -20,7 +20,12 @@ sys.path.insert(0, str(REPO / "tools"))
 import n3w_t1_core_updater_ha_recovery_deploy as deploy
 from n3w_t1_core_updater_common import UpdaterError, sha256_bytes
 from n3w_t1_core_updater_ha_ipc import (
-    APPROVED_MANIFEST, APPROVED_MANIFEST_SCHEMA, IPC_SOCKET, RELEASE_PIN, HaUsbIpcExecutor, LocalApprovedHaRelease,
+    APPROVED_MANIFEST,
+    APPROVED_MANIFEST_SCHEMA,
+    IPC_SOCKET,
+    RELEASE_PIN,
+    HaUsbIpcExecutor,
+    LocalApprovedHaRelease,
 )
 from n3w_t1_core_updater_ha_usb_state import HaUsbStateStore
 from n3w_t1_core_updater_v2_common import UpdaterV2Error
@@ -145,7 +150,7 @@ def test_bundle_product_entry_delegates_a_single_component(component, action, tm
     monkeypatch.setattr(entry, "MultiComponentCoreUpdater", manager)
     monkeypatch.setattr(entry.ComponentTarget, "load", load_target)
     monkeypatch.setattr(entry.UpgradeBaseline, "load", load_baseline)
-    monkeypatch.setattr(host, "inspect_v2", lambda: {}, raising=False)
+    monkeypatch.setattr(host, "inspect_v2", dict, raising=False)
     monkeypatch.setattr(entry.LocalComponentInstall, "read", lambda *_: SimpleNamespace(verify_prepare=verify_candidate))
     monkeypatch.setattr(entry, "LocalApprovedHaRelease", resolver)
     monkeypatch.setattr(entry, "HaUsbIpcExecutor", ha_executor)
@@ -909,7 +914,9 @@ def test_empty_factory_composes_and_retries_with_real_manager(factory, monkeypat
         pytest.skip("Docker Compose unavailable")
     import n3w_t1_core_updater_bootstrap as boot
     from greenhouse_manager.runtime import config
-    from greenhouse_manager.runtime.n3w_manager_runtime_wiring import build_t1_ota_manager
+    from greenhouse_manager.runtime.n3w_manager_runtime_wiring import (
+        build_t1_ota_manager,
+    )
 
     folder, policy, root, image = factory
     active = root / deploy.COMPOSE.relative_to("/")
@@ -926,7 +933,7 @@ def test_empty_factory_composes_and_retries_with_real_manager(factory, monkeypat
         f"GH_HOMEASSISTANT_IMAGE={ref}\nGH_MANAGER_IMAGE=local/greenhouse-manager:fixture\n"
         "GH_SYSTEM_ID=fixture\nGH_BROKER_IMAGE=local/n3w-mosquitto:fixture\n"
         "GH_MQTT_USERNAME=fixture\nGH_MQTT_CLIENT_ID=fixture\nGH_N3W_PAIRING_MANAGER_ID=fixture\n"
-        "GH_N3W_PROVISIONING_USERNAME=fixture\nGH_N3W_PROVISIONING_CLIENT_ID=fixture\n"
+        "GH_N3W_PROVISIONING_USERNAME=provision\nGH_N3W_PROVISIONING_CLIENT_ID=provision\n"
     )
     original_env = env_path.read_bytes()
 
@@ -939,6 +946,36 @@ def test_empty_factory_composes_and_retries_with_real_manager(factory, monkeypat
             "config", "--format", "json",
         ), env=env))
 
+    def check_runtime(ota):
+        import n3w_t1_f4_activation_host as host
+
+        services = render(active)["services"]
+        for name in ("homeassistant", "manager"):
+            spec = services[name]
+            doc = {
+                "Config": {"User": spec.get("user"), "Env": [
+                    f"{k}={v}" for k, v in spec.get("environment", {}).items()
+                ]},
+                "HostConfig": {
+                    "NetworkMode": spec["network_mode"], "ReadonlyRootfs": spec.get("read_only"),
+                    "Tmpfs": dict(x.split(":", 1) for x in spec.get("tmpfs", [])),
+                },
+                "Mounts": [
+                    {"Type": v["type"], "Destination": v["target"], "Source": v["source"],
+                     "RW": not v.get("read_only", False)} for v in spec["volumes"]
+                ],
+            }
+            if name == "homeassistant":
+                host._homeassistant_runtime_contract(doc, ota=ota)
+                continue
+            host._manager_runtime_contract(doc, ota=ota, factory=not ota)
+            for mount in doc["Mounts"]:
+                mount["RW"] = not mount["RW"]
+                with pytest.raises(host.F4Error, match="manager_mount_contract_invalid"):
+                    host._manager_runtime_contract(doc, ota=ota, factory=not ota)
+                mount["RW"] = not mount["RW"]
+
+    check_runtime(False)
     units = Systemd(root)
     sock = root / IPC_SOCKET.relative_to("/")
     sock.parent.mkdir(parents=True)
@@ -997,6 +1034,7 @@ def test_empty_factory_composes_and_retries_with_real_manager(factory, monkeypat
         proof.verdict = "PASS"
     assert install()["status"] == "CANDIDATE_RUNTIME_ACTIVATED"
     assert install()["status"] == "REGISTERED_RUNTIME_VERIFIED"
+    check_runtime(True)
     assert events[-2:] == ["probe", "sync"]
     assert not (sock.parent / "factory-pending").exists()
     with monkeypatch.context() as patch:
