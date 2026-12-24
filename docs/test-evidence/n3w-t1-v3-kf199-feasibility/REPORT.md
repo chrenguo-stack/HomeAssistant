@@ -108,3 +108,58 @@ PYTHONPATH=tools python3 docs/test-evidence/n3w-t1-v3-kf199-feasibility/experime
 ```
 
 **未证明范围（`not_proven`）**：本试验未启动真实 systemd 单元或 `n3w-t1-ha-ota-ipc.socket` 交接，未验证正式 `ha-recovery.pyz` 试运行、真实权限切换、ARM64 内核或存量主机固定启动器迁移，也未修改任何产品代码。
+
+---
+
+## 6. 用户决定：方案 B 及明确保底措施（[AGY] 追加，2026-12-24）
+
+> 本节为追加条目，不改写第 1–5 节及其他执行体记录。KF-199 状态：**仍为 open（暂缓 Updater 自更新签收）**，不是已关闭。
+
+### 6.1 用户决定原文要点
+
+用户选择 **方案 B**，并明确：仅宣布“暂缓签收”不够——只要代码仍允许进入有风险的自更新流程，问题仍可能发生。保底措施要求：
+
+1. 在进入自更新**准备**和**激活**流程前，阻断新的试运行；
+2. 保留已有事务的安全恢复能力；
+3. 保留已接纳程序（accepted slot）的完整性检查；
+4. 不影响 Manager、Broker、HA 的正常升级入口，并通过回归验证；
+5. 不删除旧版本及恢复材料；
+6. 不要求普通用户修改配置。
+
+优先从**正式发布**和**自更新准入入口**实施限制，避免为暂停自更新而引入复杂的固定启动器迁移；对已有设备，需核实是否存在其他可触发入口。
+
+### 6.2 关于 `os.register_at_fork` 的定性
+
+第 2 节 Exp1/Exp2 已证明：`os.register_at_fork` 只消除 **fork 切点**，对 **exec 切点**（POSIX 检查-执行 TOCTOU）无效，候选仍会被误执行。**单独增加 `os.register_at_fork` 只能解决部分异常场景，不能作为 KF-199 的完整修复，也不得据此关闭 KF-199。**
+
+### 6.3 触发入口审计（只读，基于当前分支源码）
+
+| 入口 | 位置 | 作用 | 是否固定启动器 | 计划处置 |
+| --- | --- | --- | --- | --- |
+| `ha-recovery.pyz arm-updater-trial --package` | `tools/n3w_t1_core_updater_ha_recovery_deploy.py` `bundle_main()` ~L1104–1118 | 自更新**准备**唯一 CLI 入口 | 否（随普通 OTA 更新） | **阻断**：返回稳定错误码，不暂存、不消费授权 |
+| `arm_local_updater_trial()` | `tools/n3w_t1_core_updater_self_update.py` L305 | 暂存候选 PYZ，读取 `updater-trial-authorization.json`，调用 `arm_prepared_trial` | 否 | **阻断（主闸门）**：函数入口最先拒绝，早于任何文件写入与授权读取 |
+| `arm_prepared_trial()` | `tools/n3w_t1_core_updater_bootstrap.py` L422 | 写 `ARMING`→`TRIAL` | 是 | 不改（仅被上述入口调用，源码内无其他调用方） |
+| `--activate-updater-trial` / `activate_trial()` | bootstrap L33、L726、L804 | 自更新**激活** | 是 | 不改；无 systemd unit 调用；依赖已 armed 的 `TRIAL`，上游被阻断后无新 `TRIAL` 可激活 |
+| `select_updater(ipc=True)` 候选分支 | bootstrap L458–484 | `SWITCHING` 且许可占用时选候选（KF-199 窗口所在） | 是 | 不改；无新 `TRIAL`/`SWITCHING` 则不可达 |
+| `check-updater-release` / `archive-updater-release` | ha_recovery_deploy L1104；`tools/n3w_t1_core_updater.py` L96–118 | 只读校验/归档 | 否 | 保留（不进入试运行），输出中标注“自更新暂停，不可准入” |
+| `--resume-updater-recovery`（30 s timer）、`resume_recovery`、`_verified_pyz`/accepted 校验 | bootstrap | 恢复与完整性检查 | 是 | **保持不变**（满足要求 2、3） |
+| `ha-recovery.pyz --serve-ipc`、`product-update` | `n3w-t1-ha-ota-ipc.service`；`tools/n3w_t1_core_updater_product_entry.py` | Manager/Broker/HA 正常 OTA | 否 | 不改；回归验证（要求 4） |
+| 正式发布流水线 | `.github/workflows/n3w-t1-core-updater-{homeassistant-target-binding,manager-a-to-b}-ci.yml`；`tools/n3w_t1_core_updater_signed_release.py`、`tools/n3w_t1_core_stack_release.py` | CI 均为 `contents: read`，不发布/签名 Updater 自更新包；Stack 发布不包含 Updater 自更新包；`infra/n3w-t1/updater-releases/` 仅有 README，`CURRENT_UPDATER_PRODUCTION_1_0_RELEASED=false` | — | 在 README 增加“KF-199 暂停期间不发布、不签发 Updater 自更新包与 `updater-trial-authorization.json`”的发布约束 |
+
+审计结论：源码中能**新建**试运行的唯一路径是 `arm-updater-trial → arm_local_updater_trial → arm_prepared_trial`，且还需受保护的 `updater-trial-authorization.json`（普通用户无法产生）。在非固定启动器的准入入口加闸即可阻断新试运行，无需迁移固定启动器。
+
+### 6.4 已有设备残余风险与核实方法
+
+- 已部署设备上的固定启动器仍包含 `activate_trial`/候选选择代码，但它们只能作用于**已 armed 的 `TRIAL`**。`arm_prepared_trial` 的试运行寿命为 `min(300, expiry - now)` 秒，`_require_trial` 还校验同一 boot 与截止时间；超时或重启后由 30 s 恢复定时器回到 accepted slot。
+- 因此存量残余仅限“闸门上线前已 armed、且仍在 ≤300 s 同一 boot 内”的事务。核实方法（只读，待用户在 Mac 侧备机执行，不在云端伪造）：确认 `updater-activation.json` 处于终态（`COMMITTED`/`ROLLED_BACK`），且不存在 `ARMING`/`TRIAL`/`SWITCHING`/`RESTORING`；同时确认设备上不存在有效期内的 `updater-trial-authorization.json`。
+- 对存量设备不删除、不改写任何 release 目录或恢复材料（要求 5）；无需用户改配置（要求 6）。
+
+### 6.5 最小实现与回归计划（待用户确认后实施）
+
+1. 先写失败用例：`arm-updater-trial` 与 `arm_local_updater_trial` 被拒绝并返回 `updater_self_update_suspended_kf199`；断言不创建 slot 目录、不读取/消费授权、activation 记录不变。
+2. 正对照：已有 `TRIAL`/`ARMING` 场景下 `resume_recovery` 仍能恢复到 accepted；accepted 完整性篡改仍被拒绝；release 与恢复材料未被删除。
+3. 最小实现：在 `arm_local_updater_trial` 入口与 `bundle_main arm-updater-trial` 分支加硬闸门（常量开关，非用户配置），`check-updater-release` 输出加 `admissible=false` 标注；README 追加发布约束。**不改固定启动器。**
+4. 全量回归：bootstrap / self_update / ha_recovery_deploy / ha_ipc / product_entry / Manager / Broker / HA OTA 相关测试，`/dev/shm` basetemp、`umask 022`，并记录证据。
+5. 保留第 2 节失败负对照；KF-199 维持 open，直至固定启动器方案（方案 A 或等价）经独立评审与存量迁移验收后再恢复自更新签收。
+
+`TEST_EVIDENCE_IDS=NONE_REQUIRED(report-append-only; no tests executed in this append)`
