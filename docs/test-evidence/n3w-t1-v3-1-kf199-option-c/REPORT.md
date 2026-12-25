@@ -110,3 +110,66 @@ python3 tools/check_public_repository_safety.py
 - `option_c_prototype.py` SHA256：`ab690dc933b2ef0cbd9c800682ac1c942f5c8c3dc89db1a27b0861c9f815bc52`
 - `run_feasibility.py` SHA256：`07f3b6edc5608aa5371b1aedf7d5de41f10fdc1dd8cb5274013d68cca7a8e6db`
 - 下一步边界：等待 [GPT] 独立复核及用户决定，暂不修改产品代码、不合并分支、不开展实机变更。
+
+---
+
+## 8. 第二轮独立复核定向修复与边界回归（基于 `2bda3c0` 追加）
+
+- 日期：2026-12-25 UTC
+- 父提交：`2bda3c0eb38d0edc73b385f03ded1b8ee8c5e5d1`（保留第一轮 14/14 全部记录与历史证据）
+- 状态：`STATUS=FEASIBILITY_ONLY` · `PRODUCT_IMPLEMENTATION=HOLD` · `MERGE_ALLOWED=false` · `PHYSICAL_USE_READY=false`
+- 护栏核对：仍严格保持 **3 个派生逻辑状态**（无持久化 `phase`/`state` 字段）+ **2 类锁**（仅 `.maintenance.lock` 与 `state_dir_lock`，固定顺序 `maintenance_lock -> state_dir_lock`），**零新增第三把锁、零长持有 Controller 锁、零复杂 `systemd` 模拟框架、零产品代码改动**。
+
+### 8.1 R-01 ~ R-04 修复前复现、根因、最小修法与修复后对照
+
+修复前在未改动的 `2bda3c0` 上执行独立负对照复现（证据 `EV-20261225-004`），4 项缺陷均 100% 稳定复现；完成最小定向修复后全部消除并纳入永久回归用例（证据 `EV-20261225-005`）：
+
+| 编号与级别 | `2bda3c0` 修复前复现结果（负对照） | 根因 | V3.1 护栏内最小修法 | 修复后验证结果 |
+|---|---|---|---|---|
+| **R-01（P0）** | 旧恢复任务 A 在 Step 1 释放目录锁后暂停，恢复 B 清票且新事务 `tx2` 启动候选 `1.2.0`；A 恢复 Step 2 误杀 `tx2` 候选进程（`tx2_candidate_still_alive=false`），服务被盲重启回 `1.0.0`，直到 Step 4 才报 `updater_recovery_tx_replaced` | `recover_trial()` Step 2 未按事务号二次校验磁盘状态，且直接调用盲停 `stop_current()` + `start_via_launcher()` | 1）明确真实 T1 上恢复入口单实例串行由 `systemd` `Type=oneshot`（`n3w-t1-updater-recovery.service`）及 CLI 经 `systemctl start` 保证，不新增第三把锁；2）Step 2 动作前在短目录锁内重核 `trial.transaction_id == target_tx_id`；3）新增 `stop_verified_target()` 仅在运行进程的 `--trial-tx-id` 与版本匹配本恢复事务时才发停止信号，遇到外事务目标直接返回 `stale_tx_target_mismatch`；4）Step 2 拉起 `accepted` 前再次传入 `require_revoked_trial_tx_id=target_tx_id` 且拒绝覆盖已存活外事务进程 | **PASS（`C-02.8` / `C-02.9`）**：Step 2 前暂停返回 `stale_tx_ignored`，停目标前暂停返回 `stale_tx_target_mismatch`；`tx2_candidate_killed_count=0`，`tx2` 正常转正为 `1.2.0`，交错恢复 `double_consume_count=0` |
+| **R-02（P0）** | 票据 `ttl=1s`，另一进程占用目录锁 1.8s；`consume_for_ipc_launch()` 在 `call_monotonic=2892` 发起调用，拿锁后已是 `after_lock_monotonic=2894 >= deadline(2893)`，仍误判未过期并放行 `selected_role="candidate", consumed_ticket=true` | `consume_for_ipc_launch()` 与 `recover_trial()` 在获取 `state_dir_lock` 前读取了 `time.monotonic()` 与 `boot_id`，等锁期间时间推进导致锁内使用过期时间戳 | 全量审计并修正 `consume_for_ipc_launch()`、`recover_trial()`（Step 1 & Step 4）、`commit_trial()` 及测试 worker，统一改为**获取 `state_dir_lock` 并读取状态记录之后在锁内重新读取 `time.monotonic()` 与 `boot_id`** | **PASS（`C-01.5`）**：等锁期间过期的票据（`call=3451 -> after_lock=3453`）在锁内立即识别过期并撤销，`selected_role="accepted"`，`candidate_starts=0`，`revoked_stale_ticket=true` |
+| **R-03（P1）** | 官方 `1.0.0` 在 `ha-ota.sock` 运行，同版本同 `.pyz` SHA-256 的第二实例在非官方套接字 `unofficial-second-100.sock` 收到 `submit_manager_upgrade`，返回 `accepted=true, code="registered"` 越权入账 | `check_realtime_write_admission()` 仅校验磁盘 `accepted` 版本与脚本 SHA-256，未校验当前进程是否为唯一官方监听 IPC 实例，也未区分 IPC 与主机直连 CLI 通道 | 1）显式区分 `channel="ipc"` 与 `channel="cli"`；2）IPC 写准入除版本 + SHA-256 外，实时校验运行进程为唯一官方服务实例（匹配运行时监督元数据 `official-service.json` 的 `MainPID` + `/proc/<pid>/stat` 启动时间 + 官方监听套接字 `/proc/net/unix` inode + 磁盘 `ha-ota.sock` 实时 `(st_dev, st_ino)`）；3）主机直连 CLI 需显式 `channel="cli"` 且 `cli_explicit_host_call=True`，仍受 `ordered_locks` 与 `trial is None` 约束 | **PASS（`C-03.4` / `C-03.5`）**：同版同 SHA-256 第二实例 4 类写操作全部拒写（`second_instance_writes_allowed=0`，`updater_ipc_not_official_instance`）；官方监听切换或停服后，残留同版旧实例立即拒写，新官方实例正常放行，合法显式 CLI 在 NORMAL 放行且在 TRIAL 拒绝 |
+| **R-04（黄灯）** | `issue_trial(fail_stage="dir_fsync")` 抛出 `updater_persist_failed_dir_fsync`，但 `os.replace` 已写入 `remaining_attempts=1`，随后 `consume_for_ipc_launch()` 静默消费并启动候选（`selected_role="candidate"`） | `os.replace` 成功后 `dir_fsync` 失败仅抛错，未对已可见但不确定耐久的票据执行确定性兜底，也未在写准入前强制目录同步屏障 | 1）`issue_trial()` 遇 `dir_fsync` 失败时仍在 `state_dir_lock` 内立即就地吊销（`remaining_attempts=0, deadline<=now-1`，保持水位不降、授权已消费）再向上报错；2）`consume_for_ipc_launch()`、`recover_trial()` 与 `check_realtime_write_admission()` 在锁内放行前强制执行 `os.fsync(dir_fd)` 耐久屏障，同步失败即 fail-closed 拒写（`updater_state_dir_sync_failed`） | **PASS（`C-01.6` / `C-02.10`）**：发票 `dir_fsync` 失败后候选启动 `0` 次且恢复前阻断写入、授权不可复用；`revoke`/`promote`/`clear` 全部 12 个持久化切点（`write`/`file_fsync`/`replace`/`dir_fsync`）`dirty_writes_allowed=0`，状态保持单调一致 |
+
+> **实施期额外内核发现（供 [GPT] 复核与产品落地参考）**：在 `C-02.4` / `C-03` 实测中发现，Linux `/proc/net/unix` 在服务进程正处理已接受连接（`conn`）期间，会同时出现监听套接字（`Flags=00010000, Type=0001, St=01`）与已连接子套接字（`Flags=00000000, Type=0001, St=03`）且共享同一套接字路径字符串。因此校验监听 inode 时必须显式过滤 `Flags == "00010000" and Type == "0001" and St == "01"`，避免误匹配到短暂连接 fd。
+
+### 8.2 第二轮 21/21 全量回归命令与结果摘要
+
+复跑命令（仓库根目录）：
+
+```bash
+python3 docs/test-evidence/n3w-t1-v3-1-kf199-option-c/run_feasibility.py --json
+```
+
+连续两轮全量实测结果：**21/21 PASS**（第 1 次 `29.525s`，第 2 次 `29.123s`，零失败、零抖动）：
+- **C-01（6/6 PASS）**：原有 `C-01.1` ~ `C-01.4` 全部 PASS + 新增 `C-01.5`、`C-01.6` PASS；
+- **C-02（10/10 PASS）**：原有 `C-02.1` ~ `C-02.7` 全部 PASS（10 轮多进程抢锁 5:5，`dual_winners=0`）+ 新增 `C-02.8`、`C-02.9`、`C-02.10` PASS；
+- **C-03（5/5 PASS）**：原有 `C-03.1` ~ `C-03.3` 全部 PASS（12 轮多进程互斥 `coexistence_collisions=0`）+ 新增 `C-03.4`、`C-03.5` PASS。
+
+新增 7 项回归用例明细：
+
+| 新增用例 | 对应缺陷 | 实测关键指标与输出摘要 | 判定 |
+|---|---|---|---|
+| `C-01.5_ticket_expires_while_waiting_for_state_dir_lock` | R-02 | `call_monotonic=3451`, `after_lock_monotonic=3453`, `selected_role="accepted"`, `candidate_starts=0`, `revoked_stale_ticket=true` | PASS |
+| `C-01.6_issue_dir_fsync_failure_deterministic_revoke` | R-04 | `issue_error="updater_persist_failed_dir_fsync"`, `candidate_starts=0`, `write_blocked_before_recovery="updater_trial_readonly_active"`, `watermark_preserved="1.1.0"`, `auth_replay_rejected="updater_authorization_replayed"` | PASS |
+| `C-02.8_stale_recovery_paused_across_tx2_protects_new_candidate` | R-01 | `pause_before_step2_outcome="stale_tx_ignored"`, `pause_before_stop_target_outcome="stale_tx_target_mismatch"`, `tx2_candidate_killed_count=0`, `tx2_committed_cleanly=true` | PASS |
+| `C-02.9_interleaved_recoveries_and_late_restarts_no_interference` | R-01 | `late_tx1_recovery_outcome="stale_tx_ignored"`, `tx2_candidate_starts=1`, `double_consume_count=0`, `tx2_final_accepted="1.2.0"` | PASS |
+| `C-02.10_all_persistence_cutpoints_promote_revoke_clear` | R-04 | `cutpoints_verified=12`（`revoke`/`promote`/`clear` × `write`/`file_fsync`/`replace`/`dir_fsync`）, `dirty_writes_allowed=0`，未同步目录遇写返回 `updater_state_dir_sync_failed`，同步后单调放行 | PASS |
+| `C-03.4_same_version_same_sha256_second_instance_denied` | R-03 | `second_instance_writes_allowed=0`（4 类写操作均为 `updater_ipc_not_official_instance`），直连伪 IPC 拒写、未显式声明 CLI 拒写、合法显式主机 CLI 在 NORMAL 放行 | PASS |
+| `C-03.5_official_listener_switch_and_residual_same_version_denied` | R-03 | 同版同 SHA-256 残留旧实例 A 在新官方实例 B 接管后及 B 停止后均拒写（`updater_ipc_not_official_instance`），新官方实例 B 写请求正常通过 | PASS |
+
+### 8.3 更新后的未证明范围（`not_proven`，留待 T1 真实 `systemd` 与实机验证）
+
+在保留第 6 节全部未证明范围的基础上，针对第二轮定向修复补充以下必须由 **T1 真实 `systemd` 环境（`T1-C01 ~ T1-C05`）** 证实的硬边界：
+
+1. **脱离真实 `systemd` 时的用户态 check-to-`kill()` 极窄窗口（R-01 边界）**：本原型在用户态通过短目录锁重核与 `/proc/<pid>/stat` + `--trial-tx-id` 核验后发信号，不引入第三把锁或假 `systemd` 模拟器；进程若在“检查通过”与“内核送达 `SIGTERM`/`SIGKILL`”之间的微秒级窗口被内核挂起，其最终原子串行保障依赖真实 `systemd` 的 `Type=oneshot` 恢复单元单实例串行（`n3w-t1-updater-recovery.service`）及 `systemctl start/restart` 作业队列序列化，本隔离原型**未证明**真实 `systemd` 作业排队与单实例调度原子性。
+2. **真实 `systemd` 主进程身份源与 socket activation（R-03 边界）**：本原型使用 `run_root/official-service.json` 模拟宿主服务监督器提供的 `MainPID` 与官方套接字元数据；真实 T1 上需对接 `systemctl show -p MainPID --value n3w-t1-ha-ota-ipc.service`、`LISTEN_FDS`/`fd/3` socket activation 与 `SO_PEERCRED` (`uid=999`)，尚待实机验证。
+3. **真实物理断电与块层 `dir_fsync` 恢复语义（R-04 边界）**：应用层注入 `OSError` 无法替代真实 ARM64 T1 断电下的文件系统日志与 eMMC/SD 写缓存行为；若真实磁盘发生持久性硬件只读/EIO 导致 `issue_trial` 就地吊销也无法写入，须结合实机 `T1-C04` 断电与只读文件系统故障验证。
+4. **其余既有未证明项仍适用**：`Type=notify` 与 `WatchdogSec`、真实 30s/60s 定时器耗时分布、ARM64 备用 T1 实机兼容、真实产品 `bootstrap`/`ha-recovery.pyz` 与存量 9 阶段记录迁移、以及产品源码集成回归。
+
+### 8.4 第二轮归档与证据索引
+
+- `TEST_EVIDENCE_IDS=EV-20261225-004,EV-20261225-005`（连同第一轮共 `EV-20261225-001` ~ `EV-20261225-005`）
+- 第二轮 `option_c_prototype.py` SHA256：`6d94033f65e5e8e89409b9a9590b09dc58a681525407ef4d08026c7b488fb528`
+- 第二轮 `run_feasibility.py` SHA256：`5784a10f0ac8cfc1e38da3175e1c9c88a570d9de47086fb3035e3adcb9d7a9cd`
+- 当前门禁状态：`PRODUCT_IMPLEMENTATION=HOLD` · `MERGE_ALLOWED=false`（等待 [GPT] 第二轮独立复核及用户下一步指令）

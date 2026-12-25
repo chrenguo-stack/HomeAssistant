@@ -41,6 +41,8 @@ from typing import Any
 STATE_FILE = "updater-state.json"
 STATE_SCHEMA = "gh.n3w-t1-core-updater-option-c-prototype/1"
 MAINTENANCE_LOCK_FILE = ".maintenance.lock"
+OFFICIAL_IPC_SOCKET_NAME = "ha-ota.sock"
+OFFICIAL_SERVICE_META_NAME = "official-service.json"
 BUSINESS_TX_FILE = "business-upgrade.json"
 BUSINESS_DATA_FILE = "business-data.json"
 BUSINESS_AUTH_FILE = "business-authorizations.json"
@@ -96,6 +98,7 @@ class ProcessIdentity:
     slot_path: str
     slot_sha256: str
     socket_inode: str | None = None
+    trial_tx_id: str | None = None
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -493,10 +496,18 @@ def issue_trial(
     boot_sha256: str | None = None,
     now_monotonic: int | None = None,
     fail_stage: str | None = None,
+    fallback_fail_stage: str | None = None,
     hold_after_lock_s: float = 0.0,
     lock_trace: list[str] | None = None,
 ) -> dict[str, Any]:
-    """V3.1 §2.3 Step 1: Issue a one-time trial ticket under maintenance -> state dir lock."""
+    """V3.1 §2.3 Step 1: Issue a one-time trial ticket under maintenance -> state dir lock.
+
+    R-04 deterministic persistence semantics: if os.replace succeeds but dir_fsync fails,
+    state durability is uncertain -> immediately revoke in-place (remaining_attempts=0,
+    deadline <= now - 1, keeping watermark raised and authorization consumed) while still
+    holding state_dir_lock, then re-raise the persistence error so an errored ticket can
+    never silently activate a candidate.
+    """
     _check_sha256(candidate_expected_sha256, "updater_candidate_digest_invalid")
     _check_sha256(manifest_sha256, "updater_manifest_digest_invalid")
     _check_sha256(authorization_sha256, "updater_authorization_digest_invalid")
@@ -548,7 +559,33 @@ def issue_trial(
             },
         }
         validate_state_record(new_record)
-        atomic_write_json(state_root, dir_fd, STATE_FILE, new_record, fail_stage=fail_stage)
+        try:
+            atomic_write_json(state_root, dir_fd, STATE_FILE, new_record, fail_stage=fail_stage)
+        except OptionCError as err:
+            if err.code == "updater_persist_failed_dir_fsync":
+                # Deterministic safety fallback: revoke uncertain visible ticket in-place while
+                # still holding state_dir_lock, preserving watermark and consumed authorization.
+                revoked_now = int(time.monotonic()) if now_monotonic is None else int(now_monotonic)
+                revoked_record = {
+                    **new_record,
+                    "trial": {
+                        **new_record["trial"],
+                        "remaining_attempts": 0,
+                        "deadline_monotonic": max(1, revoked_now - 1),
+                    },
+                }
+                validate_state_record(revoked_record)
+                try:
+                    atomic_write_json(
+                        state_root,
+                        dir_fd,
+                        STATE_FILE,
+                        revoked_record,
+                        fail_stage=fallback_fail_stage,
+                    )
+                except OptionCError:
+                    pass
+            raise
         return new_record
 
 
@@ -559,21 +596,32 @@ def consume_for_ipc_launch(
     boot_sha256: str | None = None,
     now_monotonic: int | None = None,
     fail_stage: str | None = None,
+    require_revoked_trial_tx_id: str | None = None,
     lock_timeout_s: float = 2.0,
 ) -> dict[str, Any]:
     """V3.1 §2.3 Step 2: ONLY formal IPC launch entry may consume remaining_attempts 1 -> 0.
 
+    R-02 fix: monotonic clock and boot identity are read strictly INSIDE state_dir_lock
+    after reading the persisted record, preventing stale pre-lock timestamps from admitting
+    tickets that expired while waiting for the lock.
     Persists consumption BEFORE returning candidate slot to execute.
-    Never consumes on invalid, expired, cross-boot, or already-consumed tickets.
     """
-    now = int(time.monotonic()) if now_monotonic is None else int(now_monotonic)
-    boot = current_boot_sha256() if boot_sha256 is None else boot_sha256
-
     with state_dir_lock(state_root, timeout_s=lock_timeout_s) as dir_fd:
         record = read_state_record(dir_fd)
+        now = int(time.monotonic()) if now_monotonic is None else int(now_monotonic)
+        boot = current_boot_sha256() if boot_sha256 is None else boot_sha256
         logical_state = derive_state(record)
         accepted = record["accepted"]
         accepted_path = verify_slot_file(releases_root, accepted)
+
+        if require_revoked_trial_tx_id is not None:
+            trial_req = record["trial"]
+            if (
+                trial_req is None
+                or trial_req["transaction_id"] != require_revoked_trial_tx_id
+                or trial_req["remaining_attempts"] != 0
+            ):
+                raise OptionCError("updater_recovery_stale_tx_before_launch")
 
         if logical_state == STATE_NORMAL:
             # Ensure dir is synced if a previous terminal replace happened right before a crash
@@ -600,7 +648,7 @@ def consume_for_ipc_launch(
                     "trial": {
                         **trial,
                         "remaining_attempts": 0,
-                        "deadline_monotonic": min(trial["deadline_monotonic"], now),
+                        "deadline_monotonic": min(trial["deadline_monotonic"], max(1, now - 1)),
                     },
                 }
                 atomic_write_json(state_root, dir_fd, STATE_FILE, revoked)
@@ -614,7 +662,8 @@ def consume_for_ipc_launch(
                     "logical_state_after": STATE_TRIAL_AWAITING_DECISION,
                 }
 
-            # Valid one-time ticket: verify candidate first, then persist 1 -> 0 BEFORE executing!
+            # Valid one-time ticket: sync dir first, verify candidate, then persist 1 -> 0 BEFORE executing!
+            os.fsync(dir_fd)
             candidate = trial["candidate"]
             candidate_path = verify_slot_file(releases_root, candidate)
             consumed = {
@@ -658,14 +707,7 @@ def readonly_inspect_state(state_root: Path) -> dict[str, Any]:
         }
 
 
-def inspect_process_identity(
-    pid: int,
-    *,
-    expected_slot_path: Path,
-    expected_slot_sha256: str,
-    expected_socket_path: Path | None = None,
-) -> ProcessIdentity:
-    """Fast local /proc inspection verifying real PID, start_time, script path, digest, and listener."""
+def _read_proc_stat_and_cmdline(pid: int) -> tuple[str, list[bytes]]:
     proc = Path("/proc") / str(pid)
     try:
         stat_raw = (proc / "stat").read_bytes()
@@ -680,6 +722,26 @@ def inspect_process_identity(
         cmdline = (proc / "cmdline").read_bytes().split(b"\0")
     except OSError as exc:
         raise OptionCError("updater_proc_missing") from exc
+    return start_time_ticks, cmdline
+
+
+def _extract_cmdline_flag(cmdline: list[bytes], flag: bytes) -> str | None:
+    for idx, token in enumerate(cmdline):
+        if token == flag and idx + 1 < len(cmdline) and cmdline[idx + 1]:
+            return cmdline[idx + 1].decode("utf-8", "replace")
+    return None
+
+
+def inspect_process_identity(
+    pid: int,
+    *,
+    expected_slot_path: Path,
+    expected_slot_sha256: str,
+    expected_socket_path: Path | None = None,
+) -> ProcessIdentity:
+    """Fast local /proc inspection verifying real PID, start_time, script path, digest, and listener."""
+    start_time_ticks, cmdline = _read_proc_stat_and_cmdline(pid)
+    proc = Path("/proc") / str(pid)
 
     resolved_slot = str(expected_slot_path.resolve(strict=True))
     expected_bytes = os.fsencode(resolved_slot)
@@ -710,19 +772,28 @@ def inspect_process_identity(
         with Path("/proc/net/unix").open(encoding="utf-8") as handle:
             for line in handle:
                 parts = line.split()
-                if len(parts) >= 8 and parts[7] == expected_sock_str and parts[6] in sock_inodes:
+                if (
+                    len(parts) >= 8
+                    and parts[3] == "00010000"
+                    and parts[4] == "0001"
+                    and parts[5] == "01"
+                    and parts[7] == expected_sock_str
+                    and parts[6] in sock_inodes
+                ):
                     matched_inode = parts[6]
                     break
         if matched_inode is None:
             raise OptionCError("updater_proc_listener_mismatch")
         socket_inode = matched_inode
 
+    trial_tx_id = _extract_cmdline_flag(cmdline, b"--trial-tx-id")
     return ProcessIdentity(
         pid=pid,
         start_time_ticks=start_time_ticks,
         slot_path=resolved_slot,
         slot_sha256=actual_sha,
         socket_inode=socket_inode,
+        trial_tx_id=trial_tx_id,
     )
 
 
@@ -738,6 +809,52 @@ def process_is_alive(pid: int, expected_start_time_ticks: str | None = None) -> 
     if expected_start_time_ticks is not None and after_comm[19].decode("ascii", "ignore") != expected_start_time_ticks:
         return False
     return True
+
+
+def read_official_service_meta(run_root: Path) -> dict[str, Any]:
+    """Read runtime supervisor metadata for the single official IPC MainPID & socket."""
+    dir_fd = _validate_private_dir(run_root)
+    try:
+        try:
+            fd = os.open(
+                OFFICIAL_SERVICE_META_NAME,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                dir_fd=dir_fd,
+            )
+        except FileNotFoundError as exc:
+            raise OptionCError("updater_ipc_official_service_missing") from exc
+        except OSError as exc:
+            raise OptionCError("updater_ipc_official_service_unreadable") from exc
+        with os.fdopen(fd, "rb") as stream:
+            st = os.fstat(stream.fileno())
+            if (
+                not stat.S_ISREG(st.st_mode)
+                or stat.S_IMODE(st.st_mode) != 0o600
+                or st.st_uid != os.geteuid()
+                or st.st_nlink != 1
+                or not (0 < st.st_size <= _RECORD_LIMIT)
+            ):
+                raise OptionCError("updater_ipc_official_service_invalid")
+            raw = stream.read(_RECORD_LIMIT + 1)
+    finally:
+        os.close(dir_fd)
+    try:
+        meta = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_pairs)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise OptionCError("updater_ipc_official_service_corrupt") from exc
+    required_keys = {
+        "pid",
+        "start_time_ticks",
+        "slot_path",
+        "slot_sha256",
+        "socket_path",
+        "socket_inode",
+        "socket_fs_dev",
+        "socket_fs_ino",
+    }
+    if not isinstance(meta, dict) or set(meta.keys()) != required_keys:
+        raise OptionCError("updater_ipc_official_service_invalid")
+    return meta
 
 
 def ipc_call(socket_path: Path, request: dict[str, Any], *, timeout_s: float = 2.0) -> dict[str, Any]:
@@ -766,17 +883,29 @@ def check_realtime_write_admission(
     *,
     self_slot_path: Path,
     self_version: str,
+    channel: str = "ipc",
+    run_root: Path | None = None,
+    bound_socket_stat: tuple[int, int] | None = None,
+    cli_explicit_host_call: bool = False,
+    fail_dir_sync: bool = False,
     dir_fd: int | None = None,
 ) -> dict[str, Any]:
-    """V3.1 §2.3 Step 4: Real-time persistent admission check before ANY business write.
+    """V3.1 §2.3 Step 4 + R-03/R-04 fix: Real-time persistent admission before ANY business write.
 
-    Never relies on in-memory flags, env vars, or maintenance lock alone.
-    Reads updater-state.json fresh from disk and verifies:
-      1. Record is valid (fail-closed on corruption/missing).
-      2. trial is None (STATE_NORMAL).
-      3. Running process's actual binary file SHA256 and version match accepted slot.
-      4. Accepted slot file on disk matches accepted digest.
+    Channel separation (R-03):
+      - channel == "ipc": Must be the single official running IPC service instance (matches
+        official MainPID + /proc start_time_ticks + official listening socket inode + live
+        socket filesystem stat at run_root/ha-ota.sock), in addition to version + SHA-256.
+      - channel == "cli": Must be an explicit host-owner direct CLI call (cli_explicit_host_call=True),
+        never usable by an IPC server daemon; still enforces trial is None, accepted slot match,
+        and directory fsync barrier.
+
+    Durability barrier (R-04):
+      - Calls os.fsync(dir_fd) inside state_dir_lock before admitting writes so visible-but-unsynced
+        state transitions never permit dirty writes.
     """
+    if channel not in ("ipc", "cli"):
+        raise OptionCError("updater_admission_channel_invalid")
     actual_self_sha = sha256_file(self_slot_path.resolve(strict=True))
 
     def _check(fd: int) -> dict[str, Any]:
@@ -787,6 +916,64 @@ def check_realtime_write_admission(
         verify_slot_file(releases_root, accepted)
         if accepted["version"] != self_version or accepted["pyz_sha256"] != actual_self_sha:
             raise OptionCError("updater_process_not_accepted")
+
+        # R-04 durability barrier: confirm state directory is durably synced before allowing write!
+        try:
+            if fail_dir_sync:
+                raise OSError(errno.EIO, "injected admission dir_fsync failure")
+            os.fsync(fd)
+        except OSError as exc:
+            raise OptionCError("updater_state_dir_sync_failed") from exc
+
+        if channel == "ipc":
+            if run_root is None:
+                raise OptionCError("updater_ipc_not_official_instance")
+            try:
+                meta = read_official_service_meta(run_root)
+            except OptionCError as exc:
+                raise OptionCError("updater_ipc_not_official_instance") from exc
+            official_sock = (run_root / OFFICIAL_IPC_SOCKET_NAME).resolve()
+            if meta["socket_path"] != str(official_sock):
+                raise OptionCError("updater_ipc_not_official_instance")
+            self_pid = os.getpid()
+            try:
+                self_ticks, _ = _read_proc_stat_and_cmdline(self_pid)
+            except OptionCError as exc:
+                raise OptionCError("updater_ipc_not_official_instance") from exc
+            if meta["pid"] != self_pid or meta["start_time_ticks"] != self_ticks:
+                raise OptionCError("updater_ipc_not_official_instance")
+            try:
+                sock_st = os.lstat(official_sock)
+            except OSError as exc:
+                raise OptionCError("updater_ipc_not_official_instance") from exc
+            if (
+                not stat.S_ISSOCK(sock_st.st_mode)
+                or sock_st.st_uid != os.geteuid()
+                or sock_st.st_dev != meta["socket_fs_dev"]
+                or sock_st.st_ino != meta["socket_fs_ino"]
+            ):
+                raise OptionCError("updater_ipc_not_official_instance")
+            if bound_socket_stat is not None and (sock_st.st_dev, sock_st.st_ino) != bound_socket_stat:
+                raise OptionCError("updater_ipc_not_official_instance")
+            try:
+                live_id = inspect_process_identity(
+                    self_pid,
+                    expected_slot_path=self_slot_path,
+                    expected_slot_sha256=accepted["pyz_sha256"],
+                    expected_socket_path=official_sock,
+                )
+            except OptionCError as exc:
+                raise OptionCError("updater_ipc_not_official_instance") from exc
+            if live_id.socket_inode != meta["socket_inode"]:
+                raise OptionCError("updater_ipc_not_official_instance")
+        else:
+            # Explicit direct host CLI admission
+            if not cli_explicit_host_call:
+                raise OptionCError("updater_cli_admission_explicit_flag_required")
+            st_dir = os.fstat(fd)
+            if st_dir.st_uid != os.geteuid():
+                raise OptionCError("updater_cli_owner_mismatch")
+
         return record
 
     if dir_fd is not None:
@@ -805,6 +992,11 @@ def register_business_upgrade(
     component: str,
     target_version: str,
     business_auth_id: str,
+    channel: str = "cli",
+    run_root: Path | None = None,
+    bound_socket_stat: tuple[int, int] | None = None,
+    cli_explicit_host_call: bool = True,
+    fail_dir_sync: bool = False,
     hold_after_lock_s: float = 0.0,
     lock_trace: list[str] | None = None,
 ) -> dict[str, Any]:
@@ -820,6 +1012,11 @@ def register_business_upgrade(
             releases_root,
             self_slot_path=self_slot_path,
             self_version=self_version,
+            channel=channel,
+            run_root=run_root,
+            bound_socket_stat=bound_socket_stat,
+            cli_explicit_host_call=cli_explicit_host_call,
+            fail_dir_sync=fail_dir_sync,
             dir_fd=dir_fd,
         )
         if _has_active_business_tx(dir_fd):
@@ -840,6 +1037,7 @@ def register_business_upgrade(
             "status": "QUEUED",
             "registered_by_version": self_version,
             "registered_by_pid": os.getpid(),
+            "registered_channel": channel,
         }
         atomic_write_json(state_root, dir_fd, BUSINESS_TX_FILE, tx_doc)
         atomic_write_json(
@@ -866,9 +1064,9 @@ def commit_trial(
     lock_timeout_s: float = 2.0,
 ) -> dict[str, Any]:
     """V3.1 §2.4 Commit: under short state dir lock, re-verify tx, deadline, and running identity."""
-    boot = current_boot_sha256() if boot_sha256 is None else boot_sha256
     with state_dir_lock(state_root, timeout_s=lock_timeout_s) as dir_fd:
         record = read_state_record(dir_fd)
+        boot = current_boot_sha256() if boot_sha256 is None else boot_sha256
         if derive_state(record) != STATE_TRIAL_AWAITING_DECISION:
             raise OptionCError("updater_commit_not_in_trial_awaiting_decision")
         trial = record["trial"]
@@ -939,6 +1137,7 @@ class RealProcessServiceHandle:
         self.state_root = state_root
         self.releases_root = releases_root
         self.socket_path = socket_path
+        self.run_root = socket_path.parent
         self.launch_log = launch_log
         self.backup_dir = backup_dir
         self.proc: subprocess.Popen[bytes] | None = None
@@ -946,8 +1145,39 @@ class RealProcessServiceHandle:
         self.start_count: int = 0
         self.restart_count: int = 0
 
+    def _write_official_meta(self, identity: ProcessIdentity) -> None:
+        st = os.lstat(self.socket_path)
+        meta = {
+            "pid": identity.pid,
+            "start_time_ticks": identity.start_time_ticks,
+            "slot_path": identity.slot_path,
+            "slot_sha256": identity.slot_sha256,
+            "socket_path": str(self.socket_path.resolve()),
+            "socket_inode": identity.socket_inode,
+            "socket_fs_dev": st.st_dev,
+            "socket_fs_ino": st.st_ino,
+        }
+        dir_fd = _validate_private_dir(self.run_root)
+        try:
+            atomic_write_json(self.run_root, dir_fd, OFFICIAL_SERVICE_META_NAME, meta)
+        finally:
+            os.close(dir_fd)
+
+    def _clear_official_meta(self, *, only_if_pid: int | None = None) -> None:
+        meta_path = self.run_root / OFFICIAL_SERVICE_META_NAME
+        if only_if_pid is not None and meta_path.exists():
+            try:
+                cur = read_official_service_meta(self.run_root)
+                if cur.get("pid") != only_if_pid:
+                    return
+            except OptionCError:
+                pass
+        meta_path.unlink(missing_ok=True)
+
     def stop_current(self, *, timeout_s: float = 2.0) -> None:
+        stopped_pid: int | None = None
         if self.proc is not None:
+            stopped_pid = self.proc.pid
             if self.proc.poll() is None:
                 self.proc.terminate()
                 try:
@@ -957,31 +1187,68 @@ class RealProcessServiceHandle:
                     self.proc.wait(timeout=2.0)
             self.proc = None
             self.identity = None
+        self._clear_official_meta(only_if_pid=stopped_pid)
         self.socket_path.unlink(missing_ok=True)
 
-    def start_via_launcher(
+    def stop_verified_target(
         self,
         *,
-        boot_sha256: str | None = None,
-        now_monotonic: int | None = None,
-        consume_fail_stage: str | None = None,
-        crash_after_consume: bool = False,
+        expected_tx_id: str,
+        expected_candidate_slot: dict[str, str],
+        timeout_s: float = 2.0,
+    ) -> str:
+        """R-01 fix: Stop ONLY if the currently running process belongs to expected_tx_id.
+
+        Never blindly kills a newly switched transaction's candidate or unrelated process.
+        Returns one of: "stopped", "no_process", "foreign_target_protected".
+        """
+        proc = self.proc
+        if proc is None or proc.poll() is not None:
+            self.proc = None
+            self.identity = None
+            return "no_process"
+
+        try:
+            live_ticks, cmdline = _read_proc_stat_and_cmdline(proc.pid)
+        except OptionCError:
+            self.proc = None
+            self.identity = None
+            return "no_process"
+
+        running_tx_id = _extract_cmdline_flag(cmdline, b"--trial-tx-id")
+        running_ver = _extract_cmdline_flag(cmdline, b"--version")
+        if running_tx_id != expected_tx_id or running_ver != expected_candidate_slot["version"]:
+            # Currently running process does NOT belong to expected_tx_id -> protect it!
+            return "foreign_target_protected"
+
+        # Confirm process identity still matches immediately before signaling
+        if not process_is_alive(proc.pid, expected_start_time_ticks=live_ticks):
+            self.proc = None
+            self.identity = None
+            return "no_process"
+
+        pid = proc.pid
+        proc.terminate()
+        try:
+            proc.wait(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            if process_is_alive(pid, expected_start_time_ticks=live_ticks):
+                proc.kill()
+                proc.wait(timeout=2.0)
+        if self.proc is proc:
+            self.proc = None
+            self.identity = None
+        self._clear_official_meta(only_if_pid=pid)
+        self.socket_path.unlink(missing_ok=True)
+        return "stopped"
+
+    def _spawn_from_decision(
+        self,
+        decision: dict[str, Any],
+        *,
         wait_ready_s: float = 3.0,
         extra_env: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        """Stop any previous instance, consume ticket if valid, and spawn selected real slot process."""
-        self.stop_current()
-        self.restart_count += 1
-        decision = consume_for_ipc_launch(
-            self.state_root,
-            self.releases_root,
-            boot_sha256=boot_sha256,
-            now_monotonic=now_monotonic,
-            fail_stage=consume_fail_stage,
-        )
-        if crash_after_consume:
-            return {**decision, "spawned": False, "pid": None}
-
         slot = decision["slot"]
         slot_path = Path(decision["slot_path"]).resolve(strict=True)
         env = {
@@ -998,6 +1265,8 @@ class RealProcessServiceHandle:
             str(self.state_root),
             "--releases-root",
             str(self.releases_root),
+            "--run-root",
+            str(self.run_root),
             "--socket-path",
             str(self.socket_path),
             "--launch-log",
@@ -1034,11 +1303,42 @@ class RealProcessServiceHandle:
                             expected_slot_sha256=slot["pyz_sha256"],
                             expected_socket_path=self.socket_path,
                         )
+                        self._write_official_meta(self.identity)
                         return {**decision, "spawned": True, "pid": self.proc.pid, "identity": self.identity}
                 except (OSError, OptionCError):
                     pass
             time.sleep(0.03)
         raise OptionCError("updater_service_ready_timeout")
+
+    def start_via_launcher(
+        self,
+        *,
+        boot_sha256: str | None = None,
+        now_monotonic: int | None = None,
+        consume_fail_stage: str | None = None,
+        crash_after_consume: bool = False,
+        wait_ready_s: float = 3.0,
+        extra_env: dict[str, str] | None = None,
+        skip_stop: bool = False,
+        require_revoked_trial_tx_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Stop any previous instance (unless skip_stop), consume ticket if valid, and spawn slot."""
+        if not skip_stop:
+            self.stop_current()
+        elif self.proc is not None and self.proc.poll() is None:
+            raise OptionCError("updater_recovery_live_process_already_running")
+        decision = consume_for_ipc_launch(
+            self.state_root,
+            self.releases_root,
+            boot_sha256=boot_sha256,
+            now_monotonic=now_monotonic,
+            fail_stage=consume_fail_stage,
+            require_revoked_trial_tx_id=require_revoked_trial_tx_id,
+        )
+        self.restart_count += 1
+        if crash_after_consume:
+            return {**decision, "spawned": False, "pid": None}
+        return self._spawn_from_decision(decision, wait_ready_s=wait_ready_s, extra_env=extra_env)
 
 
 def recover_trial(
@@ -1051,26 +1351,28 @@ def recover_trial(
     boot_sha256: str | None = None,
     now_monotonic: int | None = None,
     interrupt_after_step: int | None = None,
+    before_step2_hook: Callable[[], None] | None = None,
+    before_stop_target_hook: Callable[[], None] | None = None,
+    step1_fail_stage: str | None = None,
     step4_fail_stage: str | None = None,
     lock_timeout_s: float = 2.0,
 ) -> dict[str, Any]:
     """V3.1 §2.4 Exact 4-step recovery order (NEVER acquires .maintenance.lock!).
 
-    Step 1: Under state dir lock, verify trial needs recovery, set remaining_attempts=0
-            (and tighten deadline <= now if force/early abort), KEEP trial, persist, unlock.
-    Step 2: Outside lock, ensure candidate is stopped and accepted is running (skip restart
-            if accepted is already running and verified healthy!).
-    Step 3: Outside lock, confirm candidate exited and verify accepted real identity + IPC health.
-    Step 4: Under state dir lock, re-verify same expired/revoked trial, same accepted, and
-            accepted identity -> clear trial = None and persist.
+    R-01 fix: Never blindly restarts the service; re-verifies trial.transaction_id under
+              short state_dir_lock before acting AND verifies the running target process
+              belongs to target_tx_id before signaling it.
+    R-02 fix: Monotonic clock and boot identity are read strictly INSIDE state_dir_lock
+              in Steps 1 and 4 (and inside consume_for_ipc_launch in Step 2).
+    R-04 fix: Step 1 & Step 4 persistence failures leave trial/durability fail-closed.
     """
-    boot = current_boot_sha256() if boot_sha256 is None else boot_sha256
-    now = int(time.monotonic()) if now_monotonic is None else int(now_monotonic)
-
     # --- STEP 1: Revoke/zero remaining_attempts while KEEPING trial on disk ---
     with state_dir_lock(state_root, timeout_s=lock_timeout_s) as dir_fd:
         record = read_state_record(dir_fd)
+        now_s1 = int(time.monotonic()) if now_monotonic is None else int(now_monotonic)
+        boot_s1 = current_boot_sha256() if boot_sha256 is None else boot_sha256
         if derive_state(record) == STATE_NORMAL:
+            os.fsync(dir_fd)
             return {"outcome": "already_normal", "accepted": record["accepted"], "trial": None}
         trial = record["trial"]
         assert trial is not None
@@ -1081,27 +1383,49 @@ def recover_trial(
                 "current_tx_id": trial["transaction_id"],
             }
 
-        expired_or_cross_boot = (trial["boot_sha256"] != boot) or (now >= trial["deadline_monotonic"])
+        expired_or_cross_boot = (trial["boot_sha256"] != boot_s1) or (now_s1 >= trial["deadline_monotonic"])
         if not force and not expired_or_cross_boot:
             return {"outcome": "trial_still_live", "tx_id": trial["transaction_id"]}
 
         # Tighten deadline strictly below now on early abort (force=True) so old activator loses commit eligibility!
-        new_deadline = min(trial["deadline_monotonic"], max(1, now - 1)) if force else trial["deadline_monotonic"]
+        new_deadline = min(trial["deadline_monotonic"], max(1, now_s1 - 1)) if force else trial["deadline_monotonic"]
         updated_trial = {
             **trial,
             "remaining_attempts": 0,
             "deadline_monotonic": new_deadline,
         }
         step1_record = {**record, "trial": updated_trial}
-        atomic_write_json(state_root, dir_fd, STATE_FILE, step1_record)
+        atomic_write_json(state_root, dir_fd, STATE_FILE, step1_record, fail_stage=step1_fail_stage)
         target_tx_id = trial["transaction_id"]
+        target_candidate = trial["candidate"]
         accepted = record["accepted"]
         accepted_path = verify_slot_file(releases_root, accepted)
 
     if interrupt_after_step == 1:
         raise OptionCError("injected_interrupt_after_step_1")
 
-    # --- STEP 2: Stop candidate and bring up accepted (do NOT needlessly restart healthy accepted) ---
+    if before_step2_hook is not None:
+        before_step2_hook()
+
+    # --- STEP 2: Re-check tx ownership, stop ONLY target_tx_id's candidate, bring up accepted ---
+    with state_dir_lock(state_root, timeout_s=lock_timeout_s) as dir_fd:
+        check_s2 = read_state_record(dir_fd)
+        if derive_state(check_s2) == STATE_NORMAL:
+            os.fsync(dir_fd)
+            return {
+                "outcome": "stale_tx_ignored",
+                "expected_tx_id": target_tx_id,
+                "current_tx_id": None,
+            }
+        s2_trial = check_s2["trial"]
+        assert s2_trial is not None
+        if s2_trial["transaction_id"] != target_tx_id or s2_trial["remaining_attempts"] != 0:
+            return {
+                "outcome": "stale_tx_ignored",
+                "expected_tx_id": target_tx_id,
+                "current_tx_id": s2_trial["transaction_id"],
+            }
+
     accepted_already_healthy = False
     if service.proc is not None and service.proc.poll() is None and service.identity is not None:
         try:
@@ -1122,7 +1446,54 @@ def recover_trial(
             accepted_already_healthy = False
 
     if not accepted_already_healthy:
-        service.start_via_launcher(boot_sha256=boot, now_monotonic=now)
+        if before_stop_target_hook is not None:
+            before_stop_target_hook()
+        stop_status = service.stop_verified_target(
+            expected_tx_id=target_tx_id,
+            expected_candidate_slot=target_candidate,
+        )
+        if stop_status == "foreign_target_protected":
+            return {
+                "outcome": "stale_tx_target_mismatch",
+                "expected_tx_id": target_tx_id,
+            }
+        # Re-check under short state_dir_lock that target_tx_id is STILL the active revoked trial
+        with state_dir_lock(state_root, timeout_s=lock_timeout_s) as dir_fd:
+            check_launch = read_state_record(dir_fd)
+            if derive_state(check_launch) == STATE_NORMAL:
+                os.fsync(dir_fd)
+                return {
+                    "outcome": "stale_tx_ignored",
+                    "expected_tx_id": target_tx_id,
+                    "current_tx_id": None,
+                }
+            cl_trial = check_launch["trial"]
+            assert cl_trial is not None
+            if cl_trial["transaction_id"] != target_tx_id or cl_trial["remaining_attempts"] != 0:
+                return {
+                    "outcome": "stale_tx_ignored",
+                    "expected_tx_id": target_tx_id,
+                    "current_tx_id": cl_trial["transaction_id"],
+                }
+        # Pass original now_monotonic (None in real-clock mode so launcher reads fresh clock in lock)
+        try:
+            service.start_via_launcher(
+                boot_sha256=boot_sha256,
+                now_monotonic=now_monotonic,
+                skip_stop=True,
+                require_revoked_trial_tx_id=target_tx_id,
+            )
+        except OptionCError as err:
+            if err.code in (
+                "updater_recovery_stale_tx_before_launch",
+                "updater_recovery_live_process_already_running",
+            ):
+                return {
+                    "outcome": "stale_tx_ignored",
+                    "expected_tx_id": target_tx_id,
+                    "reason": err.code,
+                }
+            raise
 
     if interrupt_after_step == 2:
         raise OptionCError("injected_interrupt_after_step_2")
@@ -1149,7 +1520,10 @@ def recover_trial(
     # --- STEP 4: Re-acquire state dir lock, verify consistency, and FINALLY clear trial ---
     with state_dir_lock(state_root, timeout_s=lock_timeout_s) as dir_fd:
         latest = read_state_record(dir_fd)
+        now_s4 = int(time.monotonic()) if now_monotonic is None else int(now_monotonic)
+        boot_s4 = current_boot_sha256() if boot_sha256 is None else boot_sha256
         if derive_state(latest) == STATE_NORMAL:
+            os.fsync(dir_fd)
             return {"outcome": "already_normal", "accepted": latest["accepted"], "trial": None}
         latest_trial = latest["trial"]
         assert latest_trial is not None
@@ -1159,6 +1533,8 @@ def recover_trial(
             raise OptionCError("updater_recovery_accepted_changed")
         if latest_trial["remaining_attempts"] != 0:
             raise OptionCError("updater_recovery_remaining_nonzero")
+        if latest_trial["boot_sha256"] == boot_s4 and now_s4 < latest_trial["deadline_monotonic"]:
+            raise OptionCError("updater_recovery_trial_not_expired")
 
         # Fast local identity re-check of accepted process before clearing trial
         rechecked = inspect_process_identity(
@@ -1242,6 +1618,8 @@ def _handle_request(
     maint_root: Path,
     state_root: Path,
     releases_root: Path,
+    run_root: Path,
+    bound_socket_stat: tuple[int, int],
     backup_dir: Path,
     self_path: Path,
     version: str,
@@ -1272,7 +1650,8 @@ def _handle_request(
     if op not in proto.WRITE_IPC_OPERATIONS:
         return {{"accepted": False, "code": "operation_not_allowed"}}
 
-    # Explicit write operations: ALWAYS perform real-time persistent admission check!
+    # Explicit write operations: ALWAYS perform real-time IPC instance + disk admission check!
+    fail_dir_sync = bool(req.get("inject_dir_sync_fail", False))
     try:
         if op in ("submit_manager_upgrade", "submit_broker_upgrade", "submit_ha_upgrade"):
             component_map = {{
@@ -1289,6 +1668,11 @@ def _handle_request(
                 component=component_map[op],
                 target_version=str(req.get("target_version", "2.0.0")),
                 business_auth_id=str(req.get("authorization_id", f"AUTH-{{op}}")),
+                channel="ipc",
+                run_root=run_root,
+                bound_socket_stat=bound_socket_stat,
+                cli_explicit_host_call=False,
+                fail_dir_sync=fail_dir_sync,
             )
             return {{"accepted": True, "code": "registered", "tx": tx, "pid": os.getpid()}}
         if op == "delete_backup":
@@ -1298,6 +1682,11 @@ def _handle_request(
                     releases_root,
                     self_slot_path=self_path,
                     self_version=version,
+                    channel="ipc",
+                    run_root=run_root,
+                    bound_socket_stat=bound_socket_stat,
+                    cli_explicit_host_call=False,
+                    fail_dir_sync=fail_dir_sync,
                     dir_fd=dir_fd,
                 )
                 target = backup_dir / str(req.get("name", "backup-1.dat"))
@@ -1315,6 +1704,7 @@ def main() -> int:
     parser.add_argument("--maint-root", type=Path, required=True)
     parser.add_argument("--state-root", type=Path, required=True)
     parser.add_argument("--releases-root", type=Path, required=True)
+    parser.add_argument("--run-root", type=Path, default=None)
     parser.add_argument("--socket-path", type=Path, required=True)
     parser.add_argument("--launch-log", type=Path, required=True)
     parser.add_argument("--backup-dir", type=Path, required=True)
@@ -1322,6 +1712,7 @@ def main() -> int:
     parser.add_argument("--trial-tx-id", default=None)
     args = parser.parse_args()
 
+    run_root = args.run_root if args.run_root is not None else args.socket_path.parent
     self_path = Path(__file__).resolve(strict=True)
     _append_launch_log(
         args.launch_log,
@@ -1347,9 +1738,15 @@ def main() -> int:
 
     args.socket_path.unlink(missing_ok=True)
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    bound_path_fd: int | None = None
     try:
         srv.bind(str(args.socket_path))
         os.chmod(args.socket_path, 0o600)
+        sock_st = os.lstat(args.socket_path)
+        bound_socket_stat = (sock_st.st_dev, sock_st.st_ino)
+        # Keep an O_PATH fd open so the filesystem inode cannot be recycled while we run
+        if hasattr(os, "O_PATH"):
+            bound_path_fd = os.open(args.socket_path, os.O_PATH | os.O_NOFOLLOW)
         srv.listen(8)
         srv.settimeout(0.1)
         while not stop:
@@ -1380,6 +1777,8 @@ def main() -> int:
                             maint_root=args.maint_root,
                             state_root=args.state_root,
                             releases_root=args.releases_root,
+                            run_root=run_root,
+                            bound_socket_stat=bound_socket_stat,
                             backup_dir=args.backup_dir,
                             self_path=self_path,
                             version=args.version,
@@ -1390,7 +1789,15 @@ def main() -> int:
                 conn.sendall((json.dumps(resp, sort_keys=True, separators=(",", ":")) + "\\n").encode("utf-8"))
     finally:
         srv.close()
-        args.socket_path.unlink(missing_ok=True)
+        if bound_path_fd is not None:
+            os.close(bound_path_fd)
+        # Only unlink if socket_path still points to OUR bound inode (never unlink a successor's socket!)
+        try:
+            cur_st = os.lstat(args.socket_path)
+            if (cur_st.st_dev, cur_st.st_ino) == bound_socket_stat:
+                args.socket_path.unlink(missing_ok=True)
+        except OSError:
+            pass
     return 0
 
 

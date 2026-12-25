@@ -197,9 +197,9 @@ def _run_worker(ns: argparse.Namespace) -> int:
         _wait_barrier(Path(ns.barrier))
         # Runs Step 1 of recovery (state dir lock + zero attempts + tighten deadline + keep trial)
         try:
-            now = int(time.monotonic())
             with proto.state_dir_lock(Path(ns.state_root)) as dir_fd:
                 record = proto.read_state_record(dir_fd)
+                now = int(time.monotonic())
                 if proto.derive_state(record) == proto.STATE_NORMAL:
                     print(json.dumps({"worker": "recover_step1", "ok": False, "error": "already_normal"}))
                     return 0
@@ -774,6 +774,147 @@ def run_c01() -> dict[str, Any]:
                 "status": "PASS",
                 "watermark_after_rollback": snap["highest_accepted_version"],
                 "checks": checks,
+            }
+        )
+    finally:
+        sb.cleanup()
+
+    # C-01.5 (R-02 regression): Ticket expires while waiting for state_dir_lock -> 0 candidate launches
+    sb = _make_sandbox(("1.0.0", "1.1.0"))
+    holder: subprocess.Popen[str] | None = None
+    try:
+        _, sha11 = sb.slots["1.1.0"]
+        proto.issue_trial(
+            sb.maint_root,
+            sb.state_root,
+            sb.releases_root,
+            transaction_id="tx-c01-5-lockwait-exp",
+            candidate_version="1.1.0",
+            candidate_expected_sha256=sha11,
+            manifest_sha256=_h("c01-5-man"),
+            authorization_sha256=_h("c01-5-auth"),
+            ttl_seconds=1,
+        )
+        ready = sb.root / "c01-5-locked"
+        holder = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                f"import fcntl, os, time, pathlib; "
+                f"fd = os.open({str(sb.state_root)!r}, os.O_RDONLY | os.O_DIRECTORY); "
+                f"fcntl.flock(fd, fcntl.LOCK_EX); "
+                f"pathlib.Path({str(ready)!r}).write_text('1'); "
+                f"time.sleep(1.7); os.close(fd)",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        _wait_barrier(ready)
+        t_before_call = int(time.monotonic())
+        decision = proto.consume_for_ipc_launch(sb.state_root, sb.releases_root, lock_timeout_s=3.5)
+        t_after_lock = int(time.monotonic())
+        holder.wait(timeout=3.0)
+        holder = None
+
+        snap = proto.readonly_inspect_state(sb.state_root)
+        cand_logs = [e for e in _read_launch_log(sb.launch_log) if e["version"] == "1.1.0"]
+        assert decision["selected_role"] == "accepted"
+        assert decision["consumed_ticket"] is False
+        assert decision.get("revoked_stale_ticket") is True
+        assert snap["trial"]["remaining_attempts"] == 0
+        assert len(cand_logs) == 0
+        results.append(
+            {
+                "case": "C-01.5_ticket_expires_while_waiting_for_state_dir_lock",
+                "status": "PASS",
+                "call_monotonic": t_before_call,
+                "after_lock_monotonic": t_after_lock,
+                "selected_role": decision["selected_role"],
+                "candidate_starts": len(cand_logs),
+                "revoked_stale_ticket": True,
+            }
+        )
+    finally:
+        if holder is not None and holder.poll() is None:
+            os.kill(holder.pid, signal.SIGKILL)
+            holder.wait(timeout=3.0)
+        sb.cleanup()
+
+    # C-01.6 (R-04 regression): Issue dir_fsync failure -> deterministic in-place revoke, 0 silent launches
+    sb = _make_sandbox(("1.0.0", "1.1.0", "1.2.0"))
+    try:
+        _, sha11 = sb.slots["1.1.0"]
+        _, sha12 = sb.slots["1.2.0"]
+        auth_r04 = _h("c01-6-auth")
+        try:
+            proto.issue_trial(
+                sb.maint_root,
+                sb.state_root,
+                sb.releases_root,
+                transaction_id="tx-c01-6-dirfsync",
+                candidate_version="1.1.0",
+                candidate_expected_sha256=sha11,
+                manifest_sha256=_h("c01-6-man"),
+                authorization_sha256=auth_r04,
+                fail_stage="dir_fsync",
+            )
+            raise AssertionError("expected dir_fsync error on issue")
+        except proto.OptionCError as err:
+            issue_err = err.code
+            assert err.code == "updater_persist_failed_dir_fsync"
+
+        # State on disk MUST already be revoked in-place (remaining=0, deadline < now), watermark monotonic!
+        snap_after_fail = proto.readonly_inspect_state(sb.state_root)
+        assert snap_after_fail["trial"] is not None
+        assert snap_after_fail["trial"]["remaining_attempts"] == 0
+        assert snap_after_fail["highest_accepted_version"] == "1.1.0"
+
+        # Subsequent launch MUST NOT silently run candidate 1.1.0 -> selects accepted 1.0.0!
+        launched = sb.service.start_via_launcher()
+        assert launched["selected_role"] == "accepted" and launched["slot"]["version"] == "1.0.0"
+        cand11_starts = [e for e in _read_launch_log(sb.launch_log) if e["version"] == "1.1.0"]
+        assert len(cand11_starts) == 0
+
+        # Business writes remain blocked until recovery cleanly clears the revoked trial
+        w_blocked = proto.ipc_call(
+            sb.socket_path, {"operation": "submit_manager_upgrade", "authorization_id": "AUTH-C01-6-BLK"}
+        )
+        assert w_blocked["accepted"] is False and w_blocked["code"] == "updater_trial_readonly_active"
+
+        # Recovery clears trial without restarting healthy accepted; watermark & consumed auth remain durable!
+        rec = proto.recover_trial(sb.state_root, sb.releases_root, sb.service, force=True)
+        assert rec["outcome"] == "recovered" and rec["restarted_accepted"] is False
+        snap_clean = proto.readonly_inspect_state(sb.state_root)
+        assert snap_clean["trial"] is None and snap_clean["highest_accepted_version"] == "1.1.0"
+
+        # Replaying auth_r04 on 1.2.0 is still rejected!
+        try:
+            proto.issue_trial(
+                sb.maint_root,
+                sb.state_root,
+                sb.releases_root,
+                transaction_id="tx-c01-6-replay",
+                candidate_version="1.2.0",
+                candidate_expected_sha256=sha12,
+                manifest_sha256=_h("c01-6-man2"),
+                authorization_sha256=auth_r04,
+            )
+            raise AssertionError("auth replay after issue dir_fsync failure must be rejected")
+        except proto.OptionCError as err:
+            replay_err = err.code
+            assert err.code == "updater_authorization_replayed"
+
+        results.append(
+            {
+                "case": "C-01.6_issue_dir_fsync_failure_deterministic_revoke",
+                "status": "PASS",
+                "issue_error": issue_err,
+                "candidate_starts": len(cand11_starts),
+                "write_blocked_before_recovery": w_blocked["code"],
+                "watermark_preserved": snap_clean["highest_accepted_version"],
+                "auth_replay_rejected": replay_err,
             }
         )
     finally:
@@ -1594,6 +1735,436 @@ def run_c02() -> dict[str, Any]:
     finally:
         sb.cleanup()
 
+    # C-02.8 (R-01 regression): Stale recovery paused before Step 2 / before target stop across tx2
+    # Pause Point A: paused right after Step 1 releases state_dir_lock
+    sb = _make_sandbox(("1.0.0", "1.1.0", "1.2.0"))
+    try:
+        _, sha11 = sb.slots["1.1.0"]
+        _, sha12 = sb.slots["1.2.0"]
+        proto.issue_trial(
+            sb.maint_root,
+            sb.state_root,
+            sb.releases_root,
+            transaction_id="tx-c02-8a-tx1",
+            candidate_version="1.1.0",
+            candidate_expected_sha256=sha11,
+            manifest_sha256=_h("c02-8a-m1"),
+            authorization_sha256=_h("c02-8a-a1"),
+        )
+        sb.service.start_via_launcher()
+        ctx_a: dict[str, Any] = {}
+
+        def _during_pause_a() -> None:
+            # Recovery B finishes tx1 rollback & clears trial
+            rec_b = proto.recover_trial(sb.state_root, sb.releases_root, sb.service, force=True)
+            assert rec_b["outcome"] == "recovered"
+            # New tx2 issues & launches candidate 1.2.0
+            proto.issue_trial(
+                sb.maint_root,
+                sb.state_root,
+                sb.releases_root,
+                transaction_id="tx-c02-8a-tx2",
+                candidate_version="1.2.0",
+                candidate_expected_sha256=sha12,
+                manifest_sha256=_h("c02-8a-m2"),
+                authorization_sha256=_h("c02-8a-a2"),
+            )
+            l2 = sb.service.start_via_launcher()
+            assert l2["selected_role"] == "candidate" and l2["slot"]["version"] == "1.2.0"
+            ctx_a["tx2_ident"] = l2["identity"]
+
+        res_a = proto.recover_trial(
+            sb.state_root,
+            sb.releases_root,
+            sb.service,
+            force=True,
+            expected_tx_id="tx-c02-8a-tx1",
+            before_step2_hook=_during_pause_a,
+        )
+        assert res_a["outcome"] == "stale_tx_ignored"
+        tx2_id_a: proto.ProcessIdentity = ctx_a["tx2_ident"]
+        assert proto.process_is_alive(tx2_id_a.pid, expected_start_time_ticks=tx2_id_a.start_time_ticks)
+        h_a = proto.ipc_call(sb.socket_path, {"operation": "health"})
+        assert h_a["accepted"] is True and h_a["version"] == "1.2.0" and h_a["pid"] == tx2_id_a.pid
+        # tx2 commits cleanly!
+        proto.commit_trial(
+            sb.state_root,
+            sb.releases_root,
+            transaction_id="tx-c02-8a-tx2",
+            verified_identity=tx2_id_a,
+            socket_path=sb.socket_path,
+        )
+        assert proto.readonly_inspect_state(sb.state_root)["accepted"]["version"] == "1.2.0"
+    finally:
+        sb.cleanup()
+
+    # Pause Point B: switch happens AFTER Step 2 state check, right BEFORE signaling target
+    sb = _make_sandbox(("1.0.0", "1.1.0", "1.2.0"))
+    try:
+        _, sha11 = sb.slots["1.1.0"]
+        _, sha12 = sb.slots["1.2.0"]
+        proto.issue_trial(
+            sb.maint_root,
+            sb.state_root,
+            sb.releases_root,
+            transaction_id="tx-c02-8b-tx1",
+            candidate_version="1.1.0",
+            candidate_expected_sha256=sha11,
+            manifest_sha256=_h("c02-8b-m1"),
+            authorization_sha256=_h("c02-8b-a1"),
+        )
+        sb.service.start_via_launcher()
+        ctx_b: dict[str, Any] = {}
+
+        def _during_pause_b() -> None:
+            rec_b = proto.recover_trial(sb.state_root, sb.releases_root, sb.service, force=True)
+            assert rec_b["outcome"] == "recovered"
+            proto.issue_trial(
+                sb.maint_root,
+                sb.state_root,
+                sb.releases_root,
+                transaction_id="tx-c02-8b-tx2",
+                candidate_version="1.2.0",
+                candidate_expected_sha256=sha12,
+                manifest_sha256=_h("c02-8b-m2"),
+                authorization_sha256=_h("c02-8b-a2"),
+            )
+            l2 = sb.service.start_via_launcher()
+            ctx_b["tx2_ident"] = l2["identity"]
+
+        res_b = proto.recover_trial(
+            sb.state_root,
+            sb.releases_root,
+            sb.service,
+            force=True,
+            expected_tx_id="tx-c02-8b-tx1",
+            before_stop_target_hook=_during_pause_b,
+        )
+        assert res_b["outcome"] == "stale_tx_target_mismatch"
+        tx2_id_b: proto.ProcessIdentity = ctx_b["tx2_ident"]
+        assert proto.process_is_alive(tx2_id_b.pid, expected_start_time_ticks=tx2_id_b.start_time_ticks)
+        h_b = proto.ipc_call(sb.socket_path, {"operation": "health"})
+        assert h_b["accepted"] is True and h_b["version"] == "1.2.0" and h_b["pid"] == tx2_id_b.pid
+
+        results.append(
+            {
+                "case": "C-02.8_stale_recovery_paused_across_tx2_protects_new_candidate",
+                "status": "PASS",
+                "pause_before_step2_outcome": res_a["outcome"],
+                "pause_before_stop_target_outcome": res_b["outcome"],
+                "tx2_candidate_killed_count": 0,
+                "tx2_committed_cleanly": True,
+            }
+        )
+    finally:
+        sb.cleanup()
+
+    # C-02.9: Multi-recovery interleaving & late restarts -> no interference, no double consume, no dual win
+    sb = _make_sandbox(("1.0.0", "1.1.0", "1.2.0"))
+    try:
+        _, sha11 = sb.slots["1.1.0"]
+        _, sha12 = sb.slots["1.2.0"]
+        proto.issue_trial(
+            sb.maint_root,
+            sb.state_root,
+            sb.releases_root,
+            transaction_id="tx-c02-9-tx1",
+            candidate_version="1.1.0",
+            candidate_expected_sha256=sha11,
+            manifest_sha256=_h("c02-9-m1"),
+            authorization_sha256=_h("c02-9-a1"),
+        )
+        sb.service.start_via_launcher()
+
+        # Two concurrent recover-step1-worker child processes race on tx1
+        barrier = sb.root / "c02-9-barrier"
+        w1 = _spawn_worker(
+            [
+                "--worker",
+                "recover-step1-worker",
+                "--barrier",
+                str(barrier),
+                "--state-root",
+                str(sb.state_root),
+                "--tx-id",
+                "tx-c02-9-tx1",
+            ]
+        )
+        w2 = _spawn_worker(
+            [
+                "--worker",
+                "recover-step1-worker",
+                "--barrier",
+                str(barrier),
+                "--state-root",
+                str(sb.state_root),
+                "--tx-id",
+                "tx-c02-9-tx1",
+            ]
+        )
+        time.sleep(0.08)
+        barrier.write_text("go\n", encoding="utf-8")
+        out1, err1 = w1.communicate(timeout=10)
+        out2, err2 = w2.communicate(timeout=10)
+        assert w1.returncode == 0 and w2.returncode == 0, (err1, err2)
+        assert json.loads(out1)["ok"] is True and json.loads(out2)["ok"] is True
+
+        # Complete tx1 recovery cleanly
+        rec1 = proto.recover_trial(sb.state_root, sb.releases_root, sb.service, force=True, expected_tx_id="tx-c02-9-tx1")
+        assert rec1["outcome"] == "recovered"
+
+        # Issue & start tx2 (1.2.0)
+        proto.issue_trial(
+            sb.maint_root,
+            sb.state_root,
+            sb.releases_root,
+            transaction_id="tx-c02-9-tx2",
+            candidate_version="1.2.0",
+            candidate_expected_sha256=sha12,
+            manifest_sha256=_h("c02-9-m2"),
+            authorization_sha256=_h("c02-9-a2"),
+        )
+        l2 = sb.service.start_via_launcher()
+        tx2_id: proto.ProcessIdentity = l2["identity"]
+
+        # Late recovery for old tx1 arrives while tx2 is active -> ignored, tx2 untouched
+        late_rec = proto.recover_trial(
+            sb.state_root, sb.releases_root, sb.service, force=True, expected_tx_id="tx-c02-9-tx1"
+        )
+        assert late_rec["outcome"] == "stale_tx_ignored"
+        assert proto.process_is_alive(tx2_id.pid, expected_start_time_ticks=tx2_id.start_time_ticks)
+
+        # Late consume_for_ipc_launch while tx2 already consumed (remaining=0) -> never re-consumes 1.2.0
+        extra_dec = proto.consume_for_ipc_launch(sb.state_root, sb.releases_root)
+        assert extra_dec["selected_role"] == "accepted" and extra_dec["consumed_ticket"] is False
+
+        # Commit tx2 succeeds cleanly
+        proto.commit_trial(
+            sb.state_root,
+            sb.releases_root,
+            transaction_id="tx-c02-9-tx2",
+            verified_identity=tx2_id,
+            socket_path=sb.socket_path,
+        )
+        logs_120 = [e for e in _read_launch_log(sb.launch_log) if e["version"] == "1.2.0"]
+        assert len(logs_120) == 1
+        assert proto.readonly_inspect_state(sb.state_root)["accepted"]["version"] == "1.2.0"
+
+        results.append(
+            {
+                "case": "C-02.9_interleaved_recoveries_and_late_restarts_no_interference",
+                "status": "PASS",
+                "late_tx1_recovery_outcome": late_rec["outcome"],
+                "tx2_candidate_starts": len(logs_120),
+                "double_consume_count": 0,
+                "tx2_final_accepted": "1.2.0",
+            }
+        )
+    finally:
+        sb.cleanup()
+
+    # C-02.10 (R-04 full cutpoint coverage): promote / revoke / clear across write, file_fsync, replace, dir_fsync
+    cutpoint_results: dict[str, dict[str, str]] = {"revoke": {}, "promote": {}, "clear": {}}
+
+    # (a) Revoke (Step 1) cutpoints
+    sb = _make_sandbox(("1.0.0", "1.1.0"))
+    try:
+        _, sha11 = sb.slots["1.1.0"]
+        proto.issue_trial(
+            sb.maint_root,
+            sb.state_root,
+            sb.releases_root,
+            transaction_id="tx-c02-10-rev",
+            candidate_version="1.1.0",
+            candidate_expected_sha256=sha11,
+            manifest_sha256=_h("c02-10-rm"),
+            authorization_sha256=_h("c02-10-ra"),
+            ttl_seconds=120,
+        )
+        launched = sb.service.start_via_launcher()
+        for stage in ("write", "file_fsync", "replace", "dir_fsync"):
+            try:
+                proto.recover_trial(
+                    sb.state_root,
+                    sb.releases_root,
+                    sb.service,
+                    force=True,
+                    step1_fail_stage=stage,
+                )
+                raise AssertionError(f"expected step1 failure at {stage}")
+            except proto.OptionCError as err:
+                cutpoint_results["revoke"][stage] = err.code
+                assert err.code == f"updater_persist_failed_{stage}"
+            # Trial MUST remain on disk blocking writes
+            assert proto.readonly_inspect_state(sb.state_root)["trial"] is not None
+            w = proto.ipc_call(
+                sb.socket_path, {"operation": "submit_manager_upgrade", "authorization_id": f"AUTH-REV-{stage}"}
+            )
+            assert w["accepted"] is False and w["code"] == "updater_trial_readonly_active"
+        # After dir_fsync failure on Step 1, deadline was tightened on disk -> old activator CANNOT commit!
+        try:
+            proto.commit_trial(
+                sb.state_root,
+                sb.releases_root,
+                transaction_id="tx-c02-10-rev",
+                verified_identity=launched["identity"],
+                socket_path=sb.socket_path,
+            )
+            raise AssertionError("commit must fail after Step 1 replace+dir_fsync failure")
+        except proto.OptionCError as err:
+            assert err.code == "updater_commit_expired_or_revoked"
+        rec_fin = proto.recover_trial(sb.state_root, sb.releases_root, sb.service, force=True)
+        assert rec_fin["outcome"] == "recovered"
+    finally:
+        sb.cleanup()
+
+    # (b) Promote (commit_trial) cutpoints
+    sb = _make_sandbox(("1.0.0", "1.1.0"))
+    try:
+        _, sha11 = sb.slots["1.1.0"]
+        proto.issue_trial(
+            sb.maint_root,
+            sb.state_root,
+            sb.releases_root,
+            transaction_id="tx-c02-10-prom",
+            candidate_version="1.1.0",
+            candidate_expected_sha256=sha11,
+            manifest_sha256=_h("c02-10-pm"),
+            authorization_sha256=_h("c02-10-pa"),
+            ttl_seconds=120,
+        )
+        launched = sb.service.start_via_launcher()
+        for stage in ("write", "file_fsync", "replace"):
+            try:
+                proto.commit_trial(
+                    sb.state_root,
+                    sb.releases_root,
+                    transaction_id="tx-c02-10-prom",
+                    verified_identity=launched["identity"],
+                    socket_path=sb.socket_path,
+                    fail_stage=stage,
+                )
+                raise AssertionError(f"expected promote failure at {stage}")
+            except proto.OptionCError as err:
+                cutpoint_results["promote"][stage] = err.code
+                assert err.code == f"updater_persist_failed_{stage}"
+            assert proto.readonly_inspect_state(sb.state_root)["accepted"]["version"] == "1.0.0"
+            assert proto.readonly_inspect_state(sb.state_root)["trial"] is not None
+            w = proto.ipc_call(
+                sb.socket_path, {"operation": "submit_manager_upgrade", "authorization_id": f"AUTH-PROM-{stage}"}
+            )
+            assert w["accepted"] is False and w["code"] == "updater_trial_readonly_active"
+
+        # Promote dir_fsync failure: error raised, dirty write blocked while dir sync fails, monotonic once synced!
+        try:
+            proto.commit_trial(
+                sb.state_root,
+                sb.releases_root,
+                transaction_id="tx-c02-10-prom",
+                verified_identity=launched["identity"],
+                socket_path=sb.socket_path,
+                fail_stage="dir_fsync",
+            )
+            raise AssertionError("expected promote dir_fsync failure")
+        except proto.OptionCError as err:
+            cutpoint_results["promote"]["dir_fsync"] = err.code
+            assert err.code == "updater_persist_failed_dir_fsync"
+        # While dir sync still fails -> 0 dirty writes!
+        w_unsynced = proto.ipc_call(
+            sb.socket_path,
+            {
+                "operation": "submit_manager_upgrade",
+                "authorization_id": "AUTH-PROM-UNSYNCED",
+                "inject_dir_sync_fail": True,
+            },
+        )
+        assert w_unsynced["accepted"] is False and w_unsynced["code"] == "updater_state_dir_sync_failed"
+        # Once dir sync succeeds -> visible accepted=1.1.0 is durably synced and write succeeds monotonically!
+        w_synced = proto.ipc_call(
+            sb.socket_path,
+            {"operation": "submit_manager_upgrade", "authorization_id": "AUTH-PROM-SYNCED"},
+        )
+        assert w_synced["accepted"] is True and w_synced["code"] == "registered"
+        assert proto.readonly_inspect_state(sb.state_root)["accepted"]["version"] == "1.1.0"
+    finally:
+        sb.cleanup()
+
+    # (c) Clear (Step 4) cutpoints
+    sb = _make_sandbox(("1.0.0", "1.1.0"))
+    try:
+        _, sha11 = sb.slots["1.1.0"]
+        proto.issue_trial(
+            sb.maint_root,
+            sb.state_root,
+            sb.releases_root,
+            transaction_id="tx-c02-10-clr",
+            candidate_version="1.1.0",
+            candidate_expected_sha256=sha11,
+            manifest_sha256=_h("c02-10-cm"),
+            authorization_sha256=_h("c02-10-ca"),
+            ttl_seconds=120,
+        )
+        sb.service.start_via_launcher()
+        for stage in ("write", "file_fsync", "replace"):
+            try:
+                proto.recover_trial(
+                    sb.state_root,
+                    sb.releases_root,
+                    sb.service,
+                    force=True,
+                    step4_fail_stage=stage,
+                )
+                raise AssertionError(f"expected step4 failure at {stage}")
+            except proto.OptionCError as err:
+                cutpoint_results["clear"][stage] = err.code
+                assert err.code == f"updater_persist_failed_{stage}"
+            assert proto.readonly_inspect_state(sb.state_root)["trial"] is not None
+            w = proto.ipc_call(
+                sb.socket_path, {"operation": "submit_manager_upgrade", "authorization_id": f"AUTH-CLR-{stage}"}
+            )
+            assert w["accepted"] is False and w["code"] == "updater_trial_readonly_active"
+
+        # Step 4 dir_fsync failure: error raised, dirty write blocked while sync fails, recovery retry syncs cleanly!
+        try:
+            proto.recover_trial(
+                sb.state_root,
+                sb.releases_root,
+                sb.service,
+                force=True,
+                step4_fail_stage="dir_fsync",
+            )
+            raise AssertionError("expected step4 dir_fsync failure")
+        except proto.OptionCError as err:
+            cutpoint_results["clear"]["dir_fsync"] = err.code
+            assert err.code == "updater_persist_failed_dir_fsync"
+        w_clr_unsynced = proto.ipc_call(
+            sb.socket_path,
+            {
+                "operation": "submit_manager_upgrade",
+                "authorization_id": "AUTH-CLR-UNSYNCED",
+                "inject_dir_sync_fail": True,
+            },
+        )
+        assert w_clr_unsynced["accepted"] is False and w_clr_unsynced["code"] == "updater_state_dir_sync_failed"
+        rec_retry = proto.recover_trial(sb.state_root, sb.releases_root, sb.service, force=True)
+        assert rec_retry["outcome"] == "already_normal"
+        w_clr_ok = proto.ipc_call(
+            sb.socket_path, {"operation": "submit_manager_upgrade", "authorization_id": "AUTH-CLR-SYNCED"}
+        )
+        assert w_clr_ok["accepted"] is True and w_clr_ok["code"] == "registered"
+    finally:
+        sb.cleanup()
+
+    results.append(
+        {
+            "case": "C-02.10_all_persistence_cutpoints_promote_revoke_clear",
+            "status": "PASS",
+            "cutpoints_verified": 12,
+            "dirty_writes_allowed": 0,
+            "cutpoint_errors": cutpoint_results,
+        }
+    )
+
     return {"group": "C-02", "status": "PASS", "cases": results}
 
 
@@ -2025,6 +2596,224 @@ def run_c03() -> dict[str, Any]:
             "coexistence_collisions": 0,
         }
     )
+
+    # C-03.4 (R-03 regression): Same version + same .pyz SHA-256 second instance -> 0 writes allowed;
+    # also explicitly verifies IPC vs host CLI channel separation!
+    sb = _make_sandbox(("1.0.0", "1.1.0"))
+    second_100: subprocess.Popen[bytes] | None = None
+    try:
+        slot10_path, _ = sb.slots["1.0.0"]
+        backup_file = sb.backup_dir / "backup-c03-4.dat"
+        backup_file.write_bytes(b"backup-c03-4-data\n")
+        os.chmod(backup_file, 0o600)
+
+        # Start official 1.0.0 service on official ha-ota.sock
+        official = sb.service.start_via_launcher()
+        assert official["selected_role"] == "accepted"
+
+        # Spawn SECOND 1.0.0 process with IDENTICAL binary & SHA-256 on an unofficial socket
+        unofficial_sock = sb.run_root / "unofficial-second-100.sock"
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "PYTHONDONTWRITEBYTECODE": "1"}
+        second_100 = subprocess.Popen(
+            [
+                sys.executable,
+                str(slot10_path),
+                "--maint-root",
+                str(sb.maint_root),
+                "--state-root",
+                str(sb.state_root),
+                "--releases-root",
+                str(sb.releases_root),
+                "--run-root",
+                str(sb.run_root),
+                "--socket-path",
+                str(unofficial_sock),
+                "--launch-log",
+                str(sb.launch_log),
+                "--backup-dir",
+                str(sb.backup_dir),
+                "--version",
+                "1.0.0",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+        _wait_barrier(unofficial_sock, timeout_s=5.0)
+        time.sleep(0.05)
+
+        second_inst_allowed = 0
+        second_inst_codes: dict[str, str] = {}
+        for op in (
+            "submit_manager_upgrade",
+            "submit_broker_upgrade",
+            "submit_ha_upgrade",
+            "delete_backup",
+        ):
+            r = proto.ipc_call(
+                unofficial_sock,
+                {"operation": op, "authorization_id": f"AUTH-SECOND-{op}", "name": "backup-c03-4.dat"},
+            )
+            if r.get("accepted") is True:
+                second_inst_allowed += 1
+            second_inst_codes[op] = str(r.get("code"))
+            assert r.get("accepted") is False and r.get("code") == "updater_ipc_not_official_instance"
+        assert second_inst_allowed == 0
+        assert backup_file.exists()
+
+        # Verify channel separation:
+        # 1) Calling channel="ipc" outside official listener -> rejected
+        try:
+            proto.register_business_upgrade(
+                sb.maint_root,
+                sb.state_root,
+                sb.releases_root,
+                self_slot_path=slot10_path,
+                self_version="1.0.0",
+                component="manager",
+                target_version="2.0.0",
+                business_auth_id="AUTH-DIRECT-IPC-REJECT",
+                channel="ipc",
+                run_root=sb.run_root,
+            )
+            raise AssertionError("direct ipc channel call must be rejected")
+        except proto.OptionCError as err:
+            ipc_direct_err = err.code
+            assert err.code == "updater_ipc_not_official_instance"
+
+        # 2) Calling channel="cli" without explicit host flag -> rejected
+        try:
+            proto.register_business_upgrade(
+                sb.maint_root,
+                sb.state_root,
+                sb.releases_root,
+                self_slot_path=slot10_path,
+                self_version="1.0.0",
+                component="manager",
+                target_version="2.0.0",
+                business_auth_id="AUTH-CLI-IMPLICIT-REJECT",
+                channel="cli",
+                cli_explicit_host_call=False,
+            )
+            raise AssertionError("implicit cli call must be rejected")
+        except proto.OptionCError as err:
+            cli_implicit_err = err.code
+            assert err.code == "updater_cli_admission_explicit_flag_required"
+
+        # 3) Legitimate explicit host CLI call in NORMAL mode -> succeeds with registered_channel="cli"
+        cli_tx = proto.register_business_upgrade(
+            sb.maint_root,
+            sb.state_root,
+            sb.releases_root,
+            self_slot_path=slot10_path,
+            self_version="1.0.0",
+            component="manager",
+            target_version="2.0.0",
+            business_auth_id="AUTH-CLI-EXPLICIT-OK",
+            channel="cli",
+            cli_explicit_host_call=True,
+        )
+        assert cli_tx["registered_channel"] == "cli" and cli_tx["status"] == "QUEUED"
+
+        results.append(
+            {
+                "case": "C-03.4_same_version_same_sha256_second_instance_denied",
+                "status": "PASS",
+                "official_pid": official["pid"],
+                "second_instance_pid": second_100.pid,
+                "second_instance_writes_allowed": second_inst_allowed,
+                "second_instance_error_codes": second_inst_codes,
+                "direct_ipc_channel_error": ipc_direct_err,
+                "implicit_cli_error": cli_implicit_err,
+                "explicit_host_cli_admitted_in_normal": True,
+            }
+        )
+    finally:
+        if second_100 is not None and second_100.poll() is None:
+            second_100.terminate()
+            try:
+                second_100.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                second_100.kill()
+                second_100.wait(timeout=2.0)
+        sb.cleanup()
+
+    # C-03.5 (R-03 regression): Official listener switch -> residual old same-version instance IMMEDIATELY denied
+    sb = _make_sandbox(("1.0.0", "1.1.0"))
+    old_proc_a: subprocess.Popen[bytes] | None = None
+    try:
+        backup_file = sb.backup_dir / "backup-c03-5.dat"
+        backup_file.write_bytes(b"backup-c03-5-data\n")
+        os.chmod(backup_file, 0o600)
+
+        # Start official 1.0.0 instance A on official ha-ota.sock
+        inst_a = sb.service.start_via_launcher()
+        pid_a = inst_a["pid"]
+        old_proc_a = sb.service.proc
+        assert old_proc_a is not None
+
+        # Detach handle reference WITHOUT killing instance A, and rename ha-ota.sock -> residual-a.sock
+        # so instance A stays alive and reachable as a residual old same-version listener!
+        residual_a_sock = sb.run_root / "residual-a.sock"
+        os.rename(sb.socket_path, residual_a_sock)
+        sb.service.proc = None
+        sb.service.identity = None
+
+        # Start NEW official 1.0.0 instance B on official ha-ota.sock (updates official-service.json -> pid_B)
+        inst_b = sb.service.start_via_launcher(skip_stop=True)
+        pid_b = inst_b["pid"]
+        assert pid_b != pid_a
+
+        # Residual instance A (same version 1.0.0, same SHA-256, originally bound ha-ota.sock) tries to write -> DENIED!
+        r_old_mgr = proto.ipc_call(
+            residual_a_sock,
+            {"operation": "submit_manager_upgrade", "authorization_id": "AUTH-RESIDUAL-A-MGR"},
+        )
+        r_old_del = proto.ipc_call(
+            residual_a_sock,
+            {"operation": "delete_backup", "name": "backup-c03-5.dat"},
+        )
+        assert r_old_mgr["accepted"] is False and r_old_mgr["code"] == "updater_ipc_not_official_instance"
+        assert r_old_del["accepted"] is False and r_old_del["code"] == "updater_ipc_not_official_instance"
+        assert backup_file.exists()
+
+        # New official instance B on ha-ota.sock succeeds!
+        r_new_b = proto.ipc_call(
+            sb.socket_path,
+            {"operation": "submit_manager_upgrade", "authorization_id": "AUTH-OFFICIAL-B-OK"},
+        )
+        assert r_new_b["accepted"] is True and r_new_b["pid"] == pid_b
+
+        # Stop official instance B (now no official listener exists) -> residual A STILL denied!
+        sb.service.stop_current()
+        r_old_after_stop = proto.ipc_call(
+            residual_a_sock,
+            {"operation": "delete_backup", "name": "backup-c03-5.dat"},
+        )
+        assert r_old_after_stop["accepted"] is False and r_old_after_stop["code"] == "updater_ipc_not_official_instance"
+        assert backup_file.exists()
+
+        results.append(
+            {
+                "case": "C-03.5_official_listener_switch_and_residual_same_version_denied",
+                "status": "PASS",
+                "residual_pid_a": pid_a,
+                "new_official_pid_b": pid_b,
+                "residual_write_error_while_b_active": r_old_mgr["code"],
+                "residual_delete_error_after_b_stopped": r_old_after_stop["code"],
+                "new_official_b_write_accepted": r_new_b["accepted"],
+            }
+        )
+    finally:
+        if old_proc_a is not None and old_proc_a.poll() is None:
+            old_proc_a.terminate()
+            try:
+                old_proc_a.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                old_proc_a.kill()
+                old_proc_a.wait(timeout=2.0)
+        sb.cleanup()
 
     return {"group": "C-03", "status": "PASS", "cases": results}
 
