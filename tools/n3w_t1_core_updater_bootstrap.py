@@ -1,5 +1,23 @@
 #!/usr/bin/env python3
-"""Stable host entry for selecting a verified Updater slot without importing it."""
+"""Stable host entry for selecting a verified Updater slot without importing it.
+
+KF-199 V3.1 Option C minimal product implementation:
+- Exactly 3 derived logical states in v2 records (no persisted phase/state field):
+  * trial is None                      -> NORMAL
+  * trial is not None, remaining == 1  -> PENDING_TRIAL
+  * trial is not None, remaining == 0  -> TRIAL_AWAITING_DECISION
+- Legacy v1 (gh.n3w-t1-core-updater-activation/1) records are explicitly recognized:
+  unfinished legacy transactions never convert into Option C tickets and recover safely.
+- Exactly 2 lock classes (no Switch lock, no long-lived Controller lock, no 3rd lock):
+  * Maintenance lock (.maintenance.lock)
+  * State directory lock (fcntl.flock on state_root directory fd)
+  Fixed lock order whenever both are needed: maintenance_lock -> state_dir_lock.
+- ZERO external systemctl invocations are allowed while holding state_dir_lock.
+- Single locked ticket-issuing core (_issue_trial_locked) shared by all issuing entrypoints.
+- Approved A2 persistence semantics: single dir_fsync EIO triggers in-lock compensating
+  revocation (0 candidate starts); dual persistence fault preserves both error layers,
+  reports uncertain persistence, and forbids active restart by the failing flow.
+"""
 
 from __future__ import annotations
 
@@ -14,28 +32,58 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Any
 
 STATE_ROOT = Path("/var/lib/n3w-t1-core-updater")
 RELEASES_ROOT = Path("/opt/n3w-t1-core-updater/releases")
 ACTIVATION_RECORD = "updater-activation.json"
-ACTIVATION_SCHEMA = "gh.n3w-t1-core-updater-activation/1"
+ACTIVATION_SCHEMA_V1 = "gh.n3w-t1-core-updater-activation/1"
+ACTIVATION_SCHEMA_V2 = "gh.n3w-t1-core-updater-activation/2"
+ACTIVATION_SCHEMA = ACTIVATION_SCHEMA_V2
 INSTALLED_RECORD = "updater-installed.json"
 INSTALLED_SCHEMA = "gh.n3w-t1-core-updater-installed/1"
 MIGRATION_RECORD = "updater-migration.json"
 MIGRATION_SCHEMA = "gh.n3w-t1-updater-migration/1"
-SWITCH_LOCK = "updater-switch.lock"
+
+# Derived logical states for Option C v2 (never persisted as a separate field).
+STATE_NORMAL = "NORMAL"
+STATE_PENDING_TRIAL = "PENDING_TRIAL"
+STATE_TRIAL_AWAITING_DECISION = "TRIAL_AWAITING_DECISION"
+
+# Legacy v1 phases kept strictly for explicit recognition & safe recovery.
+LEGACY_ACTIVE_PHASES = frozenset({
+    "ARMING", "TRIAL", "STARTING", "SWITCHING", "VERIFYING", "COMMITTING", "RESTORING",
+})
+LEGACY_TERMINAL_PHASES = frozenset({"COMMITTED", "ROLLED_BACK"})
+
+# Product TTL contract (FIX-03): default 60s, hard ceiling 300s.
+DEFAULT_TRIAL_TTL_SECONDS = 60
+MAX_TRIAL_TTL_SECONDS = 300
+MAX_CONSUMED_AUTHORIZATIONS = 256
+
 RECOVERY_COMMAND = "--recover-updater"
 RESUME_COMMAND = "--resume-updater-recovery"
 CHECK_TRIAL_COMMAND = "--check-updater-trial"
 ACTIVATE_COMMAND = "--activate-updater-trial"
-ACTIVE_PHASES = {"ARMING", "TRIAL", "STARTING", "SWITCHING", "VERIFYING", "COMMITTING", "RESTORING"}
-TERMINAL_PHASES = {"COMMITTED", "ROLLED_BACK"}
+
 IPC_SERVICE = "n3w-t1-ha-ota-ipc.service"
+IPC_SOCKET_UNIT = "n3w-t1-ha-ota-ipc.socket"
+RECOVERY_SERVICE = "n3w-t1-updater-recovery.service"
+ACTIVATE_SERVICE = "n3w-t1-updater-activate.service"
 IPC_SOCKET = Path("/run/n3w/t1-ota/ha-ota.sock")
 MANAGER_UID = 999
+
+# Env markers exported by the fixed launcher to the exec'd slot process.
+# Admission NEVER trusts these alone; every write re-reads disk under state_dir_lock.
+ENV_TRIAL_TX_ID = "N3W_T1_UPDATER_TRIAL_TX_ID"
+ENV_TRIAL_DEADLINE_MONOTONIC = "N3W_T1_UPDATER_TRIAL_DEADLINE_MONOTONIC"
+ENV_SLOT_PATH = "N3W_T1_UPDATER_SLOT_PATH"
+ENV_SLOT_SHA256 = "N3W_T1_UPDATER_SLOT_SHA256"
+
 _SLOT_GUARDS = ("--check-broker-start", "--check-broker-cert-lifecycle", "--check-application-start")
 _GUARD_PROBES = (*_SLOT_GUARDS, "--manager-recovery-capability", "--manager-target-acceptance-capability")
 _IDLE_IPC_PHASES = ("DISCOVERED", "COMMITTED", "ROLLED_BACK")
@@ -43,25 +91,54 @@ _PUBLIC_ERROR_CODE = re.compile(r"[a-z0-9_]{3,96}")
 _STATUS_LABEL = re.compile(r"[A-Z][A-Z0-9_]{0,95}")
 _SHA256 = re.compile(r"[a-f0-9]{64}")
 _VERSION = re.compile(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}")
+_TX_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{3,127}")
 _BOOT_ID = re.compile(rb"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
-_RECORD_LIMIT = 8192
+_JOB_ID = re.compile(r"[0-9]+")
+_UNIT_NAME = re.compile(r"[A-Za-z0-9@._:-]+\.[a-z]+")
+_NONNEG_INT = re.compile(r"0|[1-9][0-9]*")
+_RECORD_LIMIT = 32768
 _PYZ_LIMIT = 32 * 1024 * 1024
+
+_VALID_JOB_TYPES = frozenset({
+    "start", "stop", "restart", "reload", "try-restart", "reload-or-restart", "verify-active", "nop",
+})
+_VALID_JOB_STATES = frozenset({"running", "waiting"})
+
+# FIX-04 strict systemd (ActiveState, SubState) whitelists.
+_TRANSITIONAL_SUBSTATES: dict[str, frozenset[str]] = {
+    "activating": frozenset({
+        "condition", "start-pre", "start", "start-post", "auto-restart", "auto-restart-queued",
+    }),
+    "deactivating": frozenset({
+        "stop", "stop-watchdog", "stop-sigterm", "stop-sigkill", "stop-post",
+        "final-watchdog", "final-sigterm", "final-sigkill",
+    }),
+    "reloading": frozenset({"reload", "reload-signal", "reload-notify"}),
+}
+_IPC_QUIESCENT_STATES = frozenset({("active", "running"), ("inactive", "dead"), ("failed", "failed")})
+_ONESHOT_QUIESCENT_STATES = frozenset({("inactive", "dead"), ("failed", "failed")})
+_ONESHOT_ACTIVE_BUSY_STATES = frozenset({("active", "running"), ("active", "exited")})
+
+# Process-local state_dir_lock depth and optional audit hook (FIX-04 zero systemctl inside lock).
+_STATE_DIR_LOCK_DEPTH = 0
+_LOCK_AUDIT_HOOK: Callable[[str, dict[str, Any]], None] | None = None
 
 
 class BootstrapError(RuntimeError):
-    """An unavailable or untrusted activation fact."""
+    """An unavailable or untrusted activation fact with machine-checkable error code."""
 
-
-class ControllerBusy(BootstrapError):
-    """Another controller owns the active switch."""
-
-
-class SwitchPermitBusy(BootstrapError):
-    """The active trial activator holds the dedicated switch permit."""
+    def __init__(self, code: str, *, details: dict[str, Any] | None = None) -> None:
+        super().__init__(code)
+        self.code = code
+        self.details: dict[str, Any] = details or {}
 
 
 class StateLockBusy(BlockingIOError):
     """The shared Updater and business state directory is already locked."""
+
+
+class MaintenanceLockBusy(BootstrapError):
+    """The maintenance lock (.maintenance.lock) is currently held."""
 
 
 @dataclass(frozen=True)
@@ -79,10 +156,60 @@ class Slot:
         return cls(version, _digest(value["pyz_sha256"]))
 
 
-def _digest(value: object) -> str:
+@dataclass(frozen=True)
+class ProcessIdentity:
+    pid: int
+    start_time_ticks: bytes
+    slot_path: str
+    socket_inode: str
+    cgroup_unit: str | None = None
+
+
+def set_lock_audit_hook(hook: Callable[[str, dict[str, Any]], None] | None) -> None:
+    """Register an optional process-local audit callback for lock and systemctl events."""
+    global _LOCK_AUDIT_HOOK
+    _LOCK_AUDIT_HOOK = hook
+
+
+def _emit_audit(event: str, **fields: Any) -> None:
+    hook = _LOCK_AUDIT_HOOK
+    if hook is not None:
+        hook(event, {"state_dir_lock_held": _STATE_DIR_LOCK_DEPTH > 0, **fields})
+
+
+def is_state_dir_lock_held() -> bool:
+    return _STATE_DIR_LOCK_DEPTH > 0
+
+
+@contextmanager
+def state_dir_lock_guard():
+    """Track state_dir_lock ownership in this process so systemctl calls are hard-blocked."""
+    global _STATE_DIR_LOCK_DEPTH
+    _STATE_DIR_LOCK_DEPTH += 1
+    _emit_audit("state_dir_lock_enter", depth=_STATE_DIR_LOCK_DEPTH)
+    try:
+        yield
+    finally:
+        _emit_audit("state_dir_lock_exit", depth=_STATE_DIR_LOCK_DEPTH)
+        _STATE_DIR_LOCK_DEPTH -= 1
+
+
+def _digest(value: object, code: str = "updater_activation_digest_invalid") -> str:
     if not isinstance(value, str) or _SHA256.fullmatch(value) is None:
-        raise BootstrapError("updater_activation_digest_invalid")
+        raise BootstrapError(code)
     return value
+
+
+def _validate_tx_id(value: object) -> str:
+    if not isinstance(value, str) or _TX_ID.fullmatch(value) is None:
+        raise BootstrapError("updater_tx_id_invalid")
+    return value
+
+
+def _validate_ttl(ttl_seconds: object) -> int:
+    if type(ttl_seconds) is not int or not (1 <= ttl_seconds <= MAX_TRIAL_TTL_SECONDS):
+        raise BootstrapError("updater_ttl_invalid")
+    return ttl_seconds
 
 
 def _unique_fields(fields: list[tuple]) -> dict:
@@ -113,80 +240,50 @@ def _private_directory(root: Path) -> int:
 
 
 @contextmanager
-def _locked_state(root: Path):
+def _locked_state(root: Path, *, timeout_s: float = 0.0, trace: list[str] | None = None):
+    """Acquire state_dir_lock (Lock Class 2). Must be held only for short local operations."""
     directory = _private_directory(root)
     try:
-        try:
-            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as error:
-            raise StateLockBusy(*error.args) from error
-        yield directory
-    finally:
-        os.close(directory)
-
-
-@contextmanager
-def _controller(root: Path):
-    # The IPC service resolves its slot under the shared state lock during restart.
-    directory = _private_directory(root)
-    try:
-        descriptor = os.open(
-            "updater-controller.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
-            0o600, dir_fd=directory,
-        )
-        try:
-            entry = os.fstat(descriptor)
-            if (
-                not stat.S_ISREG(entry.st_mode) or stat.S_IMODE(entry.st_mode) != 0o600
-                or entry.st_uid != os.geteuid() or entry.st_nlink != 1
-            ):
-                raise BootstrapError("updater_controller_lock_invalid")
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        while True:
             try:
-                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
             except BlockingIOError as error:
-                raise ControllerBusy("updater_controller_busy") from error
-            yield
-        finally:
-            os.close(descriptor)
+                if timeout_s <= 0.0 or time.monotonic() >= deadline:
+                    raise StateLockBusy(*error.args) from error
+                time.sleep(0.01)
+        if not os.path.samestat(os.fstat(directory), root.lstat()):
+            raise BootstrapError("updater_activation_directory_changed")
+        if trace is not None:
+            trace.append("acquire:state_dir_lock")
+        with state_dir_lock_guard():
+            yield directory
+        if trace is not None:
+            trace.append("release:state_dir_lock")
     finally:
         os.close(directory)
 
 
 @contextmanager
-def _switch_permit(root: Path):
-    """Dedicated lock held ONLY by activate_trial across SWITCHING; never acquired by recovery."""
-    directory = _private_directory(root)
-    try:
-        descriptor = os.open(
-            SWITCH_LOCK,
-            os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
-            0o600,
-            dir_fd=directory,
-        )
-        try:
-            entry = os.fstat(descriptor)
-            if (
-                not stat.S_ISREG(entry.st_mode) or stat.S_IMODE(entry.st_mode) != 0o600
-                or entry.st_uid != os.geteuid() or entry.st_nlink != 1
-            ):
-                raise BootstrapError("updater_switch_lock_invalid")
-            try:
-                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as error:
-                raise SwitchPermitBusy("updater_switch_permit_busy") from error
-            yield
-        finally:
-            os.close(descriptor)
-    finally:
-        os.close(directory)
+def registered_maintenance_idle(
+    host_root: Path,
+    *,
+    maint_dir: Path | None = None,
+    timeout_s: float = 0.0,
+    trace: list[str] | None = None,
+):
+    """Acquire maintenance lock (Lock Class 1) and honor R10 maintenance registry.
 
+    Strict lock order invariant: maintenance_lock MUST be acquired BEFORE state_dir_lock.
+    """
+    if is_state_dir_lock_held():
+        raise BootstrapError("updater_lock_order_violation")
 
-@contextmanager
-def registered_maintenance_idle(host_root: Path):
-    """Honor the separate lock and durable registry used by the R10 maintenance executor."""
     from n3w_t1_maintenance_transaction import ACTIVE_STATES, MaintenanceTransactionError, TransactionStore
 
-    root = host_root / "var/lib/n3w-t1-maintenance"
+    root = maint_dir if maint_dir is not None else host_root / "var/lib/n3w-t1-maintenance"
+    require_root_owner = maint_dir is None and host_root == Path("/")
     try:
         directory = _private_directory(root)
     except FileNotFoundError:
@@ -196,19 +293,34 @@ def registered_maintenance_idle(host_root: Path):
         return
     try:
         descriptor = os.open(
-            ".maintenance.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=directory,
+            ".maintenance.lock",
+            os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+            0o600,
+            dir_fd=directory,
         )
         try:
             entry = os.fstat(descriptor)
+            expected_uid = 0 if require_root_owner else os.geteuid()
+            expected_gid = 0 if require_root_owner else os.getegid()
             if (
-                not stat.S_ISREG(entry.st_mode) or stat.S_IMODE(entry.st_mode) != 0o600
-                or entry.st_uid != 0 or entry.st_gid != 0 or entry.st_nlink != 1
+                not stat.S_ISREG(entry.st_mode)
+                or stat.S_IMODE(entry.st_mode) != 0o600
+                or entry.st_uid != expected_uid
+                or entry.st_gid != expected_gid
+                or entry.st_nlink != 1
             ):
                 raise BootstrapError("updater_registered_maintenance_invalid")
-            try:
-                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as error:
-                raise BootstrapError("updater_registered_maintenance_busy") from error
+            deadline = time.monotonic() + max(0.0, timeout_s)
+            while True:
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError as error:
+                    if timeout_s <= 0.0 or time.monotonic() >= deadline:
+                        raise MaintenanceLockBusy("updater_registered_maintenance_busy") from error
+                    time.sleep(0.01)
+            if trace is not None:
+                trace.append("acquire:maintenance_lock")
             transactions = root / "transactions"
             if os.path.lexists(transactions):
                 os.close(_private_directory(transactions))
@@ -221,12 +333,223 @@ def registered_maintenance_idle(host_root: Path):
                         raise BootstrapError("updater_registered_maintenance_invalid")
                     if transaction["state"] in ACTIVE_STATES | {"BLOCKED"}:
                         raise BootstrapError("updater_registered_maintenance_pending")
-            yield
+            try:
+                yield
+            finally:
+                if trace is not None:
+                    trace.append("release:maintenance_lock")
         finally:
             os.close(descriptor)
     finally:
         os.close(directory)
 
+
+# ---------------------------------------------------------------------------
+# FIX-04: Centralized audited systemctl runner & strict state validators
+# ---------------------------------------------------------------------------
+
+def run_systemctl(
+    args: list[str] | tuple[str, ...],
+    *,
+    timeout_s: float = 5.0,
+    use_sudo: bool = False,
+    query_runner: Callable[[list[str], float], subprocess.CompletedProcess[str]] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Centralized systemctl runner; HARD-FAILS if called while holding state_dir_lock."""
+    if is_state_dir_lock_held():
+        _emit_audit("forbidden_systemctl_inside_state_dir_lock", cmd=list(args))
+        raise BootstrapError("forbidden_systemctl_inside_state_dir_lock")
+    base = ["/usr/bin/systemctl", *args]
+    cmd = ["sudo", *base] if (use_sudo and os.geteuid() != 0) else base
+    _emit_audit("exec_systemctl", cmd=list(args))
+    if query_runner is not None:
+        return query_runner(cmd, timeout_s)
+    return subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+        stdin=subprocess.DEVNULL,
+        env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"},
+        check=False,
+    )
+
+
+def parse_list_jobs_strict(stdout: str) -> list[dict[str, str]]:
+    """Fail-closed parser for `systemctl list-jobs --no-legend --no-pager`."""
+    jobs: list[dict[str, str]] = []
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) < 4:
+            raise BootstrapError("updater_systemd_query_malformed", details={"line": line})
+        job_id, unit, job_type, job_state = parts[0], parts[1], parts[2], parts[3]
+        if (
+            _JOB_ID.fullmatch(job_id) is None
+            or _UNIT_NAME.fullmatch(unit) is None
+            or job_type not in _VALID_JOB_TYPES
+            or job_state not in _VALID_JOB_STATES
+        ):
+            raise BootstrapError("updater_systemd_query_malformed", details={"line": line})
+        jobs.append({"job_id": job_id, "unit": unit, "type": job_type, "state": job_state})
+    return jobs
+
+
+def parse_systemctl_show_strict(stdout: str, required_keys: tuple[str, ...]) -> dict[str, str]:
+    """Fail-closed parser for `systemctl show -p ...`."""
+    props: dict[str, str] = {}
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if "=" not in line:
+            raise BootstrapError("updater_systemd_query_malformed", details={"line": line})
+        key, value = line.split("=", 1)
+        if not key or key in props:
+            raise BootstrapError("updater_systemd_query_malformed", details={"line": line})
+        props[key] = value
+    missing = [key for key in required_keys if key not in props or not props[key]]
+    if missing:
+        raise BootstrapError("updater_systemd_query_malformed", details={"missing_keys": missing})
+    return props
+
+
+def validate_unit_state_strict(unit: str, props: dict[str, str], *, role: str) -> str:
+    """FIX-04 strict whitelist validation of systemd (ActiveState, SubState, MainPID).
+
+    Returns "quiescent" or "busy". Raises BootstrapError on malformed, unknown, or
+    contradictory property combinations (fail-closed).
+    """
+    active = props["ActiveState"]
+    sub = props["SubState"]
+    pair = (active, sub)
+
+    if role == "ipc":
+        main_pid_raw = props.get("MainPID", "")
+        if _NONNEG_INT.fullmatch(main_pid_raw) is None:
+            raise BootstrapError(
+                "updater_systemd_query_malformed",
+                details={"unit": unit, "field": "MainPID", "value": main_pid_raw},
+            )
+        main_pid = int(main_pid_raw)
+        if pair in _IPC_QUIESCENT_STATES:
+            if pair == ("active", "running") and main_pid <= 0:
+                raise BootstrapError(
+                    "updater_systemd_state_invalid",
+                    details={"unit": unit, "active": active, "sub": sub, "main_pid": main_pid},
+                )
+            if pair in {("inactive", "dead"), ("failed", "failed")} and main_pid != 0:
+                raise BootstrapError(
+                    "updater_systemd_state_invalid",
+                    details={"unit": unit, "active": active, "sub": sub, "main_pid": main_pid},
+                )
+            return "quiescent"
+        if sub in _TRANSITIONAL_SUBSTATES.get(active, frozenset()):
+            return "busy"
+        raise BootstrapError(
+            "updater_systemd_state_invalid",
+            details={"unit": unit, "active": active, "sub": sub, "main_pid": main_pid},
+        )
+
+    if role == "oneshot":
+        if pair in _ONESHOT_QUIESCENT_STATES:
+            return "quiescent"
+        if pair in _ONESHOT_ACTIVE_BUSY_STATES or sub in _TRANSITIONAL_SUBSTATES.get(active, frozenset()):
+            return "busy"
+        raise BootstrapError(
+            "updater_systemd_state_invalid",
+            details={"unit": unit, "active": active, "sub": sub},
+        )
+
+    raise BootstrapError("updater_systemd_state_invalid", details={"unit": unit, "role": role})
+
+
+def query_systemd_switch_state(
+    *,
+    ipc_unit: str = IPC_SERVICE,
+    recovery_unit: str = RECOVERY_SERVICE,
+    activate_unit: str = ACTIVATE_SERVICE,
+    allow_self_activate_unit: bool = False,
+    timeout_s: float = 5.0,
+    query_runner: Callable[[list[str], float], subprocess.CompletedProcess[str]] | None = None,
+) -> dict[str, Any]:
+    """Fail-closed systemd job-queue & unit-state check (MUST run outside state_dir_lock)."""
+    try:
+        jobs_proc = run_systemctl(
+            ["list-jobs", "--no-legend", "--no-pager"],
+            timeout_s=timeout_s,
+            query_runner=query_runner,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise BootstrapError("updater_systemd_query_timeout", details={"query": "list-jobs"}) from error
+    except OSError as error:
+        raise BootstrapError("updater_systemd_query_failed", details={"query": "list-jobs"}) from error
+    if jobs_proc.returncode != 0:
+        raise BootstrapError(
+            "updater_systemd_query_failed",
+            details={"query": "list-jobs", "rc": jobs_proc.returncode},
+        )
+    all_jobs = parse_list_jobs_strict(jobs_proc.stdout)
+    watched_units = {ipc_unit, recovery_unit}
+    if not allow_self_activate_unit:
+        watched_units.add(activate_unit)
+    blocking_jobs = [job for job in all_jobs if job["unit"] in watched_units]
+
+    try:
+        ipc_proc = run_systemctl(
+            ["show", "-p", "ActiveState", "-p", "SubState", "-p", "MainPID", ipc_unit],
+            timeout_s=timeout_s,
+            query_runner=query_runner,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise BootstrapError("updater_systemd_query_timeout", details={"query": "show-ipc"}) from error
+    except OSError as error:
+        raise BootstrapError("updater_systemd_query_failed", details={"query": "show-ipc"}) from error
+    if ipc_proc.returncode != 0:
+        raise BootstrapError(
+            "updater_systemd_query_failed",
+            details={"query": "show-ipc", "rc": ipc_proc.returncode},
+        )
+    ipc_props = parse_systemctl_show_strict(ipc_proc.stdout, ("ActiveState", "SubState", "MainPID"))
+    ipc_status = validate_unit_state_strict(ipc_unit, ipc_props, role="ipc")
+
+    extra_units = [recovery_unit] + ([] if allow_self_activate_unit else [activate_unit])
+    unit_states: dict[str, dict[str, str]] = {ipc_unit: ipc_props}
+    extra_busy = False
+    for unit in extra_units:
+        try:
+            u_proc = run_systemctl(
+                ["show", "-p", "ActiveState", "-p", "SubState", unit],
+                timeout_s=timeout_s,
+                query_runner=query_runner,
+            )
+        except subprocess.TimeoutExpired as error:
+            raise BootstrapError("updater_systemd_query_timeout", details={"query": f"show-{unit}"}) from error
+        except OSError as error:
+            raise BootstrapError("updater_systemd_query_failed", details={"query": f"show-{unit}"}) from error
+        if u_proc.returncode != 0:
+            raise BootstrapError(
+                "updater_systemd_query_failed",
+                details={"query": f"show-{unit}", "rc": u_proc.returncode},
+            )
+        props = parse_systemctl_show_strict(u_proc.stdout, ("ActiveState", "SubState"))
+        unit_states[unit] = props
+        if validate_unit_state_strict(unit, props, role="oneshot") == "busy":
+            extra_busy = True
+
+    if blocking_jobs or ipc_status == "busy" or extra_busy:
+        raise BootstrapError(
+            "updater_service_switch_in_progress",
+            details={"blocking_jobs": blocking_jobs, "unit_states": unit_states},
+        )
+    return {"blocking_jobs": blocking_jobs, "unit_states": unit_states}
+
+
+# ---------------------------------------------------------------------------
+# Record parsing, 3 derived logical states, and atomic staged persistence
+# ---------------------------------------------------------------------------
 
 def _read_record(directory: int, name: str) -> dict | None:
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -237,8 +560,10 @@ def _read_record(directory: int, name: str) -> dict | None:
     with os.fdopen(descriptor, "rb") as stream:
         entry = os.fstat(stream.fileno())
         if (
-            not stat.S_ISREG(entry.st_mode) or stat.S_IMODE(entry.st_mode) != 0o600
-            or entry.st_uid != os.geteuid() or entry.st_nlink != 1
+            not stat.S_ISREG(entry.st_mode)
+            or stat.S_IMODE(entry.st_mode) != 0o600
+            or entry.st_uid != os.geteuid()
+            or entry.st_nlink != 1
             or not 0 < entry.st_size <= _RECORD_LIMIT
         ):
             raise BootstrapError("updater_activation_file_invalid")
@@ -254,15 +579,26 @@ def _read_record(directory: int, name: str) -> dict | None:
     return record
 
 
-def _read_activation(directory: int) -> dict | None:
-    record = _read_record(directory, ACTIVATION_RECORD)
-    if record is None:
-        return None
+def is_legacy_activation(record: dict) -> bool:
+    return record.get("schema") == ACTIVATION_SCHEMA_V1
+
+
+def new_idle_activation_record(accepted: Slot, *, consumed_authorizations: list[str] | None = None) -> dict:
+    """Create a fresh Option C v2 idle record (logical state NORMAL, trial=None)."""
+    return {
+        "schema": ACTIVATION_SCHEMA_V2,
+        "accepted": asdict(accepted),
+        "consumed_authorizations": list(consumed_authorizations or []),
+        "trial": None,
+    }
+
+
+def _validate_activation_v1(record: dict) -> dict:
     if (
         record.keys() != {"schema", "phase", "accepted", "transaction"}
-        or record["schema"] != ACTIVATION_SCHEMA
+        or record["schema"] != ACTIVATION_SCHEMA_V1
         or not isinstance(record["phase"], str)
-        or record["phase"] not in ACTIVE_PHASES | TERMINAL_PHASES
+        or record["phase"] not in LEGACY_ACTIVE_PHASES | LEGACY_TERMINAL_PHASES
     ):
         raise BootstrapError("updater_activation_record_invalid")
     accepted = Slot.read(record["accepted"])
@@ -275,7 +611,8 @@ def _read_activation(directory: int) -> dict | None:
         raise BootstrapError("updater_activation_transaction_invalid")
     candidate = Slot.read(tx["candidate"])
     if (
-        type(tx["deadline_monotonic"]) is not int or tx["deadline_monotonic"] <= 0
+        type(tx["deadline_monotonic"]) is not int
+        or tx["deadline_monotonic"] <= 0
         or (record["phase"] == "COMMITTED") != (candidate == accepted)
         or (record["phase"] != "COMMITTED" and _version(candidate.version) <= _version(accepted.version))
     ):
@@ -283,6 +620,98 @@ def _read_activation(directory: int) -> dict | None:
     for name in ("authorization_sha256", "manifest_sha256", "boot_sha256"):
         _digest(tx[name])
     return record
+
+
+def _validate_activation_v2(record: dict) -> dict:
+    if (
+        record.keys() != {"schema", "accepted", "consumed_authorizations", "trial"}
+        or record["schema"] != ACTIVATION_SCHEMA_V2
+    ):
+        raise BootstrapError("updater_activation_record_invalid")
+    accepted = Slot.read(record["accepted"])
+    consumed = record["consumed_authorizations"]
+    if (
+        not isinstance(consumed, list)
+        or len(consumed) > MAX_CONSUMED_AUTHORIZATIONS
+        or len(consumed) != len(set(consumed))
+    ):
+        raise BootstrapError("updater_activation_record_invalid")
+    for item in consumed:
+        _digest(item, "updater_authorization_digest_invalid")
+    trial = record["trial"]
+    if trial is None:
+        return record
+    if not isinstance(trial, dict) or trial.keys() != {
+        "transaction_id", "candidate", "authorization_sha256", "manifest_sha256",
+        "boot_sha256", "deadline_monotonic", "remaining_attempts",
+    }:
+        raise BootstrapError("updater_activation_transaction_invalid")
+    _validate_tx_id(trial["transaction_id"])
+    candidate = Slot.read(trial["candidate"])
+    if _version(candidate.version) <= _version(accepted.version):
+        raise BootstrapError("updater_activation_transaction_invalid")
+    auth_digest = _digest(trial["authorization_sha256"], "updater_authorization_digest_invalid")
+    if auth_digest not in consumed:
+        raise BootstrapError("updater_activation_transaction_invalid")
+    _digest(trial["manifest_sha256"], "updater_manifest_digest_invalid")
+    _digest(trial["boot_sha256"])
+    if (
+        type(trial["deadline_monotonic"]) is not int
+        or trial["deadline_monotonic"] <= 0
+        or type(trial["remaining_attempts"]) is not int
+        or trial["remaining_attempts"] not in (0, 1)
+    ):
+        raise BootstrapError("updater_activation_transaction_invalid")
+    return record
+
+
+def derive_logical_state(record: dict) -> str:
+    """Derive one of exactly 3 logical states from persisted fields (never stored)."""
+    if is_legacy_activation(record):
+        _validate_activation_v1(record)
+        return STATE_NORMAL if record["phase"] in LEGACY_TERMINAL_PHASES else STATE_TRIAL_AWAITING_DECISION
+    _validate_activation_v2(record)
+    trial = record["trial"]
+    if trial is None:
+        return STATE_NORMAL
+    if trial["remaining_attempts"] == 1:
+        return STATE_PENDING_TRIAL
+    return STATE_TRIAL_AWAITING_DECISION
+
+
+def record_has_active_trial(record: dict) -> bool:
+    if is_legacy_activation(record):
+        return record["phase"] in LEGACY_ACTIVE_PHASES
+    return record["trial"] is not None
+
+
+def _read_activation(directory: int) -> dict | None:
+    record = _read_record(directory, ACTIVATION_RECORD)
+    if record is None:
+        return None
+    schema = record.get("schema")
+    if schema == ACTIVATION_SCHEMA_V2:
+        return _validate_activation_v2(record)
+    if schema == ACTIVATION_SCHEMA_V1:
+        return _validate_activation_v1(record)
+    raise BootstrapError("updater_activation_record_invalid")
+
+
+def readonly_inspect_state(state_root: Path) -> dict[str, Any]:
+    """Read-only inspection of activation state without mutating disk or acquiring write locks."""
+    directory = _private_directory(state_root)
+    try:
+        record = _required_activation(directory)
+        return {
+            "schema": record["schema"],
+            "logical_state": derive_logical_state(record),
+            "accepted": record["accepted"],
+            "trial": None if is_legacy_activation(record) else record["trial"],
+            "legacy_phase": record["phase"] if is_legacy_activation(record) else None,
+            "consumed_authorizations": [] if is_legacy_activation(record) else record["consumed_authorizations"],
+        }
+    finally:
+        os.close(directory)
 
 
 def _check_accepted_slot(releases: Path, slot: Slot) -> tuple[bool, str | None]:
@@ -298,20 +727,54 @@ def _check_accepted_slot(releases: Path, slot: Slot) -> tuple[bool, str | None]:
     return True, None
 
 
-def require_updater_idle(root: Path, *, releases: Path | None = None) -> None:
-    """Called with the existing host lock before allowing a new business write."""
+def require_updater_idle(
+    root: Path,
+    *,
+    releases: Path | None = None,
+    self_slot_path: Path | None = None,
+    self_slot_sha256: str | None = None,
+) -> None:
+    """Called under state_dir_lock before allowing any business write.
+
+    Enforces real-time dynamic admission (V3.1 §2.3 #4):
+    - Rejects any active trial (or legacy active phase).
+    - Syncs directory durability barrier on idle state.
+    - Verifies accepted slot availability (KF-200).
+    - When invoked from an IPC slot process, verifies self identity matches accepted slot.
+    """
     directory = _private_directory(root)
     try:
         record = _read_activation(directory)
-        if record is not None:
-            if record["phase"] in ACTIVE_PHASES:
-                raise BootstrapError("updater_maintenance_active")
-            _validated_installation(directory, record)
-            target_releases = releases if releases is not None else (RELEASES_ROOT if root == STATE_ROOT else None)
-            if target_releases is not None:
-                available, reason = _check_accepted_slot(target_releases, Slot.read(record["accepted"]))
-                if not available:
-                    raise BootstrapError(reason or "updater_accepted_slot_unavailable")
+        if record is None:
+            return
+        if record_has_active_trial(record):
+            raise BootstrapError("updater_maintenance_active")
+        _validated_installation(directory, record)
+        try:
+            os.fsync(directory)
+        except OSError as error:
+            raise BootstrapError("updater_activation_unavailable") from error
+        accepted = Slot.read(record["accepted"])
+        target_releases = releases if releases is not None else (RELEASES_ROOT if root == STATE_ROOT else None)
+        accepted_path: Path | None = None
+        if target_releases is not None:
+            available, reason = _check_accepted_slot(target_releases, accepted)
+            if not available:
+                raise BootstrapError(reason or "updater_accepted_slot_unavailable")
+            accepted_path = target_releases / accepted.version / "ha-recovery.pyz"
+
+        slot_path_env = os.environ.get(ENV_SLOT_PATH)
+        slot_sha_env = os.environ.get(ENV_SLOT_SHA256)
+        effective_path = self_slot_path or (Path(slot_path_env) if slot_path_env else None)
+        effective_sha = self_slot_sha256 or slot_sha_env
+        if effective_sha is not None and effective_sha != accepted.pyz_sha256:
+            raise BootstrapError("updater_ipc_process_not_accepted")
+        if effective_path is not None and accepted_path is not None:
+            try:
+                if effective_path.resolve(strict=True) != accepted_path.resolve(strict=True):
+                    raise BootstrapError("updater_ipc_process_not_accepted")
+            except OSError as error:
+                raise BootstrapError("updater_ipc_process_not_accepted") from error
     finally:
         os.close(directory)
 
@@ -328,8 +791,10 @@ def _verified_pyz(releases: Path, slot: Slot) -> Path:
     with os.fdopen(descriptor, "rb") as stream:
         entry = os.fstat(stream.fileno())
         if (
-            not stat.S_ISREG(entry.st_mode) or entry.st_uid != os.geteuid()
-            or entry.st_mode & 0o022 or not 0 < entry.st_size <= _PYZ_LIMIT
+            not stat.S_ISREG(entry.st_mode)
+            or entry.st_uid != os.geteuid()
+            or entry.st_mode & 0o022
+            or not 0 < entry.st_size <= _PYZ_LIMIT
         ):
             raise BootstrapError("updater_slot_file_invalid")
         raw = stream.read(_PYZ_LIMIT + 1)
@@ -345,20 +810,55 @@ def _boot_sha256() -> str:
     return hashlib.sha256(value).hexdigest()
 
 
-def _write_record(root: Path, directory: int, name: str, record: dict) -> None:
+def _write_record_staged(root: Path, directory: int, name: str, record: dict) -> None:
+    """Atomic temp write -> file fsync -> os.replace -> dir fsync with stage-specific errors."""
     if not os.path.samestat(os.fstat(directory), root.lstat()):
         raise BootstrapError("updater_activation_directory_changed")
     descriptor, temporary = tempfile.mkstemp(prefix=".updater-activation-", dir=root)
+    temp_path = Path(temporary)
+    replaced = False
     try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            json.dump(record, stream, sort_keys=True)
-            stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(Path(temporary).name, name, src_dir_fd=directory, dst_dir_fd=directory)
-        os.fsync(directory)
+        try:
+            os.fchmod(descriptor, 0o600)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                descriptor = -1
+                json.dump(record, stream, sort_keys=True)
+                stream.write("\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+        except OSError as error:
+            raise BootstrapError(
+                "updater_persist_failed_file_fsync",
+                details={"file": name, "stage": "file_fsync", "errno": error.errno},
+            ) from error
+        try:
+            os.replace(temp_path.name, name, src_dir_fd=directory, dst_dir_fd=directory)
+            replaced = True
+        except OSError as error:
+            raise BootstrapError(
+                "updater_persist_failed_replace",
+                details={"file": name, "stage": "replace", "errno": error.errno},
+            ) from error
+        try:
+            os.fsync(directory)
+        except OSError as error:
+            raise BootstrapError(
+                "updater_persist_failed_dir_fsync",
+                details={"file": name, "stage": "dir_fsync", "errno": error.errno},
+            ) from error
     finally:
-        Path(temporary).unlink(missing_ok=True)
+        if descriptor >= 0:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+        if not replaced:
+            temp_path.unlink(missing_ok=True)
+
+
+def _write_record(root: Path, directory: int, name: str, record: dict) -> None:
+    """Backward-compatible wrapper delegating to _write_record_staged."""
+    _write_record_staged(root, directory, name, record)
 
 
 def _version(value: object) -> tuple[int, ...]:
@@ -382,27 +882,51 @@ def _read_installed(directory: int, accepted: Slot, *, alternate: Slot | None = 
 
 
 def _validated_installation(directory: int, record: dict, *, repairing: bool = False) -> dict:
-    phase, tx = record["phase"], record["transaction"]
-    target = Slot.read(tx["candidate"]) if tx is not None else None
+    accepted = Slot.read(record["accepted"])
+    if is_legacy_activation(record):
+        phase, tx = record["phase"], record["transaction"]
+        target = Slot.read(tx["candidate"]) if tx is not None else None
+        installed = _read_installed(
+            directory, accepted,
+            alternate=target if phase in {"COMMITTING", "RESTORING"} else None,
+        )
+        if target is not None:
+            water = _version(installed["highest_accepted_version"])
+            if water > _version(target.version) or (
+                phase != "ARMING" and not repairing and installed["highest_accepted_version"] != target.version
+            ):
+                raise BootstrapError("updater_trial_watermark_not_durable")
+            if phase in LEGACY_TERMINAL_PHASES:
+                try:
+                    os.fsync(directory)
+                except OSError as error:
+                    raise BootstrapError(
+                        "updater_persist_failed_dir_fsync",
+                        details={"stage": "dir_fsync", "errno": error.errno},
+                    ) from error
+        return installed
+
+    trial = record["trial"]
+    target = Slot.read(trial["candidate"]) if trial is not None else None
     installed = _read_installed(
-        directory, Slot.read(record["accepted"]),
-        alternate=target if phase in {"COMMITTING", "RESTORING"} else None,
+        directory, accepted,
+        alternate=target if trial is not None else None,
     )
     if target is not None:
         water = _version(installed["highest_accepted_version"])
         if water > _version(target.version) or (
-            phase != "ARMING" and not repairing and installed["highest_accepted_version"] != target.version
+            not repairing and installed["highest_accepted_version"] != target.version
         ):
             raise BootstrapError("updater_trial_watermark_not_durable")
-        # A terminal rename may be visible after its directory sync failed or was interrupted.
-        if phase in TERMINAL_PHASES:
-            os.fsync(directory)
     return installed
 
 
-def _raise_watermark(root: Path, directory: int, installed: dict, target: Slot) -> None:
+def _raise_watermark(root: Path, directory: int, installed: dict, target: Slot) -> dict:
     if _version(installed["highest_accepted_version"]) < _version(target.version):
-        _write_record(root, directory, INSTALLED_RECORD, {**installed, "highest_accepted_version": target.version})
+        updated = {**installed, "highest_accepted_version": target.version}
+        _write_record(root, directory, INSTALLED_RECORD, updated)
+        return updated
+    return installed
 
 
 def read_accepted_slot(state_root: Path, releases: Path) -> tuple[Slot, Path]:
@@ -410,7 +934,7 @@ def read_accepted_slot(state_root: Path, releases: Path) -> tuple[Slot, Path]:
     directory = _private_directory(state_root)
     try:
         record = _read_activation(directory)
-        if record is None or record["phase"] not in TERMINAL_PHASES:
+        if record is None or record_has_active_trial(record):
             raise BootstrapError("updater_accepted_slot_unavailable")
         accepted = Slot.read(record["accepted"])
         _validated_installation(directory, record)
@@ -419,82 +943,539 @@ def read_accepted_slot(state_root: Path, releases: Path) -> tuple[Slot, Path]:
         os.close(directory)
 
 
+# ---------------------------------------------------------------------------
+# FIX-01 / FIX-02 / FIX-03: Single locked ticket-issuing core (NO duplication)
+# ---------------------------------------------------------------------------
+
+def _issue_trial_locked(
+    root: Path,
+    directory: int,
+    releases: Path,
+    *,
+    accepted: Slot,
+    target: Slot,
+    transaction_id: str,
+    authorization_sha256: str,
+    manifest_sha256: str,
+    ttl_seconds: int = DEFAULT_TRIAL_TTL_SECONDS,
+    expires_at_unix: int | None = None,
+    boot_sha256: str | None = None,
+    now_monotonic: int | None = None,
+    now_wall: float | None = None,
+    check_business_idle: Callable[[], None] | None = None,
+    trace: list[str] | None = None,
+) -> dict:
+    """Single authoritative locked ticket-issuing core shared by ALL issuing entrypoints.
+
+    Preconditions:
+    - Caller holds maintenance_lock (if applicable) and state_dir_lock (directory fd).
+    - Any systemd pre-checks have ALREADY completed OUTSIDE state_dir_lock.
+
+    Enforces FIX-01 (single core + dir_fsync EIO compensating revocation),
+    FIX-02 (A2 dual persistence fault error preservation & restart_forbidden=True),
+    and FIX-03 (strict tx_id, TTL, expiry, identity, digest, version, watermark, auth replay).
+    """
+    _validate_tx_id(transaction_id)
+    validated_ttl = _validate_ttl(ttl_seconds)
+    auth_digest = _digest(authorization_sha256, "updater_authorization_digest_invalid")
+    manifest_digest = _digest(manifest_sha256, "updater_manifest_digest_invalid")
+    Slot.read(asdict(accepted))
+    Slot.read(asdict(target))
+
+    effective_ttl = validated_ttl
+    if expires_at_unix is not None:
+        if type(expires_at_unix) is not int:
+            raise BootstrapError("updater_trial_authorization_expired")
+        wall_now = time.time() if now_wall is None else now_wall
+        remaining_auth = int(expires_at_unix - wall_now)
+        if remaining_auth < 1:
+            raise BootstrapError("updater_trial_authorization_expired")
+        effective_ttl = min(validated_ttl, remaining_auth)
+
+    record = _read_activation(directory)
+    if record is None:
+        raise BootstrapError("updater_accepted_slot_unavailable")
+    if is_legacy_activation(record):
+        if record["phase"] in LEGACY_ACTIVE_PHASES:
+            raise BootstrapError("updater_legacy_transaction_pending")
+        consumed: list[str] = []
+    else:
+        if record["trial"] is not None:
+            raise BootstrapError("updater_trial_already_active")
+        consumed = list(record["consumed_authorizations"])
+
+    if Slot.read(record["accepted"]) != accepted:
+        raise BootstrapError("updater_accepted_slot_unavailable")
+
+    installed = _validated_installation(directory, record)
+    if _version(target.version) <= _version(installed["highest_accepted_version"]):
+        raise BootstrapError("updater_release_replay_or_downgrade")
+    if auth_digest in consumed:
+        raise BootstrapError("updater_authorization_replayed")
+    if len(consumed) >= MAX_CONSUMED_AUTHORIZATIONS:
+        raise BootstrapError("updater_consumed_authorizations_limit_reached")
+
+    if check_business_idle is not None:
+        check_business_idle()
+
+    _verified_pyz(releases, accepted)
+    _verified_pyz(releases, target)
+
+    # Watermark MUST be persisted before exposing a ticket.
+    _raise_watermark(root, directory, installed, target)
+
+    now = int(time.monotonic()) if now_monotonic is None else int(now_monotonic)
+    boot = _boot_sha256() if boot_sha256 is None else _digest(boot_sha256)
+    new_record = {
+        "schema": ACTIVATION_SCHEMA_V2,
+        "accepted": asdict(accepted),
+        "consumed_authorizations": [*consumed, auth_digest],
+        "trial": {
+            "transaction_id": transaction_id,
+            "candidate": asdict(target),
+            "authorization_sha256": auth_digest,
+            "manifest_sha256": manifest_digest,
+            "boot_sha256": boot,
+            "deadline_monotonic": now + effective_ttl,
+            "remaining_attempts": 1,
+        },
+    }
+    _validate_activation_v2(new_record)
+
+    try:
+        _write_record_staged(root, directory, ACTIVATION_RECORD, new_record)
+    except BootstrapError as err:
+        if err.code == "updater_persist_failed_dir_fsync":
+            # FIX-01 & A2: atomic replace succeeded, parent dir_fsync failed -> attempt
+            # in-lock compensating revocation while keeping raised watermark & consumed auth.
+            revoked_now = int(time.monotonic()) if now_monotonic is None else int(now_monotonic)
+            revoked_record = {
+                **new_record,
+                "trial": {
+                    **new_record["trial"],
+                    "remaining_attempts": 0,
+                    "deadline_monotonic": max(1, revoked_now - 1),
+                },
+            }
+            _validate_activation_v2(revoked_record)
+            try:
+                _write_record_staged(root, directory, ACTIVATION_RECORD, revoked_record)
+            except BootstrapError as comp_err:
+                # Approved A2 dual persistence fault: preserve both error layers,
+                # explicitly report uncertain persistence, forbid active restart!
+                raise BootstrapError(
+                    "updater_persist_uncertain_dir_fsync_and_revoke_failed",
+                    details={
+                        "primary_error": err.code,
+                        "primary_details": err.details,
+                        "compensating_error": comp_err.code,
+                        "compensating_details": comp_err.details,
+                        "persistence_uncertain": True,
+                        "restart_forbidden": True,
+                        "transaction_id": transaction_id,
+                    },
+                ) from comp_err
+            raise BootstrapError(
+                "updater_persist_failed_dir_fsync",
+                details={
+                    **err.details,
+                    "compensated": True,
+                    "remaining_attempts": 0,
+                    "transaction_id": transaction_id,
+                },
+            ) from err
+        raise
+
+    if trace is not None:
+        trace.append("write_ticket:ok")
+    return new_record
+
+
 def arm_prepared_trial(
-    root: Path, releases: Path, accepted: Slot, target: Slot, *,
-    authorization_sha256: str, manifest_sha256: str, expires_at_unix: int,
-) -> None:
-    """Persist the consumed version and recovery responsibility before enabling a trial."""
+    root: Path,
+    releases: Path,
+    accepted: Slot,
+    target: Slot,
+    *,
+    authorization_sha256: str,
+    manifest_sha256: str,
+    expires_at_unix: int,
+    transaction_id: str | None = None,
+    ttl_seconds: int = DEFAULT_TRIAL_TTL_SECONDS,
+    boot_sha256: str | None = None,
+    now_monotonic: int | None = None,
+    now_wall: float | None = None,
+) -> dict:
+    """Persist watermark & one-time trial ticket while caller holds maintenance -> state_dir_lock.
+
+    Delegates directly to the single locked core (_issue_trial_locked).
+    """
+    tx_id = transaction_id or f"tx-{authorization_sha256[:16]}"
     directory = _private_directory(root)
     try:
-        record = _read_activation(directory)
-        if record is None or record["phase"] not in TERMINAL_PHASES or Slot.read(record["accepted"]) != accepted:
-            raise BootstrapError("updater_accepted_slot_unavailable")
-        installed = _validated_installation(directory, record)
-        if _version(target.version) <= _version(installed["highest_accepted_version"]):
-            raise BootstrapError("updater_release_replay_or_downgrade")
-        _verified_pyz(releases, accepted)
-        _verified_pyz(releases, target)
-        lifetime = min(300, expires_at_unix - time.time())
-        if lifetime < 1:
-            raise BootstrapError("updater_trial_authorization_expired")
-        trial = {
-            **record,
-            "phase": "ARMING",
-            "transaction": {
-                "candidate": {"version": target.version, "pyz_sha256": target.pyz_sha256},
-                "authorization_sha256": _digest(authorization_sha256),
-                "manifest_sha256": _digest(manifest_sha256),
-                "boot_sha256": _boot_sha256(),
-                "deadline_monotonic": int(time.monotonic() + lifetime),
-            },
-        }
-        _write_record(root, directory, ACTIVATION_RECORD, trial)
-        _raise_watermark(root, directory, installed, target)
-        _write_record(root, directory, ACTIVATION_RECORD, {**trial, "phase": "TRIAL"})
+        with state_dir_lock_guard():
+            return _issue_trial_locked(
+                root,
+                directory,
+                releases,
+                accepted=accepted,
+                target=target,
+                transaction_id=tx_id,
+                authorization_sha256=authorization_sha256,
+                manifest_sha256=manifest_sha256,
+                ttl_seconds=ttl_seconds,
+                expires_at_unix=expires_at_unix,
+                boot_sha256=boot_sha256,
+                now_monotonic=now_monotonic,
+                now_wall=now_wall,
+            )
     finally:
         os.close(directory)
 
 
-def select_updater(
-    state_root: Path, releases: Path, *, restore: bool = False,
-    ipc: bool = False, boot_sha256: str | None = None, now: int | None = None,
-) -> tuple[Path, str]:
-    """Select the accepted slot and record unfinished rollback when a trial cannot continue."""
-    with _locked_state(state_root) as directory:
+def issue_trial(
+    state_root: Path,
+    releases: Path,
+    *,
+    transaction_id: str,
+    candidate_version: str,
+    candidate_expected_sha256: str,
+    manifest_sha256: str,
+    authorization_sha256: str,
+    ttl_seconds: int = DEFAULT_TRIAL_TTL_SECONDS,
+    expires_at_unix: int | None = None,
+    host_root: Path = Path("/"),
+    maint_dir: Path | None = None,
+    check_systemd: bool = False,
+    ipc_unit: str = IPC_SERVICE,
+    recovery_unit: str = RECOVERY_SERVICE,
+    activate_unit: str = ACTIVATE_SERVICE,
+    allow_self_activate_unit: bool = False,
+    query_runner: Callable[[list[str], float], subprocess.CompletedProcess[str]] | None = None,
+    check_business_idle: Callable[[], None] | None = None,
+    boot_sha256: str | None = None,
+    now_monotonic: int | None = None,
+    now_wall: float | None = None,
+    lock_timeout_s: float = 2.0,
+    hold_between_check_and_write_s: float = 0.0,
+    lock_trace: list[str] | None = None,
+) -> dict:
+    """Unified product ticket-issuing entrypoint (FIX-01 / FIX-03 / FIX-04).
+
+    Acquires maintenance_lock ONCE continuously across optional systemd switch-state query
+    and state_dir_lock ticket write (zero self-deadlock, zero check-to-write gap, zero
+    systemctl calls inside state_dir_lock), delegating ticket creation to _issue_trial_locked.
+    """
+    _validate_tx_id(transaction_id)
+    _validate_ttl(ttl_seconds)
+    target = Slot.read({"version": candidate_version, "pyz_sha256": candidate_expected_sha256})
+    _digest(manifest_sha256, "updater_manifest_digest_invalid")
+    _digest(authorization_sha256, "updater_authorization_digest_invalid")
+    # Pre-check candidate slot outside locks.
+    _verified_pyz(releases, target)
+
+    with registered_maintenance_idle(
+        host_root, maint_dir=maint_dir, timeout_s=lock_timeout_s, trace=lock_trace,
+    ):
+        if check_systemd:
+            if lock_trace is not None:
+                lock_trace.append("systemd_check:start")
+            query_systemd_switch_state(
+                ipc_unit=ipc_unit,
+                recovery_unit=recovery_unit,
+                activate_unit=activate_unit,
+                allow_self_activate_unit=allow_self_activate_unit,
+                query_runner=query_runner,
+            )
+            if lock_trace is not None:
+                lock_trace.append("systemd_check:ok")
+            if hold_between_check_and_write_s > 0:
+                time.sleep(hold_between_check_and_write_s)
+
+        with _locked_state(state_root, timeout_s=lock_timeout_s, trace=lock_trace) as directory:
+            current = _required_activation(directory)
+            accepted = Slot.read(current["accepted"])
+            return _issue_trial_locked(
+                state_root,
+                directory,
+                releases,
+                accepted=accepted,
+                target=target,
+                transaction_id=transaction_id,
+                authorization_sha256=authorization_sha256,
+                manifest_sha256=manifest_sha256,
+                ttl_seconds=ttl_seconds,
+                expires_at_unix=expires_at_unix,
+                boot_sha256=boot_sha256,
+                now_monotonic=now_monotonic,
+                now_wall=now_wall,
+                check_business_idle=check_business_idle,
+                trace=lock_trace,
+            )
+
+
+def issue_trial_systemd_guarded(
+    state_root: Path,
+    releases: Path,
+    *,
+    transaction_id: str,
+    candidate_version: str,
+    candidate_expected_sha256: str,
+    manifest_sha256: str,
+    authorization_sha256: str,
+    ttl_seconds: int = DEFAULT_TRIAL_TTL_SECONDS,
+    expires_at_unix: int | None = None,
+    host_root: Path = Path("/"),
+    maint_dir: Path | None = None,
+    ipc_unit: str = IPC_SERVICE,
+    recovery_unit: str = RECOVERY_SERVICE,
+    activate_unit: str = ACTIVATE_SERVICE,
+    allow_self_activate_unit: bool = False,
+    query_runner: Callable[[list[str], float], subprocess.CompletedProcess[str]] | None = None,
+    check_business_idle: Callable[[], None] | None = None,
+    boot_sha256: str | None = None,
+    now_monotonic: int | None = None,
+    now_wall: float | None = None,
+    lock_timeout_s: float = 2.0,
+    hold_between_check_and_write_s: float = 0.0,
+    lock_trace: list[str] | None = None,
+) -> dict:
+    """Systemd-guarded ticket issuance sharing the exact single core (_issue_trial_locked)."""
+    return issue_trial(
+        state_root,
+        releases,
+        transaction_id=transaction_id,
+        candidate_version=candidate_version,
+        candidate_expected_sha256=candidate_expected_sha256,
+        manifest_sha256=manifest_sha256,
+        authorization_sha256=authorization_sha256,
+        ttl_seconds=ttl_seconds,
+        expires_at_unix=expires_at_unix,
+        host_root=host_root,
+        maint_dir=maint_dir,
+        check_systemd=True,
+        ipc_unit=ipc_unit,
+        recovery_unit=recovery_unit,
+        activate_unit=activate_unit,
+        allow_self_activate_unit=allow_self_activate_unit,
+        query_runner=query_runner,
+        check_business_idle=check_business_idle,
+        boot_sha256=boot_sha256,
+        now_monotonic=now_monotonic,
+        now_wall=now_wall,
+        lock_timeout_s=lock_timeout_s,
+        hold_between_check_and_write_s=hold_between_check_and_write_s,
+        lock_trace=lock_trace,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Consumption (select_updater) — Single-use & A2 storage-recovery compliant
+# ---------------------------------------------------------------------------
+
+def _trial_live_v2(trial: dict, boot: str | None = None, now: int | None = None) -> bool:
+    current_boot = _boot_sha256() if boot is None else boot
+    current_now = time.monotonic() if now is None else now
+    return current_boot == trial["boot_sha256"] and current_now < trial["deadline_monotonic"]
+
+
+def _trial_live_v1(record: dict, boot: str | None = None, now: int | None = None) -> bool:
+    tx = record["transaction"]
+    return (
+        (boot if boot is not None else _boot_sha256()) == tx["boot_sha256"]
+        and (now if now is not None else time.monotonic()) < tx["deadline_monotonic"]
+    )
+
+
+def _mark_legacy_restoring(root: Path, directory: int, record: dict, installed: dict) -> dict:
+    _raise_watermark(root, directory, installed, Slot.read(record["transaction"]["candidate"]))
+    updated = {**record, "phase": "RESTORING"}
+    _write_record(root, directory, ACTIVATION_RECORD, updated)
+    return updated
+
+
+def _revoke_trial_v2_locked(
+    root: Path,
+    directory: int,
+    record: dict,
+    *,
+    now: int | None = None,
+) -> dict:
+    trial = record["trial"]
+    assert trial is not None
+    current_now = int(time.monotonic()) if now is None else int(now)
+    tight_deadline = min(trial["deadline_monotonic"], max(1, current_now - 1))
+    if trial["remaining_attempts"] == 0 and trial["deadline_monotonic"] == tight_deadline:
+        # Ensure directory durability barrier even when already revoked.
+        try:
+            os.fsync(directory)
+        except OSError as error:
+            raise BootstrapError(
+                "updater_persist_failed_dir_fsync",
+                details={"stage": "dir_fsync", "errno": error.errno},
+            ) from error
+        return record
+    revoked = {
+        **record,
+        "trial": {
+            **trial,
+            "remaining_attempts": 0,
+            "deadline_monotonic": tight_deadline,
+        },
+    }
+    _validate_activation_v2(revoked)
+    _write_record_staged(root, directory, ACTIVATION_RECORD, revoked)
+    return revoked
+
+
+def select_updater_with_context(
+    state_root: Path,
+    releases: Path,
+    *,
+    restore: bool = False,
+    ipc: bool = False,
+    boot_sha256: str | None = None,
+    now: int | None = None,
+    lock_timeout_s: float = 0.0,
+) -> dict[str, Any]:
+    """Select verified executable slot under short state_dir_lock.
+
+    - Only formal IPC startup (ipc=True) may consume a valid remaining_attempts==1 ticket.
+    - Consumption re-verifies all A2/V3.1 bindings (auth consumed, manifest, tx, candidate
+      digest, same boot, original deadline, watermark) and persists 1->0 with dir_fsync
+      BEFORE returning the candidate path.
+    - Legacy v1 active records NEVER launch candidates; they transition to RESTORING.
+    """
+    with _locked_state(state_root, timeout_s=lock_timeout_s) as directory:
         record = _required_activation(directory)
-        phase = record["phase"]
-        restoring = phase in ACTIVE_PHASES - {"RESTORING"} and (
-            restore or phase == "ARMING" or not _trial_live(record, boot_sha256, now)
-        )
-        installed = _validated_installation(directory, record, repairing=restoring)
-        predecessor = _verified_pyz(releases, Slot.read(record["accepted"]))
-        if restoring:
-            _mark_restoring(state_root, directory, record, installed)
-            return predecessor, "RESTORING"
-        if ipc and phase == "SWITCHING":
-            target = Slot.read(record["transaction"]["candidate"])
+        accepted = Slot.read(record["accepted"])
+
+        # Explicit legacy v1 handling (V3.1 §2.5: never convert active v1 to new ticket).
+        if is_legacy_activation(record):
+            phase = record["phase"]
+            restoring = phase in LEGACY_ACTIVE_PHASES - {"RESTORING"}
+            installed = _validated_installation(directory, record, repairing=restoring or phase == "RESTORING")
+            predecessor = _verified_pyz(releases, accepted)
+            if restoring:
+                _mark_legacy_restoring(state_root, directory, record, installed)
+                return {
+                    "path": predecessor,
+                    "state": "RESTORING",
+                    "role": "accepted",
+                    "slot": accepted,
+                    "trial_tx_id": None,
+                    "deadline_monotonic": None,
+                }
+            return {
+                "path": predecessor,
+                "state": phase,
+                "role": "accepted",
+                "slot": accepted,
+                "trial_tx_id": None,
+                "deadline_monotonic": None,
+            }
+
+        # Option C v2 path.
+        trial = record["trial"]
+        if trial is None:
+            _validated_installation(directory, record)
+            predecessor = _verified_pyz(releases, accepted)
             try:
-                with _switch_permit(state_root):
-                    pass
-            except SwitchPermitBusy:
-                path = _verified_pyz(releases, target)
-                _write_record(state_root, directory, ACTIVATION_RECORD, {**record, "phase": "VERIFYING"})
-                return path, "VERIFYING"
-            _mark_restoring(state_root, directory, record, installed)
-            return predecessor, "RESTORING"
-        return predecessor, phase
+                os.fsync(directory)
+            except OSError as error:
+                raise BootstrapError(
+                    "updater_persist_failed_dir_fsync",
+                    details={"stage": "dir_fsync", "errno": error.errno},
+                ) from error
+            return {
+                "path": predecessor,
+                "state": STATE_NORMAL,
+                "role": "accepted",
+                "slot": accepted,
+                "trial_tx_id": None,
+                "deadline_monotonic": None,
+            }
+
+        live = _trial_live_v2(trial, boot_sha256, now)
+        revoking = restore or not live
+        installed = _validated_installation(directory, record, repairing=revoking)
+        predecessor = _verified_pyz(releases, accepted)
+
+        if revoking:
+            _raise_watermark(state_root, directory, installed, Slot.read(trial["candidate"]))
+            _revoke_trial_v2_locked(state_root, directory, record, now=now)
+            return {
+                "path": predecessor,
+                "state": STATE_TRIAL_AWAITING_DECISION,
+                "role": "accepted",
+                "slot": accepted,
+                "trial_tx_id": None,
+                "deadline_monotonic": None,
+            }
+
+        if ipc and trial["remaining_attempts"] == 1:
+            # A2 & V3.1 §2.3 Step 2: full re-check inside lock before durable 1->0 consume.
+            target = Slot.read(trial["candidate"])
+            if trial["authorization_sha256"] not in record["consumed_authorizations"]:
+                raise BootstrapError("updater_activation_transaction_invalid")
+            if installed["highest_accepted_version"] != target.version:
+                raise BootstrapError("updater_trial_watermark_not_durable")
+            candidate_path = _verified_pyz(releases, target)
+            consumed_record = {
+                **record,
+                "trial": {
+                    **trial,
+                    "remaining_attempts": 0,
+                },
+            }
+            _validate_activation_v2(consumed_record)
+            _write_record_staged(state_root, directory, ACTIVATION_RECORD, consumed_record)
+            return {
+                "path": candidate_path,
+                "state": STATE_TRIAL_AWAITING_DECISION,
+                "role": "candidate",
+                "slot": target,
+                "trial_tx_id": trial["transaction_id"],
+                "deadline_monotonic": trial["deadline_monotonic"],
+            }
+
+        # Non-IPC call or remaining_attempts == 0 -> never consume or re-launch candidate.
+        return {
+            "path": predecessor,
+            "state": derive_logical_state(record),
+            "role": "accepted",
+            "slot": accepted,
+            "trial_tx_id": None,
+            "deadline_monotonic": None,
+        }
+
+
+def select_updater(
+    state_root: Path,
+    releases: Path,
+    *,
+    restore: bool = False,
+    ipc: bool = False,
+    boot_sha256: str | None = None,
+    now: int | None = None,
+) -> tuple[Path, str]:
+    """Select verified slot path and derived logical state (or legacy phase)."""
+    decision = select_updater_with_context(
+        state_root, releases, restore=restore, ipc=ipc, boot_sha256=boot_sha256, now=now,
+    )
+    return decision["path"], decision["state"]
 
 
 def _select_guard_slot_while_locked(state_root: Path, releases: Path) -> Path:
     # A business transaction can synchronously invoke systemd while holding the state lock.
-    # Resolve only an already accepted slot, without taking over a trial or recovery.
+    # Resolve only an already accepted idle slot, without taking over a trial or recovery.
     directory = _private_directory(state_root)
     try:
         migration = _read_record(directory, MIGRATION_RECORD)
         if migration is not None and (migration.get("schema"), migration.get("phase")) != (MIGRATION_SCHEMA, "COMMITTED"):
             raise BootstrapError("updater_guard_selection_unavailable")
         record = _required_activation(directory)
-        if record["phase"] not in TERMINAL_PHASES:
+        if record_has_active_trial(record):
             raise BootstrapError("updater_guard_selection_unavailable")
         installed = _validated_installation(directory, record)
         path = _verified_pyz(releases, Slot.read(record["accepted"]))
@@ -517,45 +1498,41 @@ def _required_activation(directory: int) -> dict:
     return record
 
 
-def _trial_live(record: dict, boot: str | None = None, now: int | None = None) -> bool:
-    tx = record["transaction"]
-    return (
-        (boot if boot is not None else _boot_sha256()) == tx["boot_sha256"]
-        and (now if now is not None else time.monotonic()) < tx["deadline_monotonic"]
-    )
-
-
-def _mark_restoring(root: Path, directory: int, record: dict, installed: dict) -> dict:
-    _raise_watermark(root, directory, installed, Slot.read(record["transaction"]["candidate"]))
-    record = {**record, "phase": "RESTORING"}
-    _write_record(root, directory, ACTIVATION_RECORD, record)
-    return record
-
-
-def _require_trial(directory: int, record: dict, phase: str) -> dict:
-    if record["phase"] != phase:
-        raise BootstrapError("updater_trial_not_armed" if phase == "TRIAL" else "updater_trial_state_changed")
-    if not _trial_live(record):
-        raise BootstrapError("updater_trial_expired")
-    return _validated_installation(directory, record)
-
-
 def check_trial_slot(state_root: Path, releases: Path) -> dict:
-    """Check that the armed candidate is eligible to start without launching it."""
+    """Check that the armed candidate ticket is eligible to start without launching it."""
     with _locked_state(state_root) as directory:
         record = _required_activation(directory)
-        _require_trial(directory, record, "TRIAL")
-        target = Slot.read(record["transaction"]["candidate"])
+        if is_legacy_activation(record):
+            raise BootstrapError("updater_legacy_transaction_pending")
+        if derive_logical_state(record) != STATE_PENDING_TRIAL:
+            raise BootstrapError("updater_trial_not_armed")
+        trial = record["trial"]
+        if not _trial_live_v2(trial):
+            raise BootstrapError("updater_trial_expired")
+        _validated_installation(directory, record)
+        target = Slot.read(trial["candidate"])
         _verified_pyz(releases, target)
-        return {"phase": "TRIAL", "updater_version": target.version, "updater_pyz_sha256": target.pyz_sha256}
+        return {
+            "logical_state": STATE_PENDING_TRIAL,
+            "transaction_id": trial["transaction_id"],
+            "updater_version": target.version,
+            "updater_pyz_sha256": target.pyz_sha256,
+            "remaining_attempts": trial["remaining_attempts"],
+        }
 
 
-def _read_ipc_status() -> None:
-    if os.geteuid() != MANAGER_UID:
+# ---------------------------------------------------------------------------
+# Process identity & HostRuntime (FIX-04: MainPID outside lock, /proc inside)
+# ---------------------------------------------------------------------------
+
+def _read_ipc_status(*, ipc_socket: Path | None = None, manager_uid: int | None = None) -> None:
+    socket_path = IPC_SOCKET if ipc_socket is None else ipc_socket
+    expected_uid = MANAGER_UID if manager_uid is None else manager_uid
+    if os.geteuid() != expected_uid:
         raise BootstrapError("updater_ipc_probe_uid_invalid")
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(2.0)
-        client.connect(str(IPC_SOCKET))
+        client.connect(str(socket_path))
         client.sendall(b'{"schema":"gh.n3w-t1-ha-ota-ipc-request/1","operation":"status"}\n')
         client.shutdown(socket.SHUT_WR)
         with client.makefile("rb") as response:
@@ -565,11 +1542,13 @@ def _read_ipc_status() -> None:
     except (ValueError, RecursionError) as error:
         raise BootstrapError("updater_ipc_status_invalid") from error
     if (
-        len(raw) > _RECORD_LIMIT or not raw.endswith(b"\n")
+        len(raw) > _RECORD_LIMIT
+        or not raw.endswith(b"\n")
         or not isinstance(status, dict)
         or status.keys() != {"schema", "accepted", "code", "phase", "progress_percent", "error_code"}
         or status["schema"] != "gh.n3w-t1-ha-ota-ipc-response/1"
-        or status["accepted"] is not True or status["code"] != "status"
+        or status["accepted"] is not True
+        or status["code"] != "status"
         or status["phase"] not in _IDLE_IPC_PHASES
         or (status["progress_percent"] is not None and (
             type(status["progress_percent"]) is not int or not 0 <= status["progress_percent"] <= 100
@@ -583,7 +1562,8 @@ def _read_ipc_status() -> None:
 
 def _valid_idle_component(name: str, component: object) -> bool:
     if (
-        not isinstance(component, dict) or component.get("recovery_required") is not False
+        not isinstance(component, dict)
+        or component.get("recovery_required") is not False
         or not {"transaction_status", "phase", "media_state"} <= component.keys()
         or not isinstance(component["media_state"], str)
         or _STATUS_LABEL.fullmatch(component["media_state"]) is None
@@ -596,8 +1576,173 @@ def _valid_idle_component(name: str, component: object) -> bool:
     return status in terminal and isinstance(phase, str) and _STATUS_LABEL.fullmatch(phase) is not None
 
 
+def _current_process_cgroup(pid: int | None = None) -> str:
+    target = "self" if pid is None else str(pid)
+    try:
+        return Path(f"/proc/{target}/cgroup").read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _inspect_proc_identity_local(
+    pid: int,
+    path: Path,
+    *,
+    ipc_socket: Path,
+    expected_cgroup_unit: str | None = None,
+    check_unix_table: bool = True,
+) -> ProcessIdentity:
+    """Purely local /proc inspection (ZERO systemctl subprocess calls)."""
+    proc = Path("/proc") / str(pid)
+    try:
+        stat_raw = (proc / "stat").read_bytes()
+        after_comm = stat_raw.rpartition(b") ")[2].split()
+        if len(after_comm) <= 19 or after_comm[0] == b"Z" or not after_comm[19].isdigit():
+            raise BootstrapError("updater_ipc_process_invalid")
+        start_time = after_comm[19]
+
+        expected = (os.fsencode(sys.executable), b"-I", os.fsencode(path), b"--serve-ipc", b"")
+        if not os.path.samefile(proc / "exe", sys.executable) or (proc / "cmdline").read_bytes().split(b"\0") != list(expected):
+            raise BootstrapError("updater_ipc_process_mismatch")
+
+        inode = os.readlink(proc / "fd/3")
+        if not (inode.startswith("socket:[") and inode.endswith("]")):
+            raise BootstrapError("updater_ipc_listener_mismatch")
+        if check_unix_table:
+            with Path("/proc/net/unix").open(encoding="utf-8") as sockets:
+                for line in sockets:
+                    fields = line.split()
+                    if len(fields) == 8 and fields[7] == str(ipc_socket) and inode == f"socket:[{fields[6]}]":
+                        break
+                else:
+                    raise BootstrapError("updater_ipc_listener_mismatch")
+
+        if expected_cgroup_unit is not None:
+            cg = _current_process_cgroup(pid)
+            if not cg.endswith(f"/{expected_cgroup_unit}"):
+                raise BootstrapError("updater_ipc_process_mismatch")
+    except OSError as error:
+        raise BootstrapError("updater_ipc_process_missing") from error
+
+    return ProcessIdentity(
+        pid=pid,
+        start_time_ticks=start_time,
+        slot_path=str(path),
+        socket_inode=inode,
+        cgroup_unit=expected_cgroup_unit,
+    )
+
+
+def verify_same_process_local(
+    path: Path,
+    identity: ProcessIdentity,
+    *,
+    ipc_socket: Path = IPC_SOCKET,
+) -> None:
+    """FIX-04 fast local identity re-check safe inside state_dir_lock (ZERO systemctl)."""
+    current = _inspect_proc_identity_local(
+        identity.pid,
+        path,
+        ipc_socket=ipc_socket,
+        expected_cgroup_unit=identity.cgroup_unit,
+        check_unix_table=False,
+    )
+    if current != identity:
+        raise BootstrapError("updater_ipc_process_changed")
+
+
+def verify_official_ipc_instance_outside_lock(
+    *,
+    ipc_unit: str = IPC_SERVICE,
+    ipc_socket: Path = IPC_SOCKET,
+    require_cgroup: bool = True,
+    query_runner: Callable[[list[str], float], subprocess.CompletedProcess[str]] | None = None,
+) -> tuple[int, bytes, str]:
+    """FIX-04 Step 1 (OUTSIDE state_dir_lock): query real systemd MainPID + local /proc facts."""
+    self_pid = os.getpid()
+    try:
+        res = run_systemctl(["show", "-p", "MainPID", "--value", ipc_unit], timeout_s=5.0, query_runner=query_runner)
+    except (subprocess.SubprocessError, OSError) as error:
+        raise BootstrapError("updater_ipc_not_official_instance") from error
+    if res.returncode != 0:
+        raise BootstrapError("updater_ipc_not_official_instance")
+    pid_raw = res.stdout.strip()
+    if _NONNEG_INT.fullmatch(pid_raw) is None or int(pid_raw) != self_pid:
+        raise BootstrapError("updater_ipc_not_official_instance")
+    if require_cgroup and not _current_process_cgroup().endswith(f"/{ipc_unit}"):
+        raise BootstrapError("updater_ipc_not_official_instance")
+    try:
+        stat_raw = Path(f"/proc/{self_pid}/stat").read_bytes()
+        after_comm = stat_raw.rpartition(b") ")[2].split()
+        if len(after_comm) <= 19 or not after_comm[19].isdigit():
+            raise BootstrapError("updater_ipc_not_official_instance")
+        start_ticks = after_comm[19]
+        fd3 = os.readlink(f"/proc/{self_pid}/fd/3")
+        if not (fd3.startswith("socket:[") and fd3.endswith("]")):
+            raise BootstrapError("updater_ipc_not_official_instance")
+        with Path("/proc/net/unix").open(encoding="utf-8") as sockets:
+            for line in sockets:
+                fields = line.split()
+                if len(fields) == 8 and fields[7] == str(ipc_socket) and fd3 == f"socket:[{fields[6]}]":
+                    break
+            else:
+                raise BootstrapError("updater_ipc_not_official_instance")
+    except OSError as error:
+        raise BootstrapError("updater_ipc_not_official_instance") from error
+    return self_pid, start_ticks, fd3
+
+
+def reverify_official_ipc_instance_local(
+    expected_pid: int,
+    expected_start_ticks: bytes,
+    expected_fd3_inode: str,
+    *,
+    ipc_unit: str = IPC_SERVICE,
+    require_cgroup: bool = True,
+) -> None:
+    """FIX-04 Step 2 (INSIDE state_dir_lock): purely local fast re-check (ZERO systemctl)."""
+    if os.getpid() != expected_pid:
+        raise BootstrapError("updater_ipc_not_official_instance")
+    if require_cgroup and not _current_process_cgroup().endswith(f"/{ipc_unit}"):
+        raise BootstrapError("updater_ipc_not_official_instance")
+    try:
+        stat_raw = Path(f"/proc/{expected_pid}/stat").read_bytes()
+        after_comm = stat_raw.rpartition(b") ")[2].split()
+        if len(after_comm) <= 19 or after_comm[19] != expected_start_ticks:
+            raise BootstrapError("updater_ipc_not_official_instance")
+        if os.readlink(f"/proc/{expected_pid}/fd/3") != expected_fd3_inode:
+            raise BootstrapError("updater_ipc_not_official_instance")
+    except OSError as error:
+        raise BootstrapError("updater_ipc_not_official_instance") from error
+
+
 class HostRuntime:
-    """Check the installed commands and the live systemd socket without granting write access."""
+    """Check installed commands and live systemd socket without holding state_dir_lock across systemctl."""
+
+    def __init__(
+        self,
+        *,
+        ipc_unit: str = IPC_SERVICE,
+        socket_unit: str = IPC_SOCKET_UNIT,
+        recovery_unit: str = RECOVERY_SERVICE,
+        activate_unit: str = ACTIVATE_SERVICE,
+        ipc_socket: Path = IPC_SOCKET,
+        manager_uid: int = MANAGER_UID,
+        use_sudo: bool = False,
+        require_cgroup: bool = False,
+        verify_ipc_timeout_s: float = 10.0,
+        query_runner: Callable[[list[str], float], subprocess.CompletedProcess[str]] | None = None,
+    ) -> None:
+        self.ipc_unit = ipc_unit
+        self.socket_unit = socket_unit
+        self.recovery_unit = recovery_unit
+        self.activate_unit = activate_unit
+        self.ipc_socket = ipc_socket
+        self.manager_uid = manager_uid
+        self.use_sudo = use_sudo
+        self.require_cgroup = require_cgroup
+        self.verify_ipc_timeout_s = verify_ipc_timeout_s
+        self.query_runner = query_runner
 
     @staticmethod
     def _run(command: tuple, *, timeout: int = 6, **options) -> bytes:
@@ -626,8 +1771,10 @@ class HostRuntime:
         except (ValueError, RecursionError) as error:
             raise BootstrapError("updater_slot_business_status_invalid") from error
         if (
-            not isinstance(status, dict) or status.get("schema") != "gh.n3w-t1-ota-status/1"
-            or status.get("transaction_state_available") is not True or "active_component" not in status
+            not isinstance(status, dict)
+            or status.get("schema") != "gh.n3w-t1-ota-status/1"
+            or status.get("transaction_state_available") is not True
+            or "active_component" not in status
             or status["active_component"] is not None
             or not isinstance(status.get("components"), dict)
             or status["components"].keys() != {"manager", "homeassistant", "broker"}
@@ -643,63 +1790,146 @@ class HostRuntime:
             for name, component in status["components"].items()
         }
 
+    def query_switch_state(self, *, allow_self_activate_unit: bool = False) -> dict[str, Any]:
+        return query_systemd_switch_state(
+            ipc_unit=self.ipc_unit,
+            recovery_unit=self.recovery_unit,
+            activate_unit=self.activate_unit,
+            allow_self_activate_unit=allow_self_activate_unit,
+            query_runner=self.query_runner,
+        )
+
     def restart_ipc(self) -> None:
-        self._run(("/usr/bin/systemctl", "start", "n3w-t1-ha-ota-ipc.socket"), timeout=12)
-        self._run(("/usr/bin/systemctl", "restart", IPC_SERVICE), timeout=20)
+        """Restart official IPC service strictly OUTSIDE state_dir_lock."""
+        start_sock = run_systemctl(
+            ["start", self.socket_unit], timeout_s=12.0, use_sudo=self.use_sudo, query_runner=self.query_runner,
+        )
+        if start_sock.returncode != 0:
+            raise BootstrapError("updater_runtime_command_failed", details={"unit": self.socket_unit, "rc": start_sock.returncode})
+        restart_svc = run_systemctl(
+            ["restart", self.ipc_unit], timeout_s=20.0, use_sudo=self.use_sudo, query_runner=self.query_runner,
+        )
+        if restart_svc.returncode != 0:
+            raise BootstrapError("updater_runtime_command_failed", details={"unit": self.ipc_unit, "rc": restart_svc.returncode})
 
-    def _running_identity(self, path: Path) -> tuple[int, bytes]:
-        pid = self._run(("/usr/bin/systemctl", "show", "-p", "MainPID", "--value", IPC_SERVICE))
-        if re.fullmatch(rb"[1-9][0-9]*", pid) is None:
-            raise BootstrapError("updater_ipc_process_missing")
-        proc = Path("/proc") / pid.decode("ascii")
-        expected = (os.fsencode(sys.executable), b"-I", os.fsencode(path), b"--serve-ipc", b"")
-        if not os.path.samefile(proc / "exe", sys.executable) or (proc / "cmdline").read_bytes().split(b"\0") != list(expected):
-            raise BootstrapError("updater_ipc_process_mismatch")
-        inode = os.readlink(proc / "fd/3")
-        with Path("/proc/net/unix").open(encoding="utf-8") as sockets:
-            for line in sockets:
-                fields = line.split()
-                if len(fields) == 8 and fields[7] == str(IPC_SOCKET) and inode == f"socket:[{fields[6]}]":
-                    break
+    def controlled_restart_ipc(
+        self,
+        state_root: Path,
+        *,
+        caller_role: str,
+        expected_tx_id: str,
+        require_unit_cgroup: bool = False,
+    ) -> dict[str, Any]:
+        """Unified controlled service switch entrypoint: binds tx_id & role, zero bypass."""
+        if caller_role not in ("activate", "recovery"):
+            raise BootstrapError("updater_switch_caller_role_invalid")
+        expected_unit = self.activate_unit if caller_role == "activate" else self.recovery_unit
+        if require_unit_cgroup and not _current_process_cgroup().endswith(f"/{expected_unit}"):
+            raise BootstrapError("updater_switch_bypass_rejected")
+
+        # Brief local check under state_dir_lock BEFORE systemctl (never across systemctl).
+        with _locked_state(state_root, timeout_s=2.0) as directory:
+            rec = _required_activation(directory)
+            if is_legacy_activation(rec):
+                if caller_role != "recovery":
+                    return {"restarted": False, "reason": "legacy_transaction_active"}
             else:
-                raise BootstrapError("updater_ipc_listener_mismatch")
-        fields = (proc / "stat").read_bytes().rpartition(b") ")[2].split()
-        if len(fields) <= 19 or not fields[19].isdigit():
-            raise BootstrapError("updater_ipc_process_invalid")
-        start_time = fields[19]
-        return int(pid), start_time
+                trial = rec["trial"]
+                if trial is None or trial["transaction_id"] != expected_tx_id:
+                    return {"restarted": False, "reason": "stale_tx_before_switch"}
+                if caller_role == "activate" and trial["remaining_attempts"] != 1:
+                    return {"restarted": False, "reason": "activate_ticket_already_consumed"}
+                if caller_role == "recovery" and trial["remaining_attempts"] != 0:
+                    return {"restarted": False, "reason": "recovery_ticket_not_revoked"}
 
-    def verify_ipc(self, path: Path) -> tuple[int, bytes]:
-        deadline = time.monotonic() + 10
+        self.restart_ipc()
+        return {"restarted": True, "caller_role": caller_role, "tx_id": expected_tx_id}
+
+    def _running_identity(self, path: Path) -> ProcessIdentity:
+        """Obtain official MainPID via systemctl OUTSIDE state_dir_lock, then inspect /proc."""
+        res = run_systemctl(
+            ["show", "-p", "MainPID", "--value", self.ipc_unit],
+            timeout_s=6.0,
+            query_runner=self.query_runner,
+        )
+        if res.returncode != 0:
+            raise BootstrapError("updater_ipc_process_missing")
+        pid_raw = res.stdout.strip()
+        if re.fullmatch(r"[1-9][0-9]*", pid_raw) is None:
+            raise BootstrapError("updater_ipc_process_missing")
+        return _inspect_proc_identity_local(
+            int(pid_raw),
+            path,
+            ipc_socket=self.ipc_socket,
+            expected_cgroup_unit=self.ipc_unit if self.require_cgroup else None,
+            check_unix_table=True,
+        )
+
+    def _probe_ipc(self) -> None:
+        if os.geteuid() == self.manager_uid:
+            _read_ipc_status(ipc_socket=self.ipc_socket, manager_uid=self.manager_uid)
+            return
+        self._run(
+            (sys.executable, "-I", os.path.abspath(sys.argv[0]), "--probe-updater-ipc"),
+            timeout=4, user=self.manager_uid, group=self.manager_uid, extra_groups=(),
+        )
+
+    def verify_ipc(self, path: Path) -> ProcessIdentity:
+        deadline = time.monotonic() + self.verify_ipc_timeout_s
         while True:
             try:
                 identity = self._running_identity(path)
-                self._run(
-                    (sys.executable, "-I", os.path.abspath(sys.argv[0]), "--probe-updater-ipc"),
-                    timeout=4, user=MANAGER_UID, group=MANAGER_UID, extra_groups=(),
-                )
-                self.require_same_process(path, identity)
+                self._probe_ipc()
+                verify_same_process_local(path, identity, ipc_socket=self.ipc_socket)
                 return identity
             except (OSError, BootstrapError) as error:
                 if time.monotonic() >= deadline:
                     raise BootstrapError("updater_ipc_health_unverified") from error
                 time.sleep(0.2)
 
-    def require_same_process(self, path: Path, identity: tuple[int, bytes]) -> None:
-        if self._running_identity(path) != identity:
-            raise BootstrapError("updater_ipc_process_changed")
+    def is_ipc_already_healthy(self, path: Path) -> ProcessIdentity | None:
+        """Non-restarting check: if official IPC is already healthy on `path`, return identity."""
+        try:
+            identity = self._running_identity(path)
+            self._probe_ipc()
+            verify_same_process_local(path, identity, ipc_socket=self.ipc_socket)
+            return identity
+        except (OSError, BootstrapError):
+            return None
+
+    def require_same_process(self, path: Path, identity: ProcessIdentity) -> None:
+        """FIX-04: Strictly local /proc re-check (ZERO systemctl calls inside state_dir_lock)."""
+        verify_same_process_local(path, identity, ipc_socket=self.ipc_socket)
 
 
-def _finish_recovery(root: Path, releases: Path, runtime: HostRuntime, *, force: bool = False) -> str:
-    with _locked_state(root) as directory:
+# ---------------------------------------------------------------------------
+# V3.1 §2.4 Commit & Independent 4-Step Recovery (no maintenance_lock in recovery)
+# ---------------------------------------------------------------------------
+
+def _write_installed_slot(root: Path, directory: int, record: dict, slot: Slot) -> None:
+    installed = _validated_installation(directory, record, repairing=True)
+    highest = installed["highest_accepted_version"]
+    if _version(slot.version) > _version(highest):
+        highest = slot.version
+    _write_record(root, directory, INSTALLED_RECORD, {
+        **installed,
+        "updater_version": slot.version,
+        "updater_pyz_sha256": slot.pyz_sha256,
+        "highest_accepted_version": highest,
+    })
+
+
+def _finish_legacy_recovery(root: Path, releases: Path, runtime: HostRuntime, *, force: bool = False) -> str:
+    """Safe recovery for legacy v1 records (never converts to Option C ticket)."""
+    with _locked_state(root, timeout_s=2.0) as directory:
         record = _required_activation(directory)
         phase = record["phase"]
-        pending = phase in TERMINAL_PHASES or (phase == "TRIAL" and not force and _trial_live(record))
+        pending = phase in LEGACY_TERMINAL_PHASES or (phase == "TRIAL" and not force and _trial_live_v1(record))
         installed = _validated_installation(directory, record, repairing=not pending)
         if pending:
             return phase
         if phase != "RESTORING":
-            record = _mark_restoring(root, directory, record, installed)
+            record = _mark_legacy_restoring(root, directory, record, installed)
         else:
             _raise_watermark(root, directory, installed, Slot.read(record["transaction"]["candidate"]))
         accepted = Slot.read(record["accepted"])
@@ -707,7 +1937,7 @@ def _finish_recovery(root: Path, releases: Path, runtime: HostRuntime, *, force:
     runtime.restart_ipc()
     runtime.verify_slot(path)
     identity = runtime.verify_ipc(path)
-    with _locked_state(root) as directory:
+    with _locked_state(root, timeout_s=2.0) as directory:
         if _required_activation(directory) != record:
             raise BootstrapError("updater_trial_state_changed")
         _write_installed_slot(root, directory, record, accepted)
@@ -716,69 +1946,266 @@ def _finish_recovery(root: Path, releases: Path, runtime: HostRuntime, *, force:
     return "ROLLED_BACK"
 
 
-def _write_installed_slot(root: Path, directory: int, record: dict, slot: Slot) -> None:
-    installed = _validated_installation(directory, record)
-    _write_record(root, directory, INSTALLED_RECORD, {
-        **installed, "updater_version": slot.version, "updater_pyz_sha256": slot.pyz_sha256,
-    })
+def _finish_recovery(
+    root: Path,
+    releases: Path,
+    runtime: HostRuntime,
+    *,
+    force: bool = False,
+    expected_tx_id: str | None = None,
+    boot_sha256: str | None = None,
+    now: int | None = None,
+    require_unit_cgroup: bool = False,
+) -> dict[str, Any]:
+    """V3.1 §2.4 4-step rollback (NEVER acquires maintenance_lock, NEVER clears trial early)."""
+    # Step 1 (short state_dir_lock): inspect, bind tx_id, revoke in-place keeping trial.
+    with _locked_state(root, timeout_s=2.0) as directory:
+        record = _required_activation(directory)
+        is_legacy = is_legacy_activation(record)
 
+    if is_legacy:
+        phase = _finish_legacy_recovery(root, releases, runtime, force=force)
+        return {
+            "phase": phase,
+            "logical_state": STATE_NORMAL if phase in LEGACY_TERMINAL_PHASES else STATE_TRIAL_AWAITING_DECISION,
+            "recovery_required": phase in LEGACY_ACTIVE_PHASES,
+        }
 
-def activate_trial(root: Path, releases: Path, runtime: HostRuntime, *, host_root: Path = Path("/")) -> dict:
-    """Claim once, test and hand off IPC, and leave any failed trial to the stable recovery path."""
-    with _controller(root), registered_maintenance_idle(host_root):
-        with _locked_state(root) as directory:
-            record = _required_activation(directory)
-            _require_trial(directory, record, "TRIAL")
-            previous = _verified_pyz(releases, Slot.read(record["accepted"]))
-            target = Slot.read(record["transaction"]["candidate"])
-            record = {**record, "phase": "STARTING"}
-            _write_record(root, directory, ACTIVATION_RECORD, record)
-        try:
-            path = _verified_pyz(releases, target)
-            if runtime.verify_slot(path) != runtime.verify_slot(previous):
-                raise BootstrapError("updater_slot_business_status_changed")
-            with _switch_permit(root):
-                with _locked_state(root) as directory:
-                    if _required_activation(directory) != record:
-                        raise BootstrapError("updater_trial_state_changed")
-                    _require_trial(directory, record, "STARTING")
-                    _verified_pyz(releases, target)
-                    record = {**record, "phase": "SWITCHING"}
-                    _write_record(root, directory, ACTIVATION_RECORD, record)
-                runtime.restart_ipc()
-                identity = runtime.verify_ipc(path)
-                with _locked_state(root) as directory:
-                    record = {**record, "phase": "VERIFYING"}
-                    if _required_activation(directory) != record:
-                        raise BootstrapError("updater_trial_state_changed")
-                    _require_trial(directory, record, "VERIFYING")
-                    runtime.require_same_process(_verified_pyz(releases, target), identity)
-                    _require_trial(directory, record, "VERIFYING")
-                    record = {**record, "phase": "COMMITTING"}
-                    _write_record(root, directory, ACTIVATION_RECORD, record)
-                    _write_installed_slot(root, directory, record, target)
-                    runtime.require_same_process(_verified_pyz(releases, target), identity)
-                    _require_trial(directory, record, "COMMITTING")
-                    _write_record(root, directory, ACTIVATION_RECORD, {
-                        **record, "phase": "COMMITTED", "accepted": asdict(target),
-                    })
-        except (OSError, BootstrapError):
-            phase = _finish_recovery(root, releases, runtime, force=True)
-            return {"phase": phase, "recovery_required": phase in ACTIVE_PHASES}
-    return {"phase": "COMMITTED", "recovery_required": False}
+    with _locked_state(root, timeout_s=2.0) as directory:
+        record = _required_activation(directory)
+        trial = record["trial"]
+        if trial is None:
+            _validated_installation(directory, record)
+            try:
+                os.fsync(directory)
+            except OSError as error:
+                raise BootstrapError(
+                    "updater_persist_failed_dir_fsync",
+                    details={"stage": "dir_fsync", "errno": error.errno},
+                ) from error
+            return {
+                "phase": "COMMITTED",
+                "logical_state": STATE_NORMAL,
+                "recovery_required": False,
+            }
+        tx_id = trial["transaction_id"]
+        if expected_tx_id is not None and tx_id != expected_tx_id:
+            return {
+                "phase": "STALE_TX_IGNORED",
+                "logical_state": derive_logical_state(record),
+                "recovery_required": True,
+            }
+        live = _trial_live_v2(trial, boot_sha256, now)
+        if not force and live:
+            _validated_installation(directory, record)
+            return {
+                "phase": derive_logical_state(record),
+                "logical_state": derive_logical_state(record),
+                "recovery_required": True,
+            }
+        installed = _validated_installation(directory, record, repairing=True)
+        _raise_watermark(root, directory, installed, Slot.read(trial["candidate"]))
+        revoked_record = _revoke_trial_v2_locked(root, directory, record, now=now)
+        accepted = Slot.read(revoked_record["accepted"])
+        accepted_path = _verified_pyz(releases, accepted)
 
+    # Step 2 (outside locks): ensure accepted is running without restarting already-healthy accepted.
+    already_healthy_fn = getattr(runtime, "is_ipc_already_healthy", None)
+    identity = already_healthy_fn(accepted_path) if callable(already_healthy_fn) else None
+    if identity is None:
+        controlled_fn = getattr(runtime, "controlled_restart_ipc", None)
+        if callable(controlled_fn):
+            switch = controlled_fn(
+                root, caller_role="recovery", expected_tx_id=tx_id, require_unit_cgroup=require_unit_cgroup,
+            )
+            if not switch.get("restarted"):
+                with _locked_state(root, timeout_s=2.0) as directory:
+                    current = _required_activation(directory)
+                    return {
+                        "phase": "COMMITTED" if current.get("trial") is None else "STALE_TX_IGNORED",
+                        "logical_state": derive_logical_state(current),
+                        "recovery_required": record_has_active_trial(current),
+                    }
+        else:
+            runtime.restart_ipc()
 
-def resume_recovery(root: Path, releases: Path, runtime: HostRuntime, *, force: bool = False) -> dict:
-    with _controller(root):
-        phase = _finish_recovery(root, releases, runtime, force=force)
-        available, reason = False, "updater_maintenance_active"
-        if phase in TERMINAL_PHASES:
-            with _locked_state(root) as directory:
-                accepted = Slot.read(_required_activation(directory)["accepted"])
-            available, reason = _check_accepted_slot(releases, accepted)
+    # Step 3 (outside locks): verify accepted slot & official IPC health/identity.
+    runtime.verify_slot(accepted_path)
+    identity = runtime.verify_ipc(accepted_path)
+
+    # Step 4 (short state_dir_lock, ZERO systemctl): verify tx still matches, reconcile installed,
+    # locally re-check accepted process, and FINALLY clear trial=None + dir_fsync.
+    with _locked_state(root, timeout_s=2.0) as directory:
+        current = _required_activation(directory)
+        if current != revoked_record:
+            raise BootstrapError("updater_trial_state_changed")
+        _write_installed_slot(root, directory, current, accepted)
+        runtime.require_same_process(_verified_pyz(releases, accepted), identity)
+        cleared = {
+            "schema": ACTIVATION_SCHEMA_V2,
+            "accepted": current["accepted"],
+            "consumed_authorizations": current["consumed_authorizations"],
+            "trial": None,
+        }
+        _validate_activation_v2(cleared)
+        _write_record_staged(root, directory, ACTIVATION_RECORD, cleared)
+
     return {
-        "phase": phase,
-        "recovery_required": phase in ACTIVE_PHASES,
+        "phase": "ROLLED_BACK",
+        "logical_state": STATE_NORMAL,
+        "recovery_required": False,
+        "transaction_id": tx_id,
+    }
+
+
+def activate_trial(
+    root: Path,
+    releases: Path,
+    runtime: HostRuntime,
+    *,
+    host_root: Path = Path("/"),
+    expected_tx_id: str | None = None,
+    require_unit_cgroup: bool = False,
+    boot_sha256: str | None = None,
+    now: int | None = None,
+) -> dict[str, Any]:
+    """Activate an armed one-time trial ticket without holding long-lived locks.
+
+    - Reads PENDING_TRIAL under short state_dir_lock (no Switch lock, no Controller lock).
+    - Pre-verifies candidate slot outside locks.
+    - Requests controlled IPC restart outside locks (launcher consumes 1->0 once).
+    - Verifies candidate IPC health & identity outside locks.
+    - Commits accepted=candidate & trial=None under short state_dir_lock with local /proc check.
+    - On failure (except A2 restart_forbidden), runs 4-step rollback.
+    """
+    with _locked_state(root, timeout_s=2.0) as directory:
+        record = _required_activation(directory)
+        if is_legacy_activation(record):
+            raise BootstrapError("updater_legacy_transaction_pending")
+        if derive_logical_state(record) != STATE_PENDING_TRIAL:
+            raise BootstrapError("updater_trial_not_armed")
+        trial = record["trial"]
+        if expected_tx_id is not None and trial["transaction_id"] != expected_tx_id:
+            raise BootstrapError("updater_trial_state_changed")
+        if not _trial_live_v2(trial, boot_sha256, now):
+            raise BootstrapError("updater_trial_expired")
+        _validated_installation(directory, record)
+        accepted = Slot.read(record["accepted"])
+        target = Slot.read(trial["candidate"])
+        previous_path = _verified_pyz(releases, accepted)
+        tx_id = trial["transaction_id"]
+
+    try:
+        candidate_path = _verified_pyz(releases, target)
+        if runtime.verify_slot(candidate_path) != runtime.verify_slot(previous_path):
+            raise BootstrapError("updater_slot_business_status_changed")
+
+        controlled_fn = getattr(runtime, "controlled_restart_ipc", None)
+        if callable(controlled_fn):
+            switch = controlled_fn(
+                root, caller_role="activate", expected_tx_id=tx_id, require_unit_cgroup=require_unit_cgroup,
+            )
+            if not switch.get("restarted"):
+                raise BootstrapError("updater_trial_state_changed", details=switch)
+        else:
+            runtime.restart_ipc()
+
+        identity = runtime.verify_ipc(candidate_path)
+
+        # Short state_dir_lock commit (ZERO systemctl!).
+        with _locked_state(root, timeout_s=2.0) as directory:
+            current = _required_activation(directory)
+            if is_legacy_activation(current) or current["trial"] is None:
+                raise BootstrapError("updater_trial_state_changed")
+            cur_trial = current["trial"]
+            if (
+                cur_trial["transaction_id"] != tx_id
+                or Slot.read(cur_trial["candidate"]) != target
+                or Slot.read(current["accepted"]) != accepted
+                or cur_trial["remaining_attempts"] != 0
+            ):
+                raise BootstrapError("updater_trial_state_changed")
+            if not _trial_live_v2(cur_trial, boot_sha256, now):
+                raise BootstrapError("updater_trial_expired")
+            _validated_installation(directory, current)
+            runtime.require_same_process(_verified_pyz(releases, target), identity)
+            _write_installed_slot(root, directory, current, target)
+            runtime.require_same_process(_verified_pyz(releases, target), identity)
+            if not _trial_live_v2(cur_trial, boot_sha256, now):
+                raise BootstrapError("updater_trial_expired")
+            committed = {
+                "schema": ACTIVATION_SCHEMA_V2,
+                "accepted": asdict(target),
+                "consumed_authorizations": current["consumed_authorizations"],
+                "trial": None,
+            }
+            _validate_activation_v2(committed)
+            _write_record_staged(root, directory, ACTIVATION_RECORD, committed)
+    except BootstrapError as error:
+        if error.details.get("restart_forbidden"):
+            raise
+        if error.code == "updater_persist_failed_dir_fsync":
+            # Do not mask terminal commit dir_fsync failure with an extra rollback restart.
+            raise
+        recovery = _finish_recovery(
+            root, releases, runtime, force=True, expected_tx_id=tx_id,
+            boot_sha256=boot_sha256, now=now, require_unit_cgroup=require_unit_cgroup,
+        )
+        return {
+            "phase": recovery["phase"],
+            "logical_state": recovery["logical_state"],
+            "recovery_required": recovery["recovery_required"],
+            "transaction_id": tx_id,
+        }
+    except OSError:
+        recovery = _finish_recovery(
+            root, releases, runtime, force=True, expected_tx_id=tx_id,
+            boot_sha256=boot_sha256, now=now, require_unit_cgroup=require_unit_cgroup,
+        )
+        return {
+            "phase": recovery["phase"],
+            "logical_state": recovery["logical_state"],
+            "recovery_required": recovery["recovery_required"],
+            "transaction_id": tx_id,
+        }
+
+    return {
+        "phase": "COMMITTED",
+        "logical_state": STATE_NORMAL,
+        "recovery_required": False,
+        "transaction_id": tx_id,
+    }
+
+
+def resume_recovery(
+    root: Path,
+    releases: Path,
+    runtime: HostRuntime,
+    *,
+    force: bool = False,
+    expected_tx_id: str | None = None,
+    boot_sha256: str | None = None,
+    now: int | None = None,
+    require_unit_cgroup: bool = False,
+) -> dict[str, Any]:
+    """Independent recovery entrypoint (NEVER waits for maintenance_lock).
+
+    - force=False: periodic timer mode; only revokes expired/cross-boot/already-revoked trials.
+    - force=True: explicit manual forced recovery; revokes immediately regardless of deadline.
+    """
+    recovery = _finish_recovery(
+        root, releases, runtime, force=force, expected_tx_id=expected_tx_id,
+        boot_sha256=boot_sha256, now=now, require_unit_cgroup=require_unit_cgroup,
+    )
+    available, reason = False, "updater_maintenance_active"
+    if not recovery["recovery_required"]:
+        with _locked_state(root, timeout_s=2.0) as directory:
+            accepted = Slot.read(_required_activation(directory)["accepted"])
+        available, reason = _check_accepted_slot(releases, accepted)
+    return {
+        "phase": recovery["phase"],
+        "logical_state": recovery["logical_state"],
+        "recovery_required": recovery["recovery_required"],
         "accepted_slot_available": available,
         "accepted_slot_error": reason,
     }
@@ -798,21 +2225,34 @@ def main(
         if args in ([ACTIVATE_COMMAND], [RECOVERY_COMMAND], [RESUME_COMMAND]):
             if os.geteuid() != 0:
                 raise BootstrapError("updater_controller_requires_root")
-            runtime = HostRuntime()
+            runtime = HostRuntime(require_cgroup=True)
             activating = args == [ACTIVATE_COMMAND]
             result = (
-                activate_trial(state_root, releases, runtime) if activating
+                activate_trial(state_root, releases, runtime)
+                if activating
                 else resume_recovery(state_root, releases, runtime, force=args == [RECOVERY_COMMAND])
             )
             print(json.dumps(result, sort_keys=True))
             return int(activating and result["phase"] != "COMMITTED")
         try:
-            path, _ = select_updater(state_root, releases, ipc=args == ["--serve-ipc"])
+            decision = select_updater_with_context(state_root, releases, ipc=args == ["--serve-ipc"])
+            path = decision["path"]
         except StateLockBusy:
             if len(args) != 1 or args[0] not in _GUARD_PROBES:
                 raise
             path = _select_guard_slot_while_locked(state_root, releases)
-        os.execv(sys.executable, (sys.executable, "-I", str(path), *args))
+            decision = None
+        env = os.environ.copy()
+        if decision is not None:
+            env[ENV_SLOT_PATH] = str(path)
+            env[ENV_SLOT_SHA256] = decision["slot"].pyz_sha256
+            if decision["trial_tx_id"] is not None:
+                env[ENV_TRIAL_TX_ID] = decision["trial_tx_id"]
+                env[ENV_TRIAL_DEADLINE_MONOTONIC] = str(decision["deadline_monotonic"])
+            else:
+                env.pop(ENV_TRIAL_TX_ID, None)
+                env.pop(ENV_TRIAL_DEADLINE_MONOTONIC, None)
+        os.execve(sys.executable, (sys.executable, "-I", str(path), *args), env)
     except BootstrapError as error:
         print(str(error), file=sys.stderr)
         return 1

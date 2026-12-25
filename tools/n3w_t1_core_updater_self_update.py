@@ -303,47 +303,93 @@ def _stage_trial_pyz(releases: Path, version: str, payload: bytes) -> None:
 
 
 def arm_local_updater_trial(
-    package: Path, *, state_root: Path, releases: Path, host_root: Path = Path("/"),
+    package: Path,
+    *,
+    state_root: Path,
+    releases: Path,
+    host_root: Path = Path("/"),
+    transaction_id: str | None = None,
+    ttl_seconds: int | None = None,
+    check_systemd: bool = False,
+    allow_self_activate_unit: bool = False,
+    query_runner=None,
 ) -> dict:
-    """Stage the signed executable and arm a bound trial without executing the candidate."""
-    from n3w_t1_core_updater_bootstrap import BootstrapError, Slot, arm_prepared_trial, read_accepted_slot
+    """Stage the signed executable and arm a bound one-time trial without executing the candidate.
+
+    Holds maintenance_lock ONCE continuously across optional systemd switch-state query
+    (strictly outside state_dir_lock) and state_dir_lock ticket write, delegating to the
+    single locked core via arm_prepared_trial -> _issue_trial_locked.
+    """
+    from n3w_t1_core_updater_bootstrap import (
+        DEFAULT_TRIAL_TTL_SECONDS,
+        BootstrapError,
+        Slot,
+        arm_prepared_trial,
+        query_systemd_switch_state,
+        read_accepted_slot,
+    )
     from n3w_t1_core_updater_common import UpdaterError
     from n3w_t1_core_updater_ha_recovery_deploy import ARCHIVE, DESTINATIONS, _validate_path
     from n3w_t1_core_updater_v2_state import V2StateStore
 
+    requested_ttl = DEFAULT_TRIAL_TTL_SECONDS if ttl_seconds is None else ttl_seconds
     require_private_release_directory(state_root)
     store = V2StateStore(state_root)
-    with registered_maintenance_idle(host_root), store.lock():
-        store.require_idle_for_updater()
-        try:
-            accepted, installed_pyz = read_accepted_slot(state_root, releases)
-        except BootstrapError as error:
-            raise UpdaterV2Error(str(error)) from error
-        release = verify_local_updater_release(package, state_root=state_root, installed_pyz=installed_pyz)
-        _verify_bootstrap_enrollment(state_root, host_root)
-        raw = read_local_release_input(state_root / "updater-trial-authorization.json", limit=_LOCAL_POLICY_LIMIT, private=True)
-        authority = signed_object(raw, TRIAL_AUTHORIZATION_SCHEMA, {"manifest_sha256", "predecessor_pyz_sha256", "expires_at_unix"})
-        if (
-            authority["manifest_sha256"] != sha256_bytes(release.manifest)
-            or authority["predecessor_pyz_sha256"] != accepted.pyz_sha256
-        ):
-            raise UpdaterV2Error("updater_trial_authorization_mismatch")
-        expiry = min(require_unexpired(authority["expires_at_unix"]), release.expires_at_unix)
-        try:
-            for name, path in DESTINATIONS.items():
-                if name != ARCHIVE and not _validate_path(host_root, host_root / path, release.payload[name]):
-                    raise UpdaterV2Error("updater_trial_non_pyz_payload_drift")
-        except UpdaterError as error:
-            raise UpdaterV2Error("updater_trial_non_pyz_payload_drift") from error
-        _stage_trial_pyz(releases, release.updater_version, release.payload[ARCHIVE])
-        try:
-            arm_prepared_trial(
-                state_root, releases, accepted, Slot(release.updater_version, release.updater_pyz_sha256),
-                authorization_sha256=sha256_bytes(raw), manifest_sha256=sha256_bytes(release.manifest), expires_at_unix=expiry,
+    with registered_maintenance_idle(host_root):
+        if check_systemd or query_runner is not None:
+            try:
+                query_systemd_switch_state(
+                    allow_self_activate_unit=allow_self_activate_unit,
+                    query_runner=query_runner,
+                )
+            except BootstrapError as error:
+                raise UpdaterV2Error(str(error)) from error
+        with store.lock():
+            store.require_idle_for_updater()
+            try:
+                accepted, installed_pyz = read_accepted_slot(state_root, releases)
+            except BootstrapError as error:
+                raise UpdaterV2Error(str(error)) from error
+            release = verify_local_updater_release(package, state_root=state_root, installed_pyz=installed_pyz)
+            _verify_bootstrap_enrollment(state_root, host_root)
+            raw = read_local_release_input(
+                state_root / "updater-trial-authorization.json", limit=_LOCAL_POLICY_LIMIT, private=True,
             )
-        except BootstrapError as error:
-            raise UpdaterV2Error(str(error)) from error
-    return {"status": "TRIAL_ARMED", "updater_version": release.updater_version}
+            authority = signed_object(
+                raw, TRIAL_AUTHORIZATION_SCHEMA, {"manifest_sha256", "predecessor_pyz_sha256", "expires_at_unix"},
+            )
+            if (
+                authority["manifest_sha256"] != sha256_bytes(release.manifest)
+                or authority["predecessor_pyz_sha256"] != accepted.pyz_sha256
+            ):
+                raise UpdaterV2Error("updater_trial_authorization_mismatch")
+            expiry = min(require_unexpired(authority["expires_at_unix"]), release.expires_at_unix)
+            try:
+                for name, path in DESTINATIONS.items():
+                    if name != ARCHIVE and not _validate_path(host_root, host_root / path, release.payload[name]):
+                        raise UpdaterV2Error("updater_trial_non_pyz_payload_drift")
+            except UpdaterError as error:
+                raise UpdaterV2Error("updater_trial_non_pyz_payload_drift") from error
+            _stage_trial_pyz(releases, release.updater_version, release.payload[ARCHIVE])
+            try:
+                record = arm_prepared_trial(
+                    state_root,
+                    releases,
+                    accepted,
+                    Slot(release.updater_version, release.updater_pyz_sha256),
+                    authorization_sha256=sha256_bytes(raw),
+                    manifest_sha256=sha256_bytes(release.manifest),
+                    expires_at_unix=expiry,
+                    transaction_id=transaction_id,
+                    ttl_seconds=requested_ttl,
+                )
+            except BootstrapError as error:
+                raise UpdaterV2Error(str(error)) from error
+    return {
+        "status": "TRIAL_ARMED",
+        "updater_version": release.updater_version,
+        "transaction_id": record["trial"]["transaction_id"],
+    }
 
 
 def archive_verified_updater_release(release: VerifiedUpdaterRelease, archive_root: Path) -> Path:

@@ -176,6 +176,8 @@ class V2StateStore:
 
     @contextmanager
     def lock(self) -> Iterator[None]:
+        from n3w_t1_core_updater_bootstrap import state_dir_lock_guard
+
         self._ensure_root()
         descriptor = os.open(
             self.root,
@@ -188,8 +190,9 @@ class V2StateStore:
                 raise UpdaterV2Error("upgrade_transaction_busy") from error
             if not os.path.samestat(os.fstat(descriptor), self.root.lstat()):
                 raise UpdaterV2Error("transaction_root_changed")
-            self._ledger_snapshot()
-            yield
+            with state_dir_lock_guard():
+                self._ledger_snapshot()
+                yield
         finally:
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_UN)

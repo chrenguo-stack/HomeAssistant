@@ -46,7 +46,12 @@ from n3w_t1_portable_image_identity import parse_verified_load_archive
 
 SCHEMA = "gh.n3w-t1-ha-recovery-install/1"
 BOOTSTRAP_INSTALL_SCHEMA = "gh.n3w-t1-updater-bootstrap-install/1"
-BOOTSTRAP_UNITS = ("n3w-t1-updater-recovery.service", "n3w-t1-updater-recovery.timer")
+BOOTSTRAP_UNITS = (
+    "n3w-t1-updater-recovery.service",
+    "n3w-t1-updater-recovery.timer",
+    "n3w-t1-updater-activate.service",
+)
+BOOTSTRAP_ENABLED_UNITS = ("n3w-t1-updater-recovery.service", "n3w-t1-updater-recovery.timer")
 MANIFEST = "manifest.json"
 ARCHIVE = "ha-recovery.pyz"
 GUARD = "ota-ha-recovery.conf"
@@ -940,7 +945,7 @@ def _enroll_factory(root, payload, files, manifest, slot, trust):
                     raise UpdaterError("factory_enrollment_incomplete")
                 fd = boot._private_directory(state)
                 try:
-                    if boot._read_activation(fd)["transaction"] is not None:
+                    if boot.record_has_active_trial(boot._read_activation(fd)):
                         raise UpdaterError("factory_enrollment_incomplete")
                     boot._write_record(state, fd, "updater-bootstrap.json", manifest)
                 finally:
@@ -987,10 +992,7 @@ def _enroll_factory(root, payload, files, manifest, slot, trust):
         _updater_trust_key(state)
         fd = boot._private_directory(state)
         try:
-            boot._write_record(state, fd, boot.ACTIVATION_RECORD, {
-                "schema": boot.ACTIVATION_SCHEMA, "phase": "COMMITTED",
-                "accepted": asdict(slot), "transaction": None,
-            })
+            boot._write_record(state, fd, boot.ACTIVATION_RECORD, boot.new_idle_activation_record(slot))
             boot._write_record(state, fd, "updater-bootstrap.json", manifest)
             _verify_bootstrap_enrollment(state, root)
         finally:
@@ -1057,12 +1059,12 @@ def install_factory(package, authority, *, root=Path("/"), systemctl=_systemctl,
         digest = binding["recovery"]
         if not enabled:
             install(recovery, digest, root=root, systemctl=systemctl)
-        for unit in (*PERSISTENT_UNITS, *BOOTSTRAP_UNITS):
+        for unit in (*PERSISTENT_UNITS, *BOOTSTRAP_ENABLED_UNITS):
             if systemctl("is-enabled", unit, check=False) == "disabled":
                 systemctl("enable", unit)
             if systemctl("is-enabled", unit) != "enabled":
                 raise UpdaterError("factory_unit_unverified")
-        systemctl("start", IPC_SOCKET_UNIT, RECOVERY_TIMER, BOOTSTRAP_UNITS[1])
+        systemctl("start", IPC_SOCKET_UNIT, RECOVERY_TIMER, BOOTSTRAP_ENABLED_UNITS[1])
         boot.HostRuntime._run(
             (sys.executable, "-I", str(root / DESTINATIONS[ARCHIVE]), "--probe-updater-ipc"),
             timeout=5, user=MANAGER_PEER_UID, group=MANAGER_PEER_UID, extra_groups=(),
@@ -1115,7 +1117,9 @@ def bundle_main() -> int:
             parser.error("this command requires root")
         try:
             if action == ["arm-updater-trial"]:
-                result = arm_local_updater_trial(args.package, state_root=STATE_ROOT_V2, releases=RELEASES_ROOT)
+                result = arm_local_updater_trial(
+                    args.package, state_root=STATE_ROOT_V2, releases=RELEASES_ROOT, check_systemd=True,
+                )
             else:
                 installed_pyz = Path(RECOVERY_ARCHIVE)
                 if os.path.lexists(STATE_ROOT_V2 / ACTIVATION_RECORD):

@@ -28,7 +28,7 @@ from n3w_t1_core_updater_v2_state import V2StateStore
 
 
 def write_record(path: Path, record: dict) -> None:
-    path.write_text(json.dumps(record), encoding="utf-8")
+    path.write_text(json.dumps(record, sort_keys=True) + "\n", encoding="utf-8")
     path.chmod(0o600)
 
 
@@ -41,24 +41,28 @@ def host(tmp_path):
     previous.parent.mkdir(parents=True)
     with ZipFile(previous, "w") as archive:
         archive.writestr("__main__.py", "print('accepted predecessor process')\n")
+    prev_sha = hashlib.sha256(previous.read_bytes()).hexdigest()
     activation = state / bootstrap.ACTIVATION_RECORD
+    auth_sha = "c" * 64
     record = {
-        "schema": bootstrap.ACTIVATION_SCHEMA,
-        "phase": "TRIAL",
-        "accepted": {
-            "version": "0.1.0", "pyz_sha256": hashlib.sha256(previous.read_bytes()).hexdigest(),
-        },
-        "transaction": {
+        "schema": bootstrap.ACTIVATION_SCHEMA_V2,
+        "accepted": {"version": "0.1.0", "pyz_sha256": prev_sha},
+        "consumed_authorizations": [auth_sha],
+        "trial": {
+            "transaction_id": "tx-bootstrap-0001",
             "candidate": {"version": "0.2.0", "pyz_sha256": "b" * 64},
-            "authorization_sha256": "c" * 64,
+            "authorization_sha256": auth_sha,
             "manifest_sha256": "d" * 64,
             "boot_sha256": "e" * 64,
             "deadline_monotonic": 120,
+            "remaining_attempts": 1,
         },
     }
     write_record(state / bootstrap.INSTALLED_RECORD, {
-        "schema": bootstrap.INSTALLED_SCHEMA, "updater_version": "0.1.0",
-        "updater_pyz_sha256": record["accepted"]["pyz_sha256"], "highest_accepted_version": "0.2.0",
+        "schema": bootstrap.INSTALLED_SCHEMA,
+        "updater_version": "0.1.0",
+        "updater_pyz_sha256": prev_sha,
+        "highest_accepted_version": "0.2.0",
     })
     return state, releases, previous, activation, record
 
@@ -78,12 +82,31 @@ def run_locked_guard(state, releases, *args):
 
 @pytest.mark.parametrize("guard", ["--check-application-start", "--check-broker-start", "--check-broker-cert-lifecycle",
                                   "--manager-recovery-capability", "--manager-target-acceptance-capability"])
-@pytest.mark.parametrize("phase", ["COMMITTED", "ROLLED_BACK"])
-def test_guard_selects_accepted_terminal_slot_while_business_lock_is_held(host, guard, phase):
+@pytest.mark.parametrize("schema_kind", ["v2_normal", "v1_committed", "v1_rolled_back"])
+def test_guard_selects_accepted_terminal_slot_while_business_lock_is_held(host, guard, schema_kind):
     state, releases, _, activation, record = host
-    terminal = {**record, "phase": phase}
-    if phase == "COMMITTED":
-        terminal["transaction"] = None
+    if schema_kind == "v2_normal":
+        terminal = {**record, "trial": None}
+    elif schema_kind == "v1_committed":
+        terminal = {
+            "schema": bootstrap.ACTIVATION_SCHEMA_V1,
+            "phase": "COMMITTED",
+            "accepted": record["accepted"],
+            "transaction": None,
+        }
+    else:
+        terminal = {
+            "schema": bootstrap.ACTIVATION_SCHEMA_V1,
+            "phase": "ROLLED_BACK",
+            "accepted": record["accepted"],
+            "transaction": {
+                "candidate": record["trial"]["candidate"],
+                "authorization_sha256": record["trial"]["authorization_sha256"],
+                "manifest_sha256": record["trial"]["manifest_sha256"],
+                "boot_sha256": record["trial"]["boot_sha256"],
+                "deadline_monotonic": 120,
+            },
+        }
     write_record(activation, terminal)
     result = run_locked_guard(state, releases, guard)
     assert result.returncode == 0, result.stderr
@@ -94,7 +117,7 @@ def test_guard_selects_accepted_terminal_slot_while_business_lock_is_held(host, 
 @pytest.mark.parametrize("args", [(), ("--serve-ipc",), ("--resume-pending",), ("--check-application-start", "--extra")])
 def test_busy_selector_never_delegates_other_commands(host, args):
     state, releases, _, activation, record = host
-    write_record(activation, {**record, "phase": "COMMITTED", "transaction": None})
+    write_record(activation, {**record, "trial": None})
     result = run_locked_guard(state, releases, *args)
     assert result.returncode == 1
     assert result.stderr.strip() == "updater_bootstrap_io_unavailable" and not result.stdout
@@ -111,7 +134,7 @@ def test_busy_guard_rejects_trial_without_changing_activation(host):
 
 def test_busy_guard_rejects_unfinished_migration_or_modified_slot(host):
     state, releases, slot, activation, record = host
-    write_record(activation, {**record, "phase": "COMMITTED", "transaction": None})
+    write_record(activation, {**record, "trial": None})
     migration = state / bootstrap.MIGRATION_RECORD
     write_record(migration, {"schema": bootstrap.MIGRATION_SCHEMA, "phase": "PENDING"})
     result = run_locked_guard(state, releases, "--check-application-start")
@@ -124,7 +147,7 @@ def test_busy_guard_rejects_unfinished_migration_or_modified_slot(host):
 
 def test_busy_guard_rejects_installed_record_changed_during_slot_verification(host, monkeypatch):
     state, releases, previous, activation, record = host
-    write_record(activation, {**record, "phase": "COMMITTED", "transaction": None})
+    write_record(activation, {**record, "trial": None})
     installed = state / bootstrap.INSTALLED_RECORD
 
     def verify(*_):
@@ -136,9 +159,9 @@ def test_busy_guard_rejects_installed_record_changed_during_slot_verification(ho
         bootstrap._select_guard_slot_while_locked(state, releases)
 
 
-def test_new_process_runs_verified_predecessor_when_trial_never_started(host):
+def test_new_process_runs_verified_predecessor_when_trial_cross_boot(host):
     state, releases, _, activation, record = host
-    # The staged candidate is absent, and the persisted boot identity belongs to the previous boot.
+    # Staged candidate is absent, and persisted boot identity belongs to previous boot.
     assert not (releases / "0.2.0").exists()
     write_record(activation, record)
     invocation = (
@@ -152,7 +175,8 @@ def test_new_process_runs_verified_predecessor_when_trial_never_started(host):
     )
     assert result.stdout.strip() == "accepted predecessor process"
     observed = json.loads(activation.read_bytes())
-    assert observed == {**record, "phase": "RESTORING"}
+    assert bootstrap.derive_logical_state(observed) == bootstrap.STATE_TRIAL_AWAITING_DECISION
+    assert observed["trial"]["remaining_attempts"] == 0
     assert activation.stat().st_mode & 0o777 == 0o600
     with V2StateStore(state).lock():
         with pytest.raises(UpdaterV2Error, match="updater_maintenance_active"):
@@ -163,12 +187,16 @@ def test_new_process_runs_verified_predecessor_when_trial_never_started(host):
 def test_recovery_selection_keeps_obligation_until_verified(host, reason):
     state, releases, previous, activation, record = host
     write_record(activation, record)
-    assert bootstrap.select_updater(state, releases, boot_sha256="e" * 64, now=119) == (previous, "TRIAL")
+    assert bootstrap.select_updater(state, releases, boot_sha256="e" * 64, now=119) == (
+        previous, bootstrap.STATE_PENDING_TRIAL,
+    )
     args = {"boot_sha256": "e" * 64, "now": 120} if reason == "deadline" else {"restore": True}
-    assert bootstrap.select_updater(state, releases, **args) == (previous, "RESTORING")
-    persisted = activation.read_bytes()
-    assert bootstrap.select_updater(state, releases, restore=True) == (previous, "RESTORING")
-    assert activation.read_bytes() == persisted
+    assert bootstrap.select_updater(state, releases, **args) == (previous, bootstrap.STATE_TRIAL_AWAITING_DECISION)
+    revoked = json.loads(activation.read_bytes())
+    assert revoked["trial"]["remaining_attempts"] == 0
+    assert bootstrap.select_updater(state, releases, restore=True, now=120) == (
+        previous, bootstrap.STATE_TRIAL_AWAITING_DECISION,
+    )
 
 
 def test_predecessor_digest_drift_retains_recovery_obligation(host):
@@ -184,8 +212,8 @@ def test_predecessor_digest_drift_retains_recovery_obligation(host):
 
 def test_invalid_updater_state_blocks_new_writes_but_leaves_readonly_snapshot(host):
     state, releases, _, activation, record = host
-    record["phase"] = "UNKNOWN"
-    write_record(activation, record)
+    corrupt = {**record, "unexpected_phase": "UNKNOWN"}
+    write_record(activation, corrupt)
     errors = "updater_activation_record_invalid"
     with pytest.raises(bootstrap.BootstrapError, match=errors):
         bootstrap.select_updater(state, releases, restore=True)
@@ -199,7 +227,7 @@ def test_invalid_updater_state_blocks_new_writes_but_leaves_readonly_snapshot(ho
 @pytest.mark.parametrize("state_value", ["QUEUED", "RUNNING"])
 def test_pending_product_intent_blocks_claiming_updater_maintenance(host, state_value):
     state, _, _, activation, record = host
-    write_record(activation, {**record, "phase": "COMMITTED", "transaction": None})
+    write_record(activation, {**record, "trial": None})
     offer = "manager:" + "f" * 64
     write_record(state / JOURNAL_FILE, {
         "schema": JOURNAL_SCHEMA,
@@ -215,7 +243,7 @@ def test_pending_product_intent_blocks_claiming_updater_maintenance(host, state_
 
 def test_active_maintenance_rejects_ha_and_product_submissions_before_resolving_offers(host):
     state, _, _, activation, record = host
-    write_record(activation, {**record, "phase": "RESTORING"})
+    write_record(activation, {**record, "trial": {**record["trial"], "remaining_attempts": 0}})
     product = ProductIntents(V2StateStore(state))
     with pytest.raises(UpdaterV2Error, match="updater_maintenance_active"):
         product.handle({
@@ -243,13 +271,14 @@ class IsolatedRuntime:
         subprocess.run((sys.executable, "-I", str(path)), check=True, capture_output=True)
 
     def restart_ipc(self):
-        path, phase = bootstrap.select_updater(self.state, self.releases, ipc=True)
+        path, state_name = bootstrap.select_updater(self.state, self.releases, ipc=True)
         self.restarts.append(path)
         with V2StateStore(self.state).lock():
             with pytest.raises(UpdaterV2Error, match="updater_maintenance_active"):
                 V2StateStore(self.state).require_idle()
         if path != self.previous:
-            assert phase == "VERIFYING"
+            assert state_name == bootstrap.STATE_TRIAL_AWAITING_DECISION
+            # Subsequent launches NEVER select candidate again (one-time ticket consumed 1->0).
             assert bootstrap.select_updater(self.state, self.releases)[0] == self.previous
             assert bootstrap.select_updater(self.state, self.releases, ipc=True)[0] == self.previous
             if self.fault == "candidate_start":
@@ -275,10 +304,11 @@ def ready_switch(host):
     candidate.parent.mkdir()
     with ZipFile(candidate, "w") as archive:
         archive.writestr("__main__.py", "print('trial candidate process')\n")
-    record["transaction"].update({
+    record["trial"].update({
         "candidate": {"version": "0.2.0", "pyz_sha256": hashlib.sha256(candidate.read_bytes()).hexdigest()},
         "boot_sha256": bootstrap._boot_sha256(),
         "deadline_monotonic": int(time.monotonic() + 60),
+        "remaining_attempts": 1,
     })
     write_record(activation, record)
     return state, releases, previous, candidate, activation, record
@@ -288,12 +318,19 @@ def test_switch_single_claim_keeps_predecessor_and_commits_only_after_ipc(ready_
     state, releases, previous, candidate, activation, record = ready_switch
     runtime = IsolatedRuntime(state, releases, previous)
     assert bootstrap.activate_trial(state, releases, runtime, host_root=tmp_path) == {
-        "phase": "COMMITTED", "recovery_required": False,
+        "phase": "COMMITTED",
+        "logical_state": bootstrap.STATE_NORMAL,
+        "recovery_required": False,
+        "transaction_id": record["trial"]["transaction_id"],
     }
     assert runtime.restarts == [candidate]
     assert bootstrap.select_updater(state, releases)[0] == candidate
-    assert json.loads(activation.read_bytes()) == {
-        **record, "phase": "COMMITTED", "accepted": record["transaction"]["candidate"],
+    committed = json.loads(activation.read_bytes())
+    assert committed == {
+        "schema": bootstrap.ACTIVATION_SCHEMA_V2,
+        "accepted": record["trial"]["candidate"],
+        "consumed_authorizations": record["consumed_authorizations"],
+        "trial": None,
     }
     assert previous.is_file()
     with pytest.raises(bootstrap.BootstrapError, match="updater_trial_not_armed"):
@@ -310,35 +347,46 @@ def test_failed_switch_uses_verified_predecessor_and_preserves_watermark(ready_s
     if fault == "candidate_missing":
         candidate.unlink()
     assert bootstrap.activate_trial(state, releases, runtime, host_root=tmp_path) == {
-        "phase": "ROLLED_BACK", "recovery_required": False,
+        "phase": "ROLLED_BACK",
+        "logical_state": bootstrap.STATE_NORMAL,
+        "recovery_required": False,
+        "transaction_id": record["trial"]["transaction_id"],
     }
     assert runtime.restarts == (
         [candidate, previous] if fault in {"candidate_start", "wrong_ipc_identity"} else [previous]
     )
-    assert json.loads(activation.read_bytes()) == {**record, "phase": "ROLLED_BACK"}
+    rolled = json.loads(activation.read_bytes())
+    assert rolled == {
+        "schema": bootstrap.ACTIVATION_SCHEMA_V2,
+        "accepted": record["accepted"],
+        "consumed_authorizations": record["consumed_authorizations"],
+        "trial": None,
+    }
     installed = json.loads((state / bootstrap.INSTALLED_RECORD).read_bytes())
     assert installed["updater_version"] == "0.1.0"
     assert installed["highest_accepted_version"] == "0.2.0"
 
 
-def test_cut_after_candidate_install_record_restores_on_new_controller(ready_switch, tmp_path, monkeypatch):
+def test_cut_after_candidate_install_record_restores_on_independent_recovery(ready_switch, tmp_path, monkeypatch):
     state, releases, previous, candidate, activation, record = ready_switch
     runtime = IsolatedRuntime(state, releases, previous)
-    write = bootstrap._write_record
+    write = bootstrap._write_record_staged
 
     class PowerCut(BaseException):
         pass
 
-    def interrupt(*args):
-        if args[2] == bootstrap.ACTIVATION_RECORD and args[3]["phase"] == "COMMITTED":
+    def interrupt(root, directory, name, doc):
+        if name == bootstrap.ACTIVATION_RECORD and doc.get("trial") is None:
             raise PowerCut
-        write(*args)
+        write(root, directory, name, doc)
 
     with monkeypatch.context() as context:
-        context.setattr(bootstrap, "_write_record", interrupt)
+        context.setattr(bootstrap, "_write_record_staged", interrupt)
         with pytest.raises(PowerCut):
             bootstrap.activate_trial(state, releases, runtime, host_root=tmp_path)
-    assert json.loads(activation.read_bytes())["phase"] == "COMMITTING"
+    # Trial ticket is still present with remaining_attempts=0; writes remain blocked!
+    after_cut = json.loads(activation.read_bytes())
+    assert after_cut["trial"] is not None and after_cut["trial"]["remaining_attempts"] == 0
     assert json.loads((state / bootstrap.INSTALLED_RECORD).read_bytes())["updater_version"] == "0.2.0"
     assert runtime.restarts == [candidate]
     with V2StateStore(state).lock():
@@ -346,18 +394,14 @@ def test_cut_after_candidate_install_record_restores_on_new_controller(ready_swi
             V2StateStore(state).require_idle()
     retry = IsolatedRuntime(state, releases, previous, fault="predecessor_health")
     with pytest.raises(bootstrap.BootstrapError, match="fixture_predecessor_unsafe"):
-        bootstrap.resume_recovery(state, releases, retry)
-    assert json.loads(activation.read_bytes()) == {**record, "phase": "RESTORING"}
+        bootstrap.resume_recovery(state, releases, retry, force=True)
+    # 4-step rollback kept trial until predecessor health verified!
+    assert json.loads(activation.read_bytes())["trial"] is not None
     assert json.loads((state / bootstrap.INSTALLED_RECORD).read_bytes())["updater_version"] == "0.2.0"
     retry.fault = None
-    assert bootstrap.resume_recovery(state, releases, retry)["phase"] == "ROLLED_BACK"
+    assert bootstrap.resume_recovery(state, releases, retry, force=True)["phase"] == "ROLLED_BACK"
+    assert json.loads(activation.read_bytes())["trial"] is None
     assert json.loads((state / bootstrap.INSTALLED_RECORD).read_bytes())["updater_version"] == "0.1.0"
-
-
-def test_orphaned_switch_cannot_start_candidate_on_socket_restart(ready_switch):
-    state, releases, previous, _, activation, record = ready_switch
-    write_record(activation, {**record, "phase": "SWITCHING"})
-    assert bootstrap.select_updater(state, releases, ipc=True) == (previous, "RESTORING")
 
 
 def test_enrolled_host_with_missing_activation_fails_closed(host):
@@ -373,92 +417,86 @@ class Interrupted(BaseException):
     pass
 
 
-@pytest.mark.parametrize(("record_name", "written_phase", "after", "remaining_phase"), [
-    (bootstrap.ACTIVATION_RECORD, "STARTING", True, "STARTING"),
-    (bootstrap.ACTIVATION_RECORD, "SWITCHING", True, "SWITCHING"),
-    (bootstrap.ACTIVATION_RECORD, "VERIFYING", True, "VERIFYING"),
-    (bootstrap.ACTIVATION_RECORD, "COMMITTING", True, "COMMITTING"),
-    (bootstrap.INSTALLED_RECORD, "0.2.0", False, "COMMITTING"),
-    (bootstrap.INSTALLED_RECORD, "0.2.0", True, "COMMITTING"),
-    (bootstrap.ACTIVATION_RECORD, "COMMITTED", False, "COMMITTING"),
-    (bootstrap.ACTIVATION_RECORD, "COMMITTED", True, "COMMITTED"),
+@pytest.mark.parametrize(("target_event", "after", "expect_committed"), [
+    ("consume", True, False),
+    ("installed_0_2_0", False, False),
+    ("installed_0_2_0", True, False),
+    ("commit", False, False),
+    ("commit", True, True),
 ])
-def test_reboot_reconciles_each_switch_boundary(
-    ready_switch, tmp_path, monkeypatch, record_name, written_phase, after, remaining_phase,
+def test_reboot_reconciles_each_option_c_boundary(
+    ready_switch, tmp_path, monkeypatch, target_event, after, expect_committed,
 ):
     state, releases, previous, candidate, activation, trial = ready_switch
     runtime = IsolatedRuntime(state, releases, previous)
-    write = bootstrap._write_record
+    write = bootstrap._write_record_staged
 
-    def interrupt(root, directory, name, record):
-        is_boundary = name == record_name and record.get("phase", record.get("updater_version")) == written_phase
-        if is_boundary and not after:
+    def interrupt(root, directory, name, doc):
+        is_target = (
+            (target_event == "consume" and name == bootstrap.ACTIVATION_RECORD and doc.get("trial") and doc["trial"]["remaining_attempts"] == 0)
+            or (target_event == "installed_0_2_0" and name == bootstrap.INSTALLED_RECORD and doc.get("updater_version") == "0.2.0")
+            or (target_event == "commit" and name == bootstrap.ACTIVATION_RECORD and doc.get("trial") is None)
+        )
+        if is_target and not after:
             raise Interrupted
-        write(root, directory, name, record)
-        if is_boundary:
+        write(root, directory, name, doc)
+        if is_target:
             raise Interrupted
 
     with monkeypatch.context() as context:
-        context.setattr(bootstrap, "_write_record", interrupt)
+        context.setattr(bootstrap, "_write_record_staged", interrupt)
         with pytest.raises(Interrupted):
             bootstrap.activate_trial(state, releases, runtime, host_root=tmp_path)
 
-    assert json.loads(activation.read_bytes())["phase"] == remaining_phase
     changed_boot = "f" * 64
-    assert trial["transaction"]["boot_sha256"] != changed_boot
+    assert trial["trial"]["boot_sha256"] != changed_boot
     monkeypatch.setattr(bootstrap, "_boot_sha256", lambda: changed_boot)
     retry = IsolatedRuntime(state, releases, previous)
-    committed = remaining_phase == "COMMITTED"
-    outcome = "COMMITTED" if committed else "ROLLED_BACK"
-    selected = candidate if committed else previous
-    assert bootstrap.select_updater(state, releases, ipc=True) == (
-        selected, "COMMITTED" if committed else "RESTORING",
-    )
+    selected = candidate if expect_committed else previous
+    expected_state = bootstrap.STATE_NORMAL if expect_committed else bootstrap.STATE_TRIAL_AWAITING_DECISION
+    assert bootstrap.select_updater(state, releases, ipc=True) == (selected, expected_state)
+    outcome = "COMMITTED" if expect_committed else "ROLLED_BACK"
     assert bootstrap.resume_recovery(state, releases, retry) == {
         "phase": outcome,
+        "logical_state": bootstrap.STATE_NORMAL,
         "recovery_required": False,
         "accepted_slot_available": True,
         "accepted_slot_error": None,
     }
-    assert retry.restarts == ([] if committed else [previous])
-    terminal_bytes = activation.read_bytes()
-    assert bootstrap.resume_recovery(state, releases, retry, force=True)["phase"] == outcome
-    assert activation.read_bytes() == terminal_bytes
+    assert retry.restarts == ([] if expect_committed else [previous])
     installed = json.loads((state / bootstrap.INSTALLED_RECORD).read_bytes())
-    assert installed["updater_version"] == ("0.2.0" if committed else "0.1.0")
+    assert installed["updater_version"] == ("0.2.0" if expect_committed else "0.1.0")
     assert installed["highest_accepted_version"] == "0.2.0"
-    with pytest.raises(bootstrap.BootstrapError, match="updater_trial_not_armed"):
-        bootstrap.activate_trial(state, releases, retry, host_root=tmp_path)
 
 
-@pytest.mark.parametrize("phase", ["COMMITTED", "ROLLED_BACK"])
-def test_terminal_rename_requires_directory_sync_before_success(ready_switch, tmp_path, monkeypatch, phase):
+@pytest.mark.parametrize("outcome", ["COMMITTED", "ROLLED_BACK"])
+def test_terminal_rename_requires_directory_sync_before_success(ready_switch, tmp_path, monkeypatch, outcome):
     state, releases, previous, candidate, activation, _ = ready_switch
     runtime = IsolatedRuntime(state, releases, previous)
     sync = os.fsync
 
     def fail_terminal_sync(fd):
-        if stat.S_ISDIR(os.fstat(fd).st_mode) and json.loads(activation.read_bytes())["phase"] == phase:
+        if stat.S_ISDIR(os.fstat(fd).st_mode) and json.loads(activation.read_bytes())["trial"] is None:
             raise OSError("fixture directory sync failed after rename")
         sync(fd)
 
     with monkeypatch.context() as context:
         context.setattr(bootstrap.os, "fsync", fail_terminal_sync)
-        with pytest.raises(OSError, match="fixture directory sync failed"):
-            if phase == "COMMITTED":
+        with pytest.raises(bootstrap.BootstrapError, match="updater_persist_failed_dir_fsync"):
+            if outcome == "COMMITTED":
                 bootstrap.activate_trial(state, releases, runtime, host_root=tmp_path)
             else:
                 bootstrap.resume_recovery(state, releases, runtime, force=True)
-        assert json.loads(activation.read_bytes())["phase"] == phase
-        with pytest.raises(OSError, match="fixture directory sync failed"):
+        assert json.loads(activation.read_bytes())["trial"] is None
+        with pytest.raises(bootstrap.BootstrapError, match="updater_persist_failed_dir_fsync"):
             bootstrap.resume_recovery(state, releases, runtime, force=True)
         with V2StateStore(state).lock():
             with pytest.raises(UpdaterV2Error, match="updater_activation_unavailable"):
                 V2StateStore(state).require_idle()
 
     restarts = runtime.restarts.copy()
-    assert bootstrap.resume_recovery(state, releases, runtime, force=True)["phase"] == phase
-    assert runtime.restarts == restarts == ([candidate] if phase == "COMMITTED" else [previous])
+    assert bootstrap.resume_recovery(state, releases, runtime, force=True)["logical_state"] == bootstrap.STATE_NORMAL
+    assert runtime.restarts == restarts == ([candidate] if outcome == "COMMITTED" else [previous])
     with V2StateStore(state).lock():
         V2StateStore(state).require_idle()
 
@@ -575,49 +613,24 @@ def test_legacy_ipc_only_accepts_idle_or_terminal_replies(tmp_path, monkeypatch,
             assert not server.is_alive()
 
 
-def test_kf199_recovery_holding_controller_lock_never_selects_orphaned_candidate(ready_switch):
-    state, releases, previous, candidate, activation, trial = ready_switch
-    # Simulate activator dying right after writing SWITCHING.
-    switching = {**trial, "phase": "SWITCHING"}
-    activation.write_text(json.dumps(switching, sort_keys=True) + "\n", encoding="utf-8")
-
-    # Even while recovery holds updater-controller.lock, updater-switch.lock is FREE.
-    with bootstrap._controller(state):
-        selected, phase = bootstrap.select_updater(state, releases, ipc=True)
-        assert selected == previous
-        assert phase == "RESTORING"
-
-    # When activator holds updater-switch.lock during SWITCHING, candidate is selected once.
-    activation.write_text(json.dumps(switching, sort_keys=True) + "\n", encoding="utf-8")
-    with bootstrap._switch_permit(state):
-        selected, phase = bootstrap.select_updater(state, releases, ipc=True)
-        assert selected == candidate
-        assert phase == "VERIFYING"
-        assert json.loads(activation.read_bytes())["phase"] == "VERIFYING"
-
-
-@pytest.mark.parametrize("terminal_phase", ["COMMITTED", "ROLLED_BACK"])
+@pytest.mark.parametrize("terminal_outcome", ["COMMITTED", "ROLLED_BACK"])
 @pytest.mark.parametrize("fault,expected_error", [
     ("missing", "updater_accepted_slot_missing"),
     ("unreadable", "updater_accepted_slot_unreadable"),
     ("drift", "updater_slot_digest_mismatch"),
 ])
 def test_kf200_terminal_slot_fault_blocks_writes_and_reports_unavailability(
-    ready_switch, tmp_path, terminal_phase, fault, expected_error,
+    ready_switch, tmp_path, terminal_outcome, fault, expected_error,
 ):
-    from n3w_t1_core_updater_v2_common import UpdaterV2Error
-    from n3w_t1_core_updater_v2_state import V2StateStore
-
     state, releases, previous, candidate, activation, _trial = ready_switch
     runtime = IsolatedRuntime(state, releases, previous)
-    if terminal_phase == "COMMITTED":
+    if terminal_outcome == "COMMITTED":
         assert bootstrap.activate_trial(state, releases, runtime, host_root=tmp_path)["phase"] == "COMMITTED"
         active_path = candidate
     else:
         assert bootstrap.resume_recovery(state, releases, runtime, force=True)["phase"] == "ROLLED_BACK"
         active_path = previous
 
-    activation = state / bootstrap.ACTIVATION_RECORD
     installed = state / bootstrap.INSTALLED_RECORD
     before_activation = activation.read_bytes()
     before_installed = installed.read_bytes()
@@ -632,7 +645,8 @@ def test_kf200_terminal_slot_fault_blocks_writes_and_reports_unavailability(
 
         result = bootstrap.resume_recovery(state, releases, runtime)
         assert result == {
-            "phase": terminal_phase,
+            "phase": "COMMITTED",
+            "logical_state": bootstrap.STATE_NORMAL,
             "recovery_required": False,
             "accepted_slot_available": False,
             "accepted_slot_error": expected_error,

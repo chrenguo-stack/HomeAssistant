@@ -362,11 +362,9 @@ def enrolled_host(offer, tmp_path):
     previous = releases / "0.1.0" / deploy.ARCHIVE
     previous.parent.mkdir(parents=True)
     previous.write_bytes(offer.installed.read_bytes())
-    put(offer.state / bootstrap.ACTIVATION_RECORD, {
-        "schema": bootstrap.ACTIVATION_SCHEMA, "phase": "COMMITTED",
-        "accepted": {"version": "0.1.0", "pyz_sha256": offer.installed_record["updater_pyz_sha256"]},
-        "transaction": None,
-    })
+    put(offer.state / bootstrap.ACTIVATION_RECORD, bootstrap.new_idle_activation_record(
+        bootstrap.Slot("0.1.0", offer.installed_record["updater_pyz_sha256"]),
+    ))
     base = tmp_path / "bootstrap"
     deploy.build_updater_bootstrap(ROOT, offer.document["source_head"], base)
     put(offer.state / "updater-bootstrap.json", json.loads((base / deploy.MANIFEST).read_bytes()))
@@ -432,20 +430,29 @@ def test_arming_persists_watermark_before_trial_and_only_stages_pyz(offer, enrol
     host, releases, previous = enrolled_host
     launcher = host / deploy.DESTINATIONS[deploy.ARCHIVE]
     before = launcher.read_bytes()
-    assert arm(offer, enrolled_host) == {"status": "TRIAL_ARMED", "updater_version": "0.2.0"}
+    armed = arm(offer, enrolled_host)
+    assert armed["status"] == "TRIAL_ARMED" and armed["updater_version"] == "0.2.0"
     assert launcher.read_bytes() == before
     assert (releases / "0.2.0" / deploy.ARCHIVE).read_bytes() == offer.members[deploy.ARCHIVE]
-    assert json.loads((offer.state / bootstrap.ACTIVATION_RECORD).read_bytes())["phase"] == "TRIAL"
+    activation = json.loads((offer.state / bootstrap.ACTIVATION_RECORD).read_bytes())
+    assert bootstrap.derive_logical_state(activation) == bootstrap.STATE_PENDING_TRIAL
+    assert activation["trial"]["remaining_attempts"] == 1
     assert json.loads((offer.state / bootstrap.INSTALLED_RECORD).read_bytes()) == {
         **offer.installed_record, "highest_accepted_version": "0.2.0",
     }
     assert bootstrap.check_trial_slot(offer.state, releases) == {
-        "phase": "TRIAL", "updater_version": "0.2.0", "updater_pyz_sha256": offer.document["updater_pyz_sha256"],
+        "logical_state": bootstrap.STATE_PENDING_TRIAL,
+        "transaction_id": armed["transaction_id"],
+        "updater_version": "0.2.0",
+        "updater_pyz_sha256": offer.document["updater_pyz_sha256"],
+        "remaining_attempts": 1,
     }
     put(offer.state / bootstrap.INSTALLED_RECORD, offer.installed_record)
     with pytest.raises(bootstrap.BootstrapError, match="updater_trial_watermark_not_durable"):
         bootstrap.check_trial_slot(offer.state, releases)
-    assert bootstrap.select_updater(offer.state, releases, restore=True) == (previous, "RESTORING")
+    assert bootstrap.select_updater(offer.state, releases, restore=True) == (
+        previous, bootstrap.STATE_TRIAL_AWAITING_DECISION,
+    )
     with pytest.raises(UpdaterV2Error, match="updater_release_replay_or_downgrade"):
         verify(offer)
 
@@ -473,35 +480,37 @@ def test_arming_rejects_unbound_host_facts_before_staging(offer, enrolled_host, 
     with pytest.raises(UpdaterV2Error, match=reason):
         arm(offer, enrolled_host)
     assert not (releases / "0.2.0").exists()
-    assert json.loads((offer.state / bootstrap.ACTIVATION_RECORD).read_bytes())["phase"] == "COMMITTED"
+    assert bootstrap.derive_logical_state(
+        json.loads((offer.state / bootstrap.ACTIVATION_RECORD).read_bytes())
+    ) == bootstrap.STATE_NORMAL
 
 
 @pytest.mark.parametrize("cut", ["before_watermark", "before_trial"])
-def test_partial_arming_reconciles_watermark_on_restart(offer, enrolled_host, monkeypatch, cut):
+def test_partial_arming_preserves_watermark_and_never_exposes_partial_trial(offer, enrolled_host, monkeypatch, cut):
     import n3w_t1_core_updater_bootstrap as bootstrap
 
     _, releases, previous = enrolled_host
-    write_record = bootstrap._write_record
+    write_record = bootstrap._write_record_staged
 
     def interrupted_write(root, directory, name, record):
         if (cut == "before_watermark" and name == bootstrap.INSTALLED_RECORD) or (
-            cut == "before_trial" and name == bootstrap.ACTIVATION_RECORD and record["phase"] == "TRIAL"
+            cut == "before_trial" and name == bootstrap.ACTIVATION_RECORD and record.get("trial") is not None
         ):
             raise OSError("injected interrupted write")
         write_record(root, directory, name, record)
 
     with monkeypatch.context() as patch:
-        patch.setattr(bootstrap, "_write_record", interrupted_write)
+        patch.setattr(bootstrap, "_write_record_staged", interrupted_write)
         with pytest.raises(OSError, match="injected interrupted write"):
             arm(offer, enrolled_host)
-    assert json.loads((offer.state / bootstrap.ACTIVATION_RECORD).read_bytes())["phase"] == "ARMING"
-    with pytest.raises(bootstrap.BootstrapError, match="updater_maintenance_active"):
-        bootstrap.require_updater_idle(offer.state)
+    activation = json.loads((offer.state / bootstrap.ACTIVATION_RECORD).read_bytes())
+    assert activation["trial"] is None
     with pytest.raises(bootstrap.BootstrapError, match="updater_trial_not_armed"):
         bootstrap.check_trial_slot(offer.state, releases)
-    assert bootstrap.select_updater(offer.state, releases) == (previous, "RESTORING")
+    assert bootstrap.select_updater(offer.state, releases, ipc=True) == (previous, bootstrap.STATE_NORMAL)
     installed = json.loads((offer.state / bootstrap.INSTALLED_RECORD).read_bytes())
-    assert installed == {**offer.installed_record, "highest_accepted_version": "0.2.0"}
+    expected_water = "0.1.0" if cut == "before_watermark" else "0.2.0"
+    assert installed == {**offer.installed_record, "highest_accepted_version": expected_water}
 
 
 def test_visible_slot_must_be_synced_on_retry_before_claiming_authority(offer, enrolled_host, monkeypatch):
