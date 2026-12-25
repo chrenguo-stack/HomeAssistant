@@ -37,9 +37,9 @@ def test_stage2_firmware_config_and_rollback_contracts() -> None:
     assert "set_ota_public_key_hex" in init_py
     assert "set_ota_channel_base_url" in init_py
 
-    assert 'project_version: "F1.0-RC2-N3W-TARGET-0.3"' in target_yml
-    assert 'n3w_hardware_model: "greenhouse-wifi-c6"' in target_yml
-    assert 'n3w_fw_build_seq: "3"' in target_yml
+    assert 'project_version: "4.1.1"' in target_yml
+    assert 'n3w_hardware_model: "greenhouse-wifi-c6-v411"' in target_yml
+    assert 'n3w_fw_build_seq: "4"' in target_yml
     assert 'node_ota_channel_url: "https://ota.hahub.top/node"' in target_yml
     assert 'battery_low_threshold: "-1.00"' in target_yml
 

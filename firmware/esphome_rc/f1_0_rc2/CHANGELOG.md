@@ -5,6 +5,30 @@
 
 ---
 
+## `4.1.1`（2026-12-25，`fw_build_seq = 4`，`hardware_model = greenhouse-wifi-c6-v411`）
+
+依据 `Multi_V2026_V4.1.1架构设计方案说明文档.md` 适配新主板硬件，与旧板（`greenhouse-wifi-c6`，GPIO2/3 接 LCD）固件**不得混用**：
+
+1. **V4.1.1 主板全量 GPIO 迁移与板型隔离**（`greenhouse_c6_node.yml`、`f1_0_rc2.yml`、`packages/*.yml`）
+   - `I²C`：`SDA = GPIO6`、`SCL = GPIO7`（SHT30 / GY-30 / PCA9306→SCD30）。
+   - `LCD12864 (ST7920)`：`CS = GPIO4`（高有效、空闲低、外部 10 kΩ 下拉，启动 `priority: 1100` 先置低再初始化 SPI）、`MOSI (SID) = GPIO16`、`CLK (SCLK) = GPIO17`。
+   - `RS-485`：`485_PWR_CTR (/SHDN + 5V EN) = GPIO20`、`TX (DI) = GPIO21`、`RX (RO) = GPIO23`；`logger` 固定 `USB_SERIAL_JTAG` 关闭 UART0 日志。
+   - `状态灯`：`LED1_CTR = GPIO22`。
+   - 保持 `GPIO0`（`2116_ST`）、`GPIO1`（`ADC1_CH1` 电池电压）不变；预留 LoRa 引脚（`GPIO5/10/11/18/19`）与 `GPIO15` 不占用。
+   - OTA 硬件型号更新为 `greenhouse-wifi-c6-v411`、`fw_build_seq = 4`，从机制上禁止新旧板跨刷。
+2. **电池分压系数更新**（`f1_0_rc2.yml`、`greenhouse_c6_node.yml`）
+   - 按 `R26/R29 = 330 kΩ / 120 kΩ` 将 `battery_divider_ratio` 由 `2.0` 更新为 `3.75`（`Vbat = Vadc × 3.75`，4.20 V 对应 1.12 V）。
+   - 保留 `battery_low_threshold: "-1.00"` 方便新 PCB 裸板/USB 调试（量产前需移除以恢复 `3.00 V`）。
+3. **太阳能独立电池 NTC 测温与 `GPIO3` 禁充保护**（`solar_charge_guard.h`、`packages/sensors.yml`、`packages/core.yml`、`low_battery_sleep.h`）
+   - `GPIO2 (ADC1_CH2)` 采集 `100 kΩ ±1%` 上拉 + `100 kΩ @ 25 ℃ (B4100)` NTC 分压，按 `Rntc = 100 kΩ × Vadc / (3.300 − Vadc)` 换算温度并暴露 `Battery Temperature` / `Solar Charge Inhibited` 实体。
+   - 上电默认先请求禁充（`GPIO3 = HIGH`，驱动 `Q_TEMP` 钳位 CN3791 MPPT）；仅当校准后测温有效且进入 `6～37 ℃` 窗口才释放（`GPIO3 = LOW`）。
+   - 运行期执行 `≥40 ℃` 停 / `≤37 ℃` 恢复、`≤3 ℃` 停 / `≥6 ℃` 恢复迟滞；开路、短路、饱和或无效读数立即 fail-closed 禁充。
+   - 深睡前锁定 `GPIO3` 输出（`gpio_hold_en`），允许充电时将深睡定时复测上限收敛至 `60 s`；定时唤醒后先恢复输出锁存再 `gpio_hold_dis`（零毛刺）并立即复测 `GPIO2` NTC。
+4. **RS-485 3V3 收发器与 `/SHDN` 轮询时序**（`soil_uart_guard.h`、`packages/control.yml`）
+   - 适配 `COS13487EESA` 改由 3V3 供电且 `/SHDN` 接 `GPIO20`：轮询前先配置 UART 并保持 `GPIO21` 空闲高 → 拉高 `GPIO20` 等待电源与探头就绪 → 发送 Modbus 请求 → 传输结束 `flush` 后拉低 `GPIO20`。
+
+---
+
 ## `F1.0-RC2-N3W-TARGET-0.3`（2026-12-09，`fw_build_seq = 3`）
 
 ### 节点 OTA V1（阶段 2：ESP32-C6 节点端签名 OTA 引擎）

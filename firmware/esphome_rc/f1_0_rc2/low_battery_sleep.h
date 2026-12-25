@@ -16,6 +16,7 @@
 #include "esphome/core/log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "solar_charge_guard.h"
 
 namespace greenhouse {
 
@@ -27,6 +28,11 @@ inline constexpr uint32_t LOW_BATTERY_SLEEP_MAGIC = 0x4C424154U;  // "LBAT"
 
 // Persists across ESP32-C6 Deep Sleep; reset to 0 on cold power-on.
 inline RTC_DATA_ATTR uint32_t g_low_battery_sleep_magic = 0U;
+
+inline bool is_low_battery_timer_wakeup() {
+  return g_low_battery_sleep_magic == LOW_BATTERY_SLEEP_MAGIC &&
+         esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER;
+}
 
 inline void stop_scd30_continuous_measurement(esphome::i2c::I2CBus *i2c_bus) {
   if (i2c_bus == nullptr) {
@@ -141,8 +147,9 @@ inline bool read_battery_voltage_early(float divider_ratio, float calibration_fa
 }
 
 // Called very early during boot (before Wi-Fi / sensor polling starts) so a
-// timer wakeup from low-battery deep sleep checks GPIO0/GPIO1 in < 50 ms and
-// goes straight back to sleep if the battery has not yet recovered.
+// timer wakeup from low-battery deep sleep checks GPIO0/GPIO1/GPIO2 in < 50 ms,
+// updates GPIO3 (SOLAR_INHIBIT) with pad hold, and goes straight back to sleep
+// if the battery has not yet recovered.
 inline void handle_low_battery_deep_sleep_wakeup(float divider_ratio,
                                                  float calibration_factor,
                                                  float recovery_threshold_v,
@@ -163,6 +170,24 @@ inline void handle_low_battery_deep_sleep_wakeup(float divider_ratio,
     g_low_battery_sleep_magic = 0U;
     return;
   }
+
+  // Re-evaluate battery NTC temperature on GPIO2 (ADC1_CH2) and update GPIO3
+  // (SOLAR_INHIBIT) before deciding whether to wake or return to deep sleep.
+  float ntc_v = 0.0f;
+  SolarNtcMeasurement ntc_m{};
+  if (read_solar_ntc_voltage_early(&ntc_v)) {
+    solar_charge_guard().evaluate_voltage(
+        ntc_v,
+        kSolarNtcDefaultVrefV,
+        kSolarNtcDefaultPullupOhm,
+        kSolarNtcDefaultR25Ohm,
+        kSolarNtcDefaultBetaK,
+        &ntc_m);
+  } else {
+    solar_charge_guard().reset_inhibited(SolarChargeReason::FAULT_INVALID);
+  }
+  const bool solar_inhibit = solar_charge_guard().inhibited();
+  apply_solar_inhibit_gpio(solar_inhibit);
 
   gpio_config_t io_conf = {};
   io_conf.pin_bit_mask = 1ULL << static_cast<uint32_t>(MAIN_POWER_WAKE_PIN);
@@ -186,10 +211,19 @@ inline void handle_low_battery_deep_sleep_wakeup(float divider_ratio,
     return;
   }
 
+  const uint32_t next_sleep_s =
+      SolarChargeGuard::recommended_sleep_recheck_s(solar_inhibit, sleep_duration_s);
   ESP_LOGW(LOW_BATTERY_SLEEP_TAG,
-           "Battery still below recovery threshold (%.2f V < %.2f V); returning to deep sleep (%us)",
-           vbat, recovery_threshold_v, static_cast<unsigned>(sleep_duration_s));
-  arm_wakeup_and_deep_sleep(sleep_duration_s);
+           "Battery still below recovery threshold (%.2f V < %.2f V); solar=%s (reason=%s, temp=%.1fC); "
+           "returning to deep sleep (%us)",
+           vbat,
+           recovery_threshold_v,
+           solar_inhibit ? "INHIBITED" : "ALLOWED",
+           solar_charge_reason_name(solar_charge_guard().reason()),
+           ntc_m.valid ? ntc_m.temp_c : -999.0f,
+           static_cast<unsigned>(next_sleep_s));
+  hold_solar_inhibit_for_deep_sleep(solar_inhibit);
+  arm_wakeup_and_deep_sleep(next_sleep_s);
 }
 
 inline bool enter_low_battery_deep_sleep(esphome::i2c::I2CBus *i2c_bus,
@@ -212,11 +246,21 @@ inline bool enter_low_battery_deep_sleep(esphome::i2c::I2CBus *i2c_bus,
     esp_restart();
   }
 
+  // V4.1.1 Section 4.1: only allow solar charging during sleep when a valid NTC
+  // sample permits it, hold GPIO3 output across deep sleep, and bound the wakeup
+  // interval so NTC temperature is periodically re-checked.
+  const bool solar_inhibit =
+      !(solar_charge_guard().has_valid_sample() && !solar_charge_guard().inhibited());
+  const uint32_t actual_sleep_s =
+      SolarChargeGuard::recommended_sleep_recheck_s(solar_inhibit, sleep_duration_s);
+
   g_low_battery_sleep_magic = LOW_BATTERY_SLEEP_MAGIC;
   ESP_LOGW(LOW_BATTERY_SLEEP_TAG,
-           "Entering low-battery deep sleep (%us timer + GPIO0 main-power wakeup)",
-           static_cast<unsigned>(sleep_duration_s));
-  arm_wakeup_and_deep_sleep(sleep_duration_s);
+           "Entering low-battery deep sleep (%us timer + GPIO0 wakeup; solar=%s)",
+           static_cast<unsigned>(actual_sleep_s),
+           solar_inhibit ? "INHIBITED" : "ALLOWED");
+  hold_solar_inhibit_for_deep_sleep(solar_inhibit);
+  arm_wakeup_and_deep_sleep(actual_sleep_s);
   return true;
 }
 

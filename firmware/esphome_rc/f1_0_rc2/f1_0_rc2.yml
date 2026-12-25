@@ -4,12 +4,12 @@ substitutions:
   soil_read_interval: 20min
   soil_warmup_time: 15s
   scd30_update_interval: 30s
-  battery_divider_ratio: "2.0"
+  battery_divider_ratio: "3.75"
   battery_calibration_factor: "1.000"
   battery_low_threshold: "3.00"
   battery_recovery_threshold: "3.50"
-  n3w_hardware_model: "greenhouse-wifi-c6"
-  n3w_fw_build_seq: "3"
+  n3w_hardware_model: "greenhouse-wifi-c6-v411"
+  n3w_fw_build_seq: "4"
   node_ota_public_key_hex: ""
   node_ota_channel_url: "https://ota.hahub.top/node"
 

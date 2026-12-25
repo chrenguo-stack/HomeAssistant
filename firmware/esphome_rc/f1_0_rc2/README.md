@@ -81,23 +81,27 @@ N0.2 已恢复 14.8 经过实板调整的产品界面，并在后续版本保持
 
 14.8 的显示旋转角为 `270°`。当前 PCB 安装方向要求在此基础上再调转 `180°`，因此配置使用 `rotation: 90`，逻辑画布仍为 `64×128`。页面每 4 秒切换并同步刷新一次。
 
-## 固定 GPIO
+## 固定 GPIO（Multi_V2026_V4.1.1 主板，版本号 `4.1.1`）
 
-| 功能 | ESP32-C6 芯片 GPIO | WROOM-1 模组标识 |
-|---|---:|---|
-| TPS2116.ST 主电源状态 | 0 | IO0 |
-| 电池 ADC | 1 | IO1 |
-| LCD SPI CLK | 2 | IO2 |
-| LCD SPI MOSI | 3 | IO3 |
-| 绿色状态 LED（高电平点亮） | 6 | IO6 |
-| RS485 土壤传感器电源 | 15 | IO15 |
-| LCD CS（反相） | 16 | TXD0 |
-| RS485 RX | 17 | RXD0 |
-| RS485 TX | 21 | IO21 |
-| I²C SDA | 22 | IO22 |
-| I²C SCL | 23 | IO23 |
+> 注意：旧板将 `GPIO2/3` 接到 LCD，`4.1.1` 固件对应 V4.1.1 新板（`hardware_model = greenhouse-wifi-c6-v411`），新旧板固件不得混用。
 
-LoRa 模块引脚在本版不启用。
+| 功能 | ESP32-C6 芯片 GPIO | WROOM-1 模组标识 | 说明 |
+|---|---:|---|---|
+| TPS2116.ST 主电源状态 (`2116_ST`) | 0 | IO0 | 高为 VIN1 选中 |
+| 电池电压 ADC (`ADC1_CH1`) | 1 | IO1 | R26/R29 = 330/120 kΩ，`Vbat = Vadc × 3.75` |
+| 太阳能电池测温 NTC (`BAT_NTC_ADC`) | 2 | IO2 | `ADC1_CH2`，100 kΩ 上拉 + 100 kΩ B4100 NTC |
+| 太阳能禁充 (`SOLAR_INHIBIT`) | 3 | IO3 | LP 输出，高=Q_TEMP 导通禁充，低=允许，深睡 pad hold |
+| LCD CS（高有效，空闲低） | 4 | IO4 | 10 kΩ 下拉至 GND，ESPHome `inverted: true` |
+| I²C SDA | 6 | IO6 | SHT30 / GY-30 / PCA9306→SCD30 |
+| I²C SCL | 7 | IO7 | SHT30 / GY-30 / PCA9306→SCD30 |
+| LCD SPI MOSI (SID) | 16 | TXD0 | 接 LCD12864.4 |
+| LCD SPI CLK (SCLK) | 17 | RXD0 | 接 LCD12864.5 |
+| RS485 电源与收发器使能 (`485_PWR_CTR`) | 20 | IO20 | 高使能 TPS63802-2 / SY6280 / COS13487 `/SHDN` |
+| RS485 TX (DI) | 21 | IO21 | 发送前保持空闲高 |
+| 状态 LED (`LED1_CTR`) | 22 | IO22 | 经 R41 驱动 LED1，主电常亮、电池熄灭 |
+| RS485 RX (RO) | 23 | IO23 | 经 R27 1 kΩ + R15 10 kΩ 上拉至 3V3 |
+
+LoRa 模组引脚（`GPIO5/10/11/18/19`）与 `GPIO15` 在本版 N3-W 固件中保持未占用。
 
 ## RS485 首次读取规则
 

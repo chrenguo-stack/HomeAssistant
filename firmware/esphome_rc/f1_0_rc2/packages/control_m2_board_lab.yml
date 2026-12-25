@@ -78,13 +78,12 @@ script:
 output:
   - platform: gpio
     pin:
-      number: GPIO15
-      ignore_strapping_warning: true
+      number: GPIO20
     id: sensor_pwr_out
 
   - platform: gpio
     pin:
-      number: GPIO6
+      number: GPIO22
       inverted: false
     id: status_led_out
 
