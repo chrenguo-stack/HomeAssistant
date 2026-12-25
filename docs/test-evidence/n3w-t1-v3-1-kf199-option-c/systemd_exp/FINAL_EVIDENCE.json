@@ -1,0 +1,267 @@
+{
+  "cases": [
+    {
+      "case": "SYS-F01_frozen_old_activator_killed_by_cgroup_no_tx2_interference",
+      "old_activate_unit_state": {
+        "ActiveState": "failed",
+        "Result": "signal"
+      },
+      "old_activator_alive_after_cgroup_cleanup": false,
+      "old_activator_pid": 39453,
+      "status": "PASS",
+      "tx2_committed_version": "1.2.0",
+      "tx2_ipc_pid": 39476
+    },
+    {
+      "blocked_error": "updater_service_switch_in_progress",
+      "case": "SYS-F02_inflight_restart_job_blocks_tx2_until_drained",
+      "issuance_after_drain_tx_id": "tx-f02-after-drain",
+      "observed_blocking_jobs": [
+        {
+          "job_id": "7094",
+          "state": "running",
+          "type": "restart",
+          "unit": "n3w-kf199-exp-ipc.service"
+        }
+      ],
+      "observed_ipc_state": {
+        "ActiveState": "deactivating",
+        "MainPID": "39495",
+        "SubState": "stop-sigterm"
+      },
+      "status": "PASS"
+    },
+    {
+      "abnormal_activator_rc": 1,
+      "abnormal_unit_state": {
+        "ActiveState": "failed",
+        "Result": "exit-code"
+      },
+      "case": "SYS-F03_immediate_new_tx_after_normal_and_abnormal_activator_exit",
+      "immediate_tx3_committed_version": "1.3.0",
+      "status": "PASS",
+      "tx3_ipc_pid": 39570
+    },
+    {
+      "case": "SYS-F04_activate_recovery_concurrency_and_wedged_activator_independence",
+      "concurrent_activate_rc": 1,
+      "concurrent_recovery_rc": 0,
+      "concurrent_settled_accepted": "1.0.0",
+      "maint_lock_held_by_wedged_activate": true,
+      "post_recovery_accepted": "1.0.0",
+      "recovery_elapsed_while_activate_wedged_s": 0.563,
+      "status": "PASS",
+      "wedged_activate_state_during_recovery": "activating"
+    },
+    {
+      "case": "SYS-F05_continuous_maintenance_lock_no_gap_no_self_deadlock",
+      "lock_trace": [
+        "acquire:maintenance_lock",
+        "systemd_check:start",
+        "systemd_check:ok",
+        "acquire:state_dir_lock",
+        "write_ticket:ok",
+        "release:state_dir_lock",
+        "release:maintenance_lock"
+      ],
+      "maint_lock_acquisitions": 1,
+      "racer_result": {
+        "elapsed_s": 0.244,
+        "error": "updater_trial_readonly_active",
+        "ok": false
+      },
+      "status": "PASS"
+    },
+    {
+      "case": "SYS-F06_systemd_query_error_timeout_malformed_fail_closed",
+      "fail_closed_errors": {
+        "list_jobs_malformed": "updater_systemd_query_malformed",
+        "list_jobs_rc1": "updater_systemd_query_failed",
+        "list_jobs_timeout": "updater_systemd_query_timeout",
+        "show_malformed": "updater_systemd_query_malformed"
+      },
+      "status": "PASS",
+      "trial_created_count": 0
+    },
+    {
+      "audit_state_dir_lock_entries": 1,
+      "audit_systemctl_calls_inside_state_dir_lock": 0,
+      "audit_total_systemctl_calls": 4,
+      "case": "SYS-F07_mainpid_listener_admission_and_zero_systemctl_in_state_dir_lock",
+      "official_mainpid_after_restart": 39744,
+      "official_mainpid_initial": 39735,
+      "official_write_accepted": true,
+      "rogue_after_stop_error": "updater_ipc_not_official_instance",
+      "rogue_after_switch_error": "updater_ipc_not_official_instance",
+      "rogue_same_version_error": "updater_ipc_not_official_instance",
+      "status": "PASS"
+    },
+    {
+      "case": "SYS-F08_calibrated_start_limit_positive_rollback_and_negative_crash_loop",
+      "configured_limits": {
+        "Restart": "on-failure",
+        "StartLimitBurst": "6",
+        "StartLimitIntervalUSec": "30s"
+      },
+      "immediate_follow_up_start_rc": 1,
+      "negative_crash_loop_state": {
+        "ActiveState": "failed",
+        "NRestarts": "3",
+        "Result": "exit-code",
+        "SubState": "failed"
+      },
+      "positive_trial_fail_rollback_state": {
+        "ActiveState": "active",
+        "NRestarts": "1",
+        "Result": "success",
+        "SubState": "running"
+      },
+      "post_blocked_start_state": {
+        "ActiveState": "failed",
+        "NRestarts": "3",
+        "Result": "exit-code",
+        "SubState": "failed"
+      },
+      "rate_limit_journal_hit": true,
+      "rate_limit_journal_lines": [
+        "Dec 25 05:10:51 devbox systemd[1]: n3w-kf199-exp-ipc.service: Failed with result 'exit-code'.",
+        "Dec 25 05:10:52 devbox systemd[1]: n3w-kf199-exp-ipc.service: Failed with result 'exit-code'.",
+        "Dec 25 05:10:52 devbox systemd[1]: n3w-kf199-exp-ipc.service: Failed with result 'exit-code'.",
+        "Dec 25 05:10:53 devbox systemd[1]: n3w-kf199-exp-ipc.service: Failed with result 'exit-code'.",
+        "Dec 25 05:10:53 devbox systemd[1]: n3w-kf199-exp-ipc.service: Start request repeated too quickly.",
+        "Dec 25 05:10:53 devbox systemd[1]: n3w-kf199-exp-ipc.service: Failed with result 'exit-code'."
+      ],
+      "state_file_unchanged_after_crash_loop": true,
+      "status": "PASS"
+    },
+    {
+      "case": "SYS-F09_sustained_business_writes_during_switch_window_zero_side_effects",
+      "hashes_after": {
+        "backups/backup-f09.dat": "f2d13081337172ad07ccc9bcd812c65289ea038135912d40f5111649e3c7d473",
+        "business-authorizations.json": "a5878d659166c3f128fc6232dc4b7edcbb29c6a5288fe87861e6f78d5e2ec0a4",
+        "business-data.json": "a79324bbbd7625fdeb566cd642ed3700594268efada0d17fcaf0ceda1447d4db",
+        "business-upgrade.json": "07236a3ce540a26c11ca9b33ae58b9b689b669244d536c119574bb44c0b98438"
+      },
+      "hashes_before": {
+        "backups/backup-f09.dat": "f2d13081337172ad07ccc9bcd812c65289ea038135912d40f5111649e3c7d473",
+        "business-authorizations.json": "a5878d659166c3f128fc6232dc4b7edcbb29c6a5288fe87861e6f78d5e2ec0a4",
+        "business-data.json": "a79324bbbd7625fdeb566cd642ed3700594268efada0d17fcaf0ceda1447d4db",
+        "business-upgrade.json": "07236a3ce540a26c11ca9b33ae58b9b689b669244d536c119574bb44c0b98438"
+      },
+      "load_stats": {
+        "accepted": 0,
+        "attempts": 21,
+        "codes": {
+          "updater_ipc_not_official_instance": 1,
+          "updater_trial_readonly_active": 20
+        },
+        "conn_errors": 0,
+        "rejected": 21
+      },
+      "mutated_files_count": 0,
+      "status": "PASS"
+    }
+  ],
+  "cleanup_verification": {
+    "cleanup_ok": true,
+    "cleanup_rc": 0,
+    "cleanup_stdout": "CLEANUP_COMPLETE=true",
+    "exp_tmp_removed": true,
+    "post_cleanup_runtime_unit_files": [],
+    "post_cleanup_units": "",
+    "pre_cleanup_runtime_unit_files": [
+      "n3w-kf199-exp-activate.service",
+      "n3w-kf199-exp-ipc.service",
+      "n3w-kf199-exp-ipc.socket",
+      "n3w-kf199-exp-recovery.service",
+      "n3w-kf199-exp-recovery.timer"
+    ],
+    "pre_cleanup_units": [
+      "n3w-kf199-exp-ipc.service loaded active running KF-199 Option C final isolated IPC service",
+      "  n3w-kf199-exp-ipc.socket  loaded active running KF-199 Option C final isolated IPC socket"
+    ]
+  },
+  "host_environment": {
+    "kernel_arch": "Linux 6.18.65 x86_64",
+    "os_release": {
+      "ID": "ubuntu",
+      "PRETTY_NAME": "Ubuntu 24.04.5 LTS",
+      "VERSION_ID": "24.04"
+    },
+    "pid1_ps": "1 systemd         /sbin/init",
+    "python_version": "3.12.16",
+    "runtime_systemd_dir_exists": true,
+    "systemctl_is_system_running": "running",
+    "systemd_version": [
+      "systemd 255 (255.4-1ubuntu8.18)",
+      "+PAM +AUDIT +SELINUX +APPARMOR +IMA +SMACK +SECCOMP +GCRYPT -GNUTLS +OPENSSL +ACL +BLKID +CURL +ELFUTILS +FIDO2 +IDN2 -IDN +IPTC +KMOD +LIBCRYPTSETUP +LIBFDISK +PCRE2 -PWQUALITY +P11KIT +QRENCODE +TPM2 +BZIP2 +LZ4 +XZ +ZLIB +ZSTD -BPF_FRAMEWORK -XKBCOMMON +UTMP +SYSVINIT default-hierarchy=unified"
+    ]
+  },
+  "journalctl_excerpt_sanitized": [
+    "Dec 25 05:10:51 devbox systemd[1]: n3w-kf199-exp-ipc.service: Scheduled restart job, restart counter is at 1.",
+    "Dec 25 05:10:51 devbox systemd[1]: Starting n3w-kf199-exp-ipc.service - KF-199 Option C final isolated IPC service...",
+    "Dec 25 05:10:51 devbox systemd[1]: Started n3w-kf199-exp-ipc.service - KF-199 Option C final isolated IPC service.",
+    "Dec 25 05:10:51 devbox systemd[1]: Starting n3w-kf199-exp-recovery.service - KF-199 Option C final independent oneshot recovery controller...",
+    "Dec 25 05:10:51 devbox systemd[1]: n3w-kf199-exp-recovery.service: Deactivated successfully.",
+    "Dec 25 05:10:51 devbox systemd[1]: Finished n3w-kf199-exp-recovery.service - KF-199 Option C final independent oneshot recovery controller.",
+    "Dec 25 05:10:51 devbox systemd[1]: Stopping n3w-kf199-exp-ipc.service - KF-199 Option C final isolated IPC service...",
+    "Dec 25 05:10:51 devbox systemd[1]: n3w-kf199-exp-ipc.service: Deactivated successfully.",
+    "Dec 25 05:10:51 devbox systemd[1]: Stopped n3w-kf199-exp-ipc.service - KF-199 Option C final isolated IPC service.",
+    "Dec 25 05:10:52 devbox systemd[1]: Starting n3w-kf199-exp-ipc.service - KF-199 Option C final isolated IPC service...",
+    "Dec 25 05:10:52 devbox systemd[1]: Started n3w-kf199-exp-ipc.service - KF-199 Option C final isolated IPC service.",
+    "Dec 25 05:10:52 devbox systemd[1]: n3w-kf199-exp-ipc.service: Main process exited, code=exited, status=42/n/a",
+    "Dec 25 05:10:52 devbox systemd[1]: n3w-kf199-exp-ipc.service: Failed with result 'exit-code'.",
+    "Dec 25 05:10:52 devbox systemd[1]: n3w-kf199-exp-ipc.service: Scheduled restart job, restart counter is at 1.",
+    "Dec 25 05:10:52 devbox systemd[1]: Starting n3w-kf199-exp-ipc.service - KF-199 Option C final isolated IPC service...",
+    "Dec 25 05:10:52 devbox systemd[1]: Started n3w-kf199-exp-ipc.service - KF-199 Option C final isolated IPC service.",
+    "Dec 25 05:10:52 devbox systemd[1]: n3w-kf199-exp-ipc.service: Main process exited, code=exited, status=42/n/a",
+    "Dec 25 05:10:52 devbox systemd[1]: n3w-kf199-exp-ipc.service: Failed with result 'exit-code'.",
+    "Dec 25 05:10:52 devbox systemd[1]: n3w-kf199-exp-ipc.service: Scheduled restart job, restart counter is at 2.",
+    "Dec 25 05:10:52 devbox systemd[1]: Starting n3w-kf199-exp-ipc.service - KF-199 Option C final isolated IPC service...",
+    "Dec 25 05:10:52 devbox systemd[1]: Started n3w-kf199-exp-ipc.service - KF-199 Option C final isolated IPC service.",
+    "Dec 25 05:10:53 devbox systemd[1]: n3w-kf199-exp-ipc.service: Main process exited, code=exited, status=42/n/a",
+    "Dec 25 05:10:53 devbox systemd[1]: n3w-kf199-exp-ipc.service: Failed with result 'exit-code'.",
+    "Dec 25 05:10:53 devbox systemd[1]: n3w-kf199-exp-ipc.service: Scheduled restart job, restart counter is at 3.",
+    "Dec 25 05:10:53 devbox systemd[1]: n3w-kf199-exp-ipc.service: Start request repeated too quickly.",
+    "Dec 25 05:10:53 devbox systemd[1]: n3w-kf199-exp-ipc.service: Failed with result 'exit-code'.",
+    "Dec 25 05:10:53 devbox systemd[1]: Failed to start n3w-kf199-exp-ipc.service - KF-199 Option C final isolated IPC service.",
+    "Dec 25 05:10:53 devbox systemd[1]: n3w-kf199-exp-ipc.service: Start request repeated too quickly.",
+    "Dec 25 05:10:53 devbox systemd[1]: n3w-kf199-exp-ipc.service: Failed with result 'exit-code'.",
+    "Dec 25 05:10:53 devbox systemd[1]: Failed to start n3w-kf199-exp-ipc.service - KF-199 Option C final isolated IPC service.",
+    "Dec 25 05:10:54 devbox systemd[1]: Starting n3w-kf199-exp-ipc.service - KF-199 Option C final isolated IPC service...",
+    "Dec 25 05:10:54 devbox systemd[1]: Started n3w-kf199-exp-ipc.service - KF-199 Option C final isolated IPC service.",
+    "Dec 25 05:10:54 devbox systemd[1]: Stopping n3w-kf199-exp-ipc.service - KF-199 Option C final isolated IPC service...",
+    "Dec 25 05:10:54 devbox systemd[1]: n3w-kf199-exp-ipc.service: Deactivated successfully.",
+    "Dec 25 05:10:54 devbox systemd[1]: Stopped n3w-kf199-exp-ipc.service - KF-199 Option C final isolated IPC service.",
+    "Dec 25 05:10:54 devbox systemd[1]: Starting n3w-kf199-exp-ipc.service - KF-199 Option C final isolated IPC service...",
+    "Dec 25 05:10:54 devbox systemd[1]: Started n3w-kf199-exp-ipc.service - KF-199 Option C final isolated IPC service.",
+    "Dec 25 05:10:55 devbox systemd[1]: Stopping n3w-kf199-exp-ipc.service - KF-199 Option C final isolated IPC service...",
+    "Dec 25 05:10:55 devbox systemd[1]: n3w-kf199-exp-ipc.service: Deactivated successfully.",
+    "Dec 25 05:10:55 devbox systemd[1]: Stopped n3w-kf199-exp-ipc.service - KF-199 Option C final isolated IPC service.",
+    "Dec 25 05:10:55 devbox systemd[1]: Starting n3w-kf199-exp-ipc.service - KF-199 Option C final isolated IPC service...",
+    "Dec 25 05:10:55 devbox systemd[1]: Started n3w-kf199-exp-ipc.service - KF-199 Option C final isolated IPC service.",
+    "Dec 25 05:10:55 devbox systemd[1]: Starting n3w-kf199-exp-recovery.service - KF-199 Option C final independent oneshot recovery controller...",
+    "Dec 25 05:10:56 devbox systemd[1]: n3w-kf199-exp-recovery.service: Deactivated successfully.",
+    "Dec 25 05:10:56 devbox systemd[1]: Finished n3w-kf199-exp-recovery.service - KF-199 Option C final independent oneshot recovery controller."
+  ],
+  "mode": "FEASIBILITY_ONLY",
+  "overall_status": "PASS",
+  "schema": "gh.n3w-t1-kf199-option-c-systemd-final/1",
+  "script_sha256": {
+    "cleanup_systemd_exp.sh": "3a05d5de796bd2e74114e37abb6f83d744026c57fcdf69b0b6f1881e9f23a872",
+    "frozen_option_c_prototype.py": "50c4af1b1e11f8a41acdcf4b75ea03ea11458b12d7a7bfcdc7d94b3662c5c46e",
+    "run_systemd_final.py": "d65a18a5b367ca8e419e5f53cacc455803784f75f0f69221de2f95cd96f72c50",
+    "systemd_control.py": "d649674cf9ceafda48d741c7138792afc8ecc595103cffb119ebc48d6e05ee81"
+  },
+  "status_counts": {
+    "PASS": 9
+  },
+  "temporary_unit_definitions_sanitized": {
+    "n3w-kf199-exp-activate.service": "[Unit]\nDescription=KF-199 Option C final single-instance activation controller\nAfter=n3w-kf199-exp-ipc.socket\n\n[Service]\nType=oneshot\nTimeoutStartSec=5s\nTimeoutStopSec=2s\nKillMode=control-group\nUser=1001\nGroup=1001\nExecStart=/opt/pyenv/versions/3.12.16/bin/python3 <REPO_ROOT>/docs/test-evidence/n3w-t1-v3-1-kf199-option-c/systemd_exp/systemd_control.py --mode activate-oneshot --maint-root /tmp/n3w-kf199-exp/maint --state-root /tmp/n3w-kf199-exp/state --releases-root /tmp/n3w-kf199-exp/releases --socket-path /tmp/n3w-kf199-exp/run/ha-ota.sock --launch-log /tmp/n3w-kf199-exp/launches.jsonl --backup-dir /tmp/n3w-kf199-exp/backups --audit-log /tmp/n3w-kf199-exp/lock-audit.jsonl --activate-config /tmp/n3w-kf199-exp/activate-cfg.json\n",
+    "n3w-kf199-exp-ipc.service": "[Unit]\nDescription=KF-199 Option C final isolated IPC service\nRequires=n3w-kf199-exp-ipc.socket\nAfter=n3w-kf199-exp-ipc.socket\nStartLimitIntervalSec=30s\nStartLimitBurst=6\n\n[Service]\nType=exec\nUser=1001\nGroup=1001\nExecStart=/opt/pyenv/versions/3.12.16/bin/python3 <REPO_ROOT>/docs/test-evidence/n3w-t1-v3-1-kf199-option-c/systemd_exp/systemd_control.py --mode launch-ipc --maint-root /tmp/n3w-kf199-exp/maint --state-root /tmp/n3w-kf199-exp/state --releases-root /tmp/n3w-kf199-exp/releases --socket-path /tmp/n3w-kf199-exp/run/ha-ota.sock --launch-log /tmp/n3w-kf199-exp/launches.jsonl --backup-dir /tmp/n3w-kf199-exp/backups --audit-log /tmp/n3w-kf199-exp/lock-audit.jsonl\nRestart=on-failure\nRestartSec=100ms\n",
+    "n3w-kf199-exp-ipc.socket": "[Unit]\nDescription=KF-199 Option C final isolated IPC socket\n\n[Socket]\nListenStream=/tmp/n3w-kf199-exp/run/ha-ota.sock\nSocketUser=1001\nSocketGroup=1001\nSocketMode=0660\nDirectoryMode=0755\nRemoveOnStop=yes\n",
+    "n3w-kf199-exp-recovery.service": "[Unit]\nDescription=KF-199 Option C final independent oneshot recovery controller\nAfter=n3w-kf199-exp-ipc.socket\n\n[Service]\nType=oneshot\nTimeoutStartSec=30s\nTimeoutStopSec=2s\nKillMode=control-group\nUser=1001\nGroup=1001\nExecStart=/opt/pyenv/versions/3.12.16/bin/python3 <REPO_ROOT>/docs/test-evidence/n3w-t1-v3-1-kf199-option-c/systemd_exp/systemd_control.py --mode recover-oneshot --maint-root /tmp/n3w-kf199-exp/maint --state-root /tmp/n3w-kf199-exp/state --releases-root /tmp/n3w-kf199-exp/releases --socket-path /tmp/n3w-kf199-exp/run/ha-ota.sock --launch-log /tmp/n3w-kf199-exp/launches.jsonl --backup-dir /tmp/n3w-kf199-exp/backups --audit-log /tmp/n3w-kf199-exp/lock-audit.jsonl\n",
+    "n3w-kf199-exp-recovery.timer": "[Unit]\nDescription=KF-199 Option C final recovery timer\n\n[Timer]\nOnActiveSec=30s\nUnit=n3w-kf199-exp-recovery.service\n"
+  },
+  "total_cases": 9
+}

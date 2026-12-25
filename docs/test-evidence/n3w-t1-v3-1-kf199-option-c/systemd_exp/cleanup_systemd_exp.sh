@@ -15,6 +15,7 @@ fi
 for unit in \
   "${PREFIX}-recovery.timer" \
   "${PREFIX}-recovery.service" \
+  "${PREFIX}-activate.service" \
   "${PREFIX}-ipc.service" \
   "${PREFIX}-ipc.socket"; do
   $SUDO systemctl stop "$unit" 2>/dev/null || true

@@ -245,3 +245,57 @@ python3 docs/test-evidence/n3w-t1-v3-1-kf199-option-c/systemd_exp/run_systemd_fe
   2. **`SYS-02`（`FAIL` 真实反例）**：未终止旧激活控制器迟到发出 `systemctl restart` 会安全回退并切断新事务 `tx2` 候选；建议评审是否将激活控制器本身纳入单实例 `systemd Type=oneshot` 单元（由 `systemd` cgroup 在超期/启动下轮前强制终止旧控制器）以零新增锁解决该反例，或明确接受安全回退。
   3. **仍待实机 `T1-C01 ~ T1-C05` 验证项**：`Type=notify` 与 `WatchdogSec`、真实物理断电块层落盘、ARM64 备用 T1 实机、`SO_PEERCRED` (`uid=999`)、真实 `Manager`/`Broker`/`HA` 容器及存量 9 阶段迁移。
 - **当前门禁状态**：`PRODUCT_IMPLEMENTATION=HOLD` · `PHYSICAL_USE_READY=false` · `MERGE_ALLOWED=false`（等待第三轮复核与设计拍板）。
+
+---
+
+## 10. 最终轮真实 `systemd` 控制权与接入边界专项验证（`SYS-F01 ~ SYS-F09`，基于 `38de7fc` 追加）
+
+- 日期：2026-12-25 UTC
+- 父提交：`38de7fc3176094eaabae91dcfb26c6f82a4e1f85`（完整保留第一至第三轮全部历史记录，未改写旧章节）
+- 状态：`STATUS=FEASIBILITY_ONLY` · `PYTHON_PROTOTYPE_FROZEN=true` · `PRODUCT_IMPLEMENTATION=HOLD_UNTIL_FINAL_REVIEW` · `KF_199=OPEN` · `PHYSICAL_USE_READY=false` · `MERGE_ALLOWED=false` · `PRODUCTION_AUTHORITY=false`
+- 护栏核对：`option_c_prototype.py` 与 `run_feasibility.py` 保持零修改（正式封板）；零产品代码修改；仍仅 3 个派生逻辑状态 + 2 类锁（`维护锁 -> 状态目录锁`）；零第三类锁、零新增常驻守护进程、零数据库、无自动降级状态机。
+
+### 10.1 宿主环境与三道防线控制模型
+
+- **宿主环境**：`Ubuntu 24.04.5 LTS` · `Linux 6.18.65 x86_64` · `Python 3.12.16` · `systemd 255 (255.4-1ubuntu8.18)`（unified cgroup v2）· `PID 1 = systemd /sbin/init` · `systemctl is-system-running = running`。
+- **临时运行期隔离单元**（全部仅位于 `/run/systemd/system/n3w-kf199-exp-*`，数据仅在 `/tmp/n3w-kf199-exp`；完整脱敏单元全文已落盘至 [systemd_exp/FINAL_EVIDENCE.json](systemd_exp/FINAL_EVIDENCE.json)）：
+  - `n3w-kf199-exp-activate.service`（单实例 `Type=oneshot`、`TimeoutStartSec=5s`、`TimeoutStopSec=2s`、`KillMode=control-group`）；
+  - `n3w-kf199-exp-recovery.service` + `n3w-kf199-exp-recovery.timer`（独立 `Type=oneshot`、`KillMode=control-group`，不依赖激活单元，绝不请求 `.maintenance.lock`）；
+  - `n3w-kf199-exp-ipc.socket` + `n3w-kf199-exp-ipc.service`（`systemd` Socket Activation、`StartLimitIntervalSec=30s`、`StartLimitBurst=6`、`Restart=on-failure`、`RestartSec=100ms`）。
+- **三项关键避坑落地**：
+  1. **零 `flock` 自死锁与无空窗准入**：`systemd_control.py` 的 `issue_trial_systemd_guarded()` 单次连续持有 `.maintenance.lock` 完成 `list-jobs`/`show` 核查与状态目录锁写票，不二次重入 `proto.issue_trial()`。
+  2. **零锁内 `systemctl` 调用**：`audited_state_dir_lock()` 与 `run_systemctl()` 通过进程内锁标志与审计日志 `lock-audit.jsonl` 硬性阻断任何在 `state_dir_lock` 内调用 `systemctl` 的路径（`SYS-F07` 实测 `audit_systemctl_calls_inside_state_dir_lock=0`）。
+  3. **保留并校准启动限流**：明确启用 `StartLimitIntervalSec=30s / StartLimitBurst=6`（严禁设为 `0` 关闭限流），正反向双面实测验证。
+
+### 10.2 `SYS-F01 ~ SYS-F09` 实测结果总表（9/9 `PASS`，退出码 `0`）
+
+一键复跑命令：
+
+```bash
+python3 docs/test-evidence/n3w-t1-v3-1-kf199-option-c/systemd_exp/run_systemd_final.py --write-evidence
+```
+
+| 用例 | 验证目标 | 真实 `systemd 255` 关键原始观测 | 状态 |
+|---|---|---|---|
+| **`SYS-F01`** | 冻结旧激活器防迟到干扰 | 旧激活器 `pid=39453` 在 `restart` 前被 `SIGSTOP` 冻结，停止 `activate.service` 后 `KillMode=control-group` 彻底清理进程（`alive=false`, `Result=signal`）；随后 `tx2(1.2.0)` 顺利转正（`tx2_ipc_pid=39476`），零干扰 | **`PASS`** |
+| **`SYS-F02`** | 已提交未完成旧 `restart` 任务排空 | 捕获真实活跃 `systemd` 作业 `job_id=7094`（`type=restart, state=running, unit=n3w-kf199-exp-ipc.service`）及 `ActiveState=deactivating, SubState=stop-sigterm, MainPID=39495`；期间签发 `tx2` 被拒（`updater_service_switch_in_progress`），排空后 `tx-f02-after-drain` 签发成功 | **`PASS`** |
+| **`SYS-F03`** | 旧激活器正常/异常退出后即时新事务 | 旧激活器正常退出（未提交回滚）及异常非零退出（`rc=1, Result=exit-code`）并清场后，立即发起 `tx3(1.3.0)` 无残留干扰并顺利转正（`tx3_ipc_pid=39570`） | **`PASS`** |
+| **`SYS-F04`** | 激活与恢复并发控制及卡死独立恢复 | 并发触发 `activate` 与 `recovery` 无死锁、收口至一致 `1.0.0`；当 `activate.service` 处于 `ActiveState=activating` 且长期占用 `.maintenance.lock` 卡死时，独立 `recovery.service` 在 **`0.563s`** 内完成回滚并清票 | **`PASS`** |
+| **`SYS-F05`** | 维护锁连续准入无空窗且无 `flock` 自死锁 | 完整锁序轨迹为 `acquire:maintenance_lock -> systemd_check:start -> systemd_check:ok -> acquire:state_dir_lock -> write_ticket:ok -> release:state_dir_lock -> release:maintenance_lock`（`maint_lock_acquisitions=1`）；窗口期抢锁的业务写进程被序列化阻塞 `0.244s` 后返回 `updater_trial_readonly_active` | **`PASS`** |
+| **`SYS-F06`** | 查询异常 Fail-Closed | `list-jobs` `rc=1`（`updater_systemd_query_failed`）、超时（`updater_systemd_query_timeout`）、畸形输出与 `show` 畸形输出（`updater_systemd_query_malformed`）全部严格拒绝签票（`trial_created_count=0`） | **`PASS`** |
+| **`SYS-F07`** | `MainPID`/监听身份校验 + 零锁内 `systemctl` | 官方 `MainPID=39735` 写放行，同版同 SHA-256 伪造实例在切换前、切换至 `MainPID=39744` 后及停服（`MainPID=0`）后均拒写（`updater_ipc_not_official_instance`）；审计日志 `audit_state_dir_lock_entries=1`、`audit_total_systemctl_calls=4`、**`audit_systemctl_calls_inside_state_dir_lock=0`** | **`PASS`** |
+| **`SYS-F08`** | 启动限流校准正/反向双面验证 | 配置确认 `StartLimitIntervalUSec=30s`、`StartLimitBurst=6`、`Restart=on-failure`。**正向**：正常启动 -> 试用 `1.1.0` 崩溃 -> 自动回滚 `1.0.0` 稳定运行（`ActiveState=active, SubState=running, Result=success, NRestarts=1`），未误触限流；**反向**：注入持续崩溃循环触发 `systemd` 限流日志 `Start request repeated too quickly.` 并置 `ActiveState=failed`（`NRestarts=3`）、紧随手动启动返回 `rc=1` 被拦截，且 `updater-state.json` 字节 100% 不变 | **`PASS`** |
+| **`SYS-F09`** | 切换窗口期持续业务写入零副作用 | 试用与切换窗口期持续发起 21 次业务写/删备份请求（Manager/Broker/HA 升级与 `delete_backup`）：**`accepted=0, rejected=21`**（`updater_trial_readonly_active=20`、`updater_ipc_not_official_instance=1`）；4 个业务/事务/授权/备份文件前后 SHA-256 100% 一致（`mutated_files_count=0`） | **`PASS`** |
+
+### 10.3 原始证据、清理核查与 §9.3 勘误说明
+
+- **完整脱敏原始证据**：[systemd_exp/FINAL_EVIDENCE.json](systemd_exp/FINAL_EVIDENCE.json)（SHA256：`7359ca56a10dca3c6bd227f31663f10b8acdb3b46018bfa0231349c48d086eb8`，含宿主环境、5 个临时单元定义、全部脚本 SHA256、9 项原始 JSON、`journalctl` 摘录及清理前后核查）。
+- **本轮脚本 SHA256**：
+  - `systemd_exp/systemd_control.py`: `d649674cf9ceafda48d741c7138792afc8ecc595103cffb119ebc48d6e05ee81`
+  - `systemd_exp/run_systemd_final.py`: `d65a18a5b367ca8e419e5f53cacc455803784f75f0f69221de2f95cd96f72c50`
+  - `systemd_exp/cleanup_systemd_exp.sh`: `3a05d5de796bd2e74114e37abb6f83d744026c57fcdf69b0b6f1881e9f23a872`
+  - 封板原型校验未变：`option_c_prototype.py` = `50c4af1b1e11f8a41acdcf4b75ea03ea11458b12d7a7bfcdc7d94b3662c5c46e`
+- **环境清理核查**：`cleanup_rc=0`、`cleanup_stdout="CLEANUP_COMPLETE=true"`、`/run/systemd/system/n3w-kf199-exp-*` 清空（0 个残留文件）、`systemctl list-units --all 'n3w-kf199-exp*'` 为空、`/tmp/n3w-kf199-exp` 已删除（`cleanup_ok=true`）。
+- **§9.3 行数统计笔误勘误（不修改旧章节）**：核对 `git show --numstat 38de7fc` 确认，第三轮（`38de7fc`）实际变更行数为 `option_c_prototype.py` **`+67 / -7`**（共 74 行变更，原 §9.3 误记为 `+74 / -12`）、`run_feasibility.py` **`+364 / -5`**（共 369 行变更，原 §9.3 误记为 `+369 / -12`；原 `-12` 实为两文件删除行之和 `7 + 5`）。特此追加勘误留痕。
+- **仍留待实机 `T1-C01 ~ T1-C05` 验证的 `not_proven` 边界**：`Type=notify` 与 `WatchdogSec`、真实 ARM64 备用 T1 硬件与物理断电块层耐久、`SO_PEERCRED` (`uid=999`)、真实 `Manager`/`Broker`/`HA` 容器及存量 9 阶段记录迁移、以及产品源码集成。
+- **测试证据与门禁**：`TEST_EVIDENCE_IDS=EV-20261225-009`（全阶段累计 `EV-20261225-001` ~ `EV-20261225-009`）· `PRODUCT_IMPLEMENTATION=HOLD_UNTIL_FINAL_REVIEW` · `KF_199=OPEN` · `PHYSICAL_USE_READY=false` · `MERGE_ALLOWED=false` · `PRODUCTION_AUTHORITY=false`。
