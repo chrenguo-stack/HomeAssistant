@@ -1,7 +1,8 @@
 substitutions:
-  project_version: "F1.0-RC2-N3W-TARGET-0.3"
-  n3w_hardware_model: "greenhouse-wifi-c6"
-  n3w_fw_build_seq: "3"
+  project_version: "4.1.1"
+  n3w_hardware_model: "greenhouse-wifi-c6-v411"
+  n3w_fw_build_seq: "4"
+  battery_divider_ratio: "3.75"
   # Set to the 64-hex Ed25519 raw public key produced by `greenhouse-manager-node-ota-release keygen`.
   # Empty fails closed (rejects unsigned/unverified OTA packages).
   node_ota_public_key_hex: ""

@@ -90,6 +90,54 @@ sensor:
     device_class: battery
     state_class: measurement
 
+  - platform: adc
+    pin: GPIO2
+    id: battery_ntc_adc
+    internal: true
+    update_interval: 60s
+    attenuation: 12db
+    samples: 16
+    on_value:
+      then:
+        - lambda: |-
+            greenhouse::SolarNtcMeasurement m{};
+            const bool prev_inhibited = greenhouse::solar_charge_guard().inhibited();
+            const auto prev_reason = greenhouse::solar_charge_guard().reason();
+            const bool inhibited = greenhouse::solar_charge_guard().evaluate_voltage(
+                x,
+                greenhouse::kSolarNtcDefaultVrefV,
+                greenhouse::kSolarNtcDefaultPullupOhm,
+                greenhouse::kSolarNtcDefaultR25Ohm,
+                greenhouse::kSolarNtcDefaultBetaK,
+                &m);
+            greenhouse::apply_solar_inhibit_gpio(inhibited);
+            id(solar_charge_inhibited).publish_state(inhibited);
+            if (m.valid) {
+              id(battery_ntc_temperature).publish_state(m.temp_c);
+            } else {
+              id(battery_ntc_temperature).publish_state(NAN);
+            }
+            if (inhibited != prev_inhibited ||
+                greenhouse::solar_charge_guard().reason() != prev_reason) {
+              ESP_LOGI(
+                  "solar_ntc",
+                  "Solar charge %s (reason=%s, vadc=%.3fV, rntc=%.0fOhm, temp=%.1fC)",
+                  inhibited ? "INHIBITED" : "ALLOWED",
+                  greenhouse::solar_charge_reason_name(
+                      greenhouse::solar_charge_guard().reason()),
+                  m.voltage_v,
+                  m.resistance_ohm,
+                  m.valid ? m.temp_c : -999.0f);
+            }
+
+  - platform: template
+    name: "Battery Temperature"
+    id: battery_ntc_temperature
+    unit_of_measurement: "°C"
+    accuracy_decimals: 1
+    device_class: temperature
+    state_class: measurement
+
   - platform: scd30
     id: scd30_sensor
     i2c_id: bus_i2c
@@ -253,3 +301,10 @@ sensor:
     accuracy_decimals: 2
     update_interval: 300s
     lambda: 'return id(dli_yesterday);'
+
+binary_sensor:
+  - platform: template
+    name: "Solar Charge Inhibited"
+    id: solar_charge_inhibited
+    device_class: safety
+    lambda: 'return greenhouse::solar_charge_guard().inhibited();'

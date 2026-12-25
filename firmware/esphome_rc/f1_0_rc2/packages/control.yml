@@ -3,17 +3,17 @@ script:
     mode: restart
     then:
       - lambda: |-
-          greenhouse::set_soil_uart_high_impedance(id(uart_485));
+          greenhouse::flush_soil_uart_before_shutdown(id(uart_485));
       - switch.turn_off: sensor_pwr_switch
       - delay: 20ms
 
   - id: soil_power_up
     mode: restart
     then:
+      - lambda: |-
+          greenhouse::prepare_soil_uart_idle_high(id(uart_485));
       - switch.turn_on: sensor_pwr_switch
       - delay: 500ms
-      - lambda: |-
-          greenhouse::restore_soil_uart(id(uart_485));
 
   - id: soil_read_cycle
     mode: single
@@ -30,7 +30,7 @@ script:
             - delay: 250ms
             - script.execute: soil_power_up
             - script.wait: soil_power_up
-            - logger.log: "[soil] Sensor power ON; UART restored; warm-up started."
+            - logger.log: "[soil] UART idle HIGH; GPIO20 power/SHDN ON; warm-up started."
             - delay: ${soil_warmup_time}
             - if:
                 condition:
@@ -44,7 +44,7 @@ script:
             - script.execute: soil_power_down
             - script.wait: soil_power_down
             - lambda: 'id(soil_cycle_active) = false;'
-            - logger.log: "[soil] Read cycle complete; UART high-Z; sensor power OFF."
+            - logger.log: "[soil] Read cycle complete; UART flushed; GPIO20 power/SHDN OFF."
 
   - id: enter_low_battery
     mode: single
@@ -88,13 +88,12 @@ script:
 output:
   - platform: gpio
     pin:
-      number: GPIO15
-      ignore_strapping_warning: true
+      number: GPIO20
     id: sensor_pwr_out
 
   - platform: gpio
     pin:
-      number: GPIO6
+      number: GPIO22
       inverted: false
     id: status_led_out
 

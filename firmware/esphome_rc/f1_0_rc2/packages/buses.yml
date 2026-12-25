@@ -1,14 +1,14 @@
 i2c:
   id: bus_i2c
-  sda: GPIO22
-  scl: GPIO23
+  sda: GPIO6
+  scl: GPIO7
   scan: true
   frequency: 100kHz
 
 uart:
   id: uart_485
   tx_pin: GPIO21
-  rx_pin: GPIO17
+  rx_pin: GPIO23
   baud_rate: 4800
   data_bits: 8
   parity: NONE

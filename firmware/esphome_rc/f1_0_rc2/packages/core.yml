@@ -3,11 +3,21 @@ esphome:
   name_add_mac_suffix: true
   includes:
     - soil_uart_guard.h
+    - solar_charge_guard.h
     - low_battery_sleep.h
   project:
     name: "DIY.Greenhouse_C6"
     version: ${project_version}
   on_boot:
+    # V4.1.1 Section 4.1 / 6 / 7: run BEFORE SPI/UART bus setup (priority 1000)
+    # so LCD CS (GPIO4) is held LOW before GPIO16/17 init, and GPIO3 (SOLAR_INHIBIT)
+    # latch is written before releasing deep-sleep pad hold.
+    - priority: 1100
+      then:
+        - lambda: |-
+            greenhouse::init_v411_boot_pins_early(
+                greenhouse::is_low_battery_timer_wakeup());
+
     - priority: 800
       then:
         - lambda: |-
@@ -32,8 +42,8 @@ esphome:
             ESP_LOGI("dli", "Restored DLI today=%.3f, yesterday=%.3f",
                      id(dli_today_ram), id(dli_yesterday));
 
-    # Release UART TX/RX as soon as normal component setup is complete so the
-    # unpowered RS485 section cannot be phantom-powered before the first read.
+    # Ensure RS485 UART is flushed/idle-HIGH and GPIO20 (485_PWR_CTR / COS13487 /SHDN)
+    # is LOW before the first soil-read cycle.
     - priority: 250
       then:
         - script.execute: soil_power_down
@@ -78,7 +88,7 @@ esp32:
 
 logger:
   level: INFO
-  hardware_uart: USB_CDC
+  hardware_uart: USB_SERIAL_JTAG
 
 api:
   reboot_timeout: 0s
@@ -90,18 +100,20 @@ ota:
   - platform: esphome
     on_begin:
       then:
+        - lambda: 'greenhouse::apply_solar_inhibit_gpio(true);'
         - switch.turn_off: status_led_switch
         - script.execute: soil_power_down
         - script.wait: soil_power_down
-        - logger.log: "[OTA/native] Status LED OFF; RS485 UART high-Z; soil sensor power disabled."
+        - logger.log: "[OTA/native] Solar inhibited; status LED OFF; RS485 shutdown."
 
   - platform: http_request
     on_begin:
       then:
+        - lambda: 'greenhouse::apply_solar_inhibit_gpio(true);'
         - switch.turn_off: status_led_switch
         - script.execute: soil_power_down
         - script.wait: soil_power_down
-        - logger.log: "[OTA/http] Status LED OFF; RS485 UART high-Z; soil sensor power disabled."
+        - logger.log: "[OTA/http] Solar inhibited; status LED OFF; RS485 shutdown."
 
 http_request:
   timeout: 10s

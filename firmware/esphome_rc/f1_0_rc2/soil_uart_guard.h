@@ -8,8 +8,8 @@
 namespace greenhouse {
 
 inline constexpr const char *SOIL_UART_GUARD_TAG = "soil_uart_guard";
-inline constexpr gpio_num_t SOIL_UART_TX_PIN = GPIO_NUM_21;
-inline constexpr gpio_num_t SOIL_UART_RX_PIN = GPIO_NUM_17;
+inline constexpr gpio_num_t SOIL_UART_TX_PIN = GPIO_NUM_21;  // COS13487 DI via R44 1k
+inline constexpr gpio_num_t SOIL_UART_RX_PIN = GPIO_NUM_23;  // COS13487 RO via R27 1k + R15 10k to 3V3
 
 inline bool set_gpio_input_floating(gpio_num_t pin) {
   esp_err_t result = gpio_reset_pin(pin);
@@ -31,9 +31,12 @@ inline bool set_gpio_input_floating(gpio_num_t pin) {
   return true;
 }
 
-inline void set_soil_uart_high_impedance(esphome::uart::UARTComponent *uart) {
+// V4.1.1 Section 5: COS13487EESA is powered by 3V3 and shut down via /SHDN (GPIO20).
+// Flush any in-flight TX bytes before pulling GPIO20 LOW, keeping TX idle HIGH so
+// the 3V3-powered transceiver DI input never floats.
+inline void flush_soil_uart_before_shutdown(esphome::uart::UARTComponent *uart) {
   if (uart == nullptr) {
-    ESP_LOGE(SOIL_UART_GUARD_TAG, "UART component is null; cannot enter high-impedance state");
+    ESP_LOGE(SOIL_UART_GUARD_TAG, "UART component is null; cannot flush before RS485 shutdown");
     return;
   }
 
@@ -43,29 +46,34 @@ inline void set_soil_uart_high_impedance(esphome::uart::UARTComponent *uart) {
     case esphome::uart::UARTFlushResult::UART_FLUSH_RESULT_ASSUMED_SUCCESS:
       break;
     case esphome::uart::UARTFlushResult::UART_FLUSH_RESULT_TIMEOUT:
-      ESP_LOGW(SOIL_UART_GUARD_TAG, "UART TX flush timed out before power-down");
+      ESP_LOGW(SOIL_UART_GUARD_TAG, "UART TX flush timed out before RS485 shutdown");
       break;
     case esphome::uart::UARTFlushResult::UART_FLUSH_RESULT_FAILED:
-      ESP_LOGW(SOIL_UART_GUARD_TAG, "UART TX flush failed before power-down");
+      ESP_LOGW(SOIL_UART_GUARD_TAG, "UART TX flush failed before RS485 shutdown");
       break;
   }
-
-  const bool tx_ok = set_gpio_input_floating(SOIL_UART_TX_PIN);
-  const bool rx_ok = set_gpio_input_floating(SOIL_UART_RX_PIN);
-  ESP_LOGI(SOIL_UART_GUARD_TAG, "RS485 UART pins set to high impedance (TX=%s RX=%s)",
-           tx_ok ? "OK" : "FAIL", rx_ok ? "OK" : "FAIL");
+  ESP_LOGI(SOIL_UART_GUARD_TAG, "RS485 UART flushed; TX idle HIGH before GPIO20 shutdown");
 }
 
-inline void restore_soil_uart(esphome::uart::UARTComponent *uart) {
+// V4.1.1 Section 5: configure UART and hold TX (GPIO21) idle HIGH before pulling
+// GPIO20 (485_PWR_CTR / COS13487 /SHDN) HIGH.
+inline void prepare_soil_uart_idle_high(esphome::uart::UARTComponent *uart) {
   if (uart == nullptr) {
-    ESP_LOGE(SOIL_UART_GUARD_TAG, "UART component is null; cannot restore settings");
+    ESP_LOGE(SOIL_UART_GUARD_TAG, "UART component is null; cannot prepare RS485 UART");
     return;
   }
 
-  // ESPHome's ESP-IDF UART implementation reinstalls the driver and reroutes
-  // the configured TX/RX pins when load_settings(false) is called.
   uart->load_settings(false);
-  ESP_LOGI(SOIL_UART_GUARD_TAG, "RS485 UART settings restored");
+  ESP_LOGI(SOIL_UART_GUARD_TAG, "RS485 UART configured on GPIO21/GPIO23 (TX idle HIGH)");
+}
+
+// Compatibility wrappers for board-lab configs that still invoke the original names.
+inline void set_soil_uart_high_impedance(esphome::uart::UARTComponent *uart) {
+  flush_soil_uart_before_shutdown(uart);
+}
+
+inline void restore_soil_uart(esphome::uart::UARTComponent *uart) {
+  prepare_soil_uart_idle_high(uart);
 }
 
 }  // namespace greenhouse
