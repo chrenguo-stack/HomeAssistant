@@ -1,3 +1,8 @@
+### 2026-12-25 — KF-199 方案 C 最小产品实现（OPEN：云端产品回归与真实 systemd 255 隔离验证通过，待独立复核与备用 T1 `T1-C01～T1-C05` 实机授权）
+
+- **路线与范围**：用户正式批准路线 1 与 A2 授权语义；从干净 FIX-D 基线（`8969e599`）另开分支 `feat/n3w-t1-v3-1-kf199-option-c`，可独立回退产品提交 `120afd6a556f2a3e741809f4d6e6b8a650fd531c` 仅实施 KF-199 最小产品改动（3 派生状态、2 类锁、唯一签票核心 `_issue_trial_locked`、FIX-01～FIX-05、A2 双故障语义、主循环 `sd_notify`/看门狗与 `Type=exec` 回退兼容），未触碰其余 12 项整改。
+- **证据与门禁**：[V3.1 方案与 A2 增补](../test-evidence/n3w-t1-review/REMEDIATION_V3_1.md) · [产品验证报告](../test-evidence/n3w-t1-v3-1-kf199-product/REPORT.md) · 证据 ID：`EV-20261225-010`（保留 `3fdde495` 历史独立复核 5/10 失败反例）、`EV-20261225-011`（10 套产品回归 586 passed / 0 failed）、`EV-20261225-012`（真实 `systemd 255` 隔离 `PROD-SYS-01～10` 10/10 PASS 与零残留清理）。保持 `KF_199=OPEN`、`PHYSICAL_USE_READY=false`、`MERGE_ALLOWED=false`、`PRODUCTION_AUTHORITY=false`。
+
 ### 2026-12-23 — N3-W T1 整改方案 V2.0（13 项：云端整改与联合回归完成，待备用 T1 实机签收）
 
 [方案定稿与历史编号映射](../test-evidence/n3w-t1-review/REMEDIATION.md) · [云端联合验收与备用 T1 交接报告](../test-evidence/n3w-t1-fix-d/ACCEPTANCE_AND_LIVE_HANDOFF.md)。云端证据：`EV-20261223-002`（`#850`）、`003`（`#851`）、`004`（`#852`）、`005`（`#853`）、`006`（`T1-FIX-D`）；以下原始复核证据后缀统一省略 `EV-20261222-`，均保留追溯且不作为整改通过证据。未过备用 T1 实机的 P1 项不提前关闭。

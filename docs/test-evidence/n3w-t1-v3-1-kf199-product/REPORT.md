@@ -1,0 +1,79 @@
+# KF-199 方案 C 最小产品实现验收与归档报告（[AGY] 工程自检）
+
+- **执行体**：Antigravity (`Executed-by: Antigravity`)
+- **日期**：2026-12-25
+- **分支与基线**：
+  - 开发分支：`feat/n3w-t1-v3-1-kf199-option-c`
+  - 父提交（干净 FIX-D 产品基线）：`8969e5998e52eb9b57f78d044e8c5fd7403b32d5`（`feat/n3w-t1-fix-d`，产品源码等价于 `feat/n3w-t1-fix-c` `ded732f921ac992e6a3686ae464fba1df9fb4acf`，主干共同祖先 `main` `b9df0c826b0b2c2c2d3ec55d7a71637b874a510b`）
+  - 可独立回退产品实现提交：`120afd6a556f2a3e741809f4d6e6b8a650fd531c`
+  - 隔离验证参考边界：零代码依赖、零合入 `exp/n3w-t1-v3-1-kf199-option-c-feasibility`（`3fdde495`）或 `review/n3w-t1-remediation-v3-1-ded732f9`（`63aa8539`）；仅以纯追加方式引入 `REMEDIATION_V3_1.md` 原文并追加 §6 A2 增补条款。
+- **门禁状态**：`KF_199=OPEN` · `PHYSICAL_USE_READY=false` · `MERGE_ALLOWED=false` · `PRODUCTION_AUTHORITY=false` · `TEST_EVIDENCE_IDS=EV-20261225-010,EV-20261225-011,EV-20261225-012`
+
+## 1. 改动范围与极简架构核对
+
+本轮严格限定为 **KF-199 方案 C 最小产品改动**，未修改其余 12 项整改（KF-197/192/190/189/191/194/201/195/196/193/200/198）及 Manager/Updater 职责边界：
+
+| 文件 | 变更内容 |
+|---|---|
+| `tools/n3w_t1_core_updater_bootstrap.py` | 3 个派生逻辑状态（`NORMAL` / `PENDING_TRIAL` / `TRIAL_AWAITING_DECISION`，v2 记录不存阶段字段；显式识别旧 v1 记录且未完旧事务只安全恢复不转换）；2 类锁（`maintenance_lock -> state_dir_lock` 固定取锁顺序，移除 Switch 锁与长期 Controller 锁）；唯一已持锁签票核心 `_issue_trial_locked`（由 `issue_trial`、`issue_trial_systemd_guarded`、`arm_prepared_trial` 共同调用）；FIX-01 单次 `dir_fsync` `EIO` 锁内补偿吊销；FIX-02 A2 双重持久化故障保留两层错误并设置 `restart_forbidden=True`；FIX-03 默认 60s / 上限 300s / 授权到期截断 / 事务号 / 水位与授权消费防重放；FIX-04 `systemd` 作业与 `(ActiveState, SubState, MainPID)` 白名单校验 + 进程内 `state_dir_lock` 期间硬拦截 `systemctl` |
+| `tools/n3w_t1_core_updater_self_update.py` | `arm_local_updater_trial` 单次连续持维护锁完成锁外 `systemd` 切换状态查询与锁内签票，统一路由至 `_issue_trial_locked` |
+| `tools/n3w_t1_core_updater_v2_state.py` | `V2StateStore.lock()` 接入 `state_dir_lock_guard()`，阻断在状态目录锁内任何 `systemctl` 调用 |
+| `tools/n3w_t1_core_updater_ha_ipc.py` | 主业务循环内发送 `READY=1` / `WATCHDOG=1`（无独立心跳线程），未转正试运行超期主动返回非零退出码 `75`，未设 `NOTIFY_SOCKET` 时保持 `Type=exec` 静默兼容；Socket Activation 模式下写入前锁外核验官方 `MainPID`+`fd/3`+cgroup、锁内纯本地 `/proc` 快速复核 |
+| `tools/n3w_t1_core_updater_ha_recovery_deploy.py` | `BOOTSTRAP_UNITS` 纳入单实例 `n3w-t1-updater-activate.service`（按需触发不自动 enable），出厂登记写入 Option C v2 空闲记录，`arm-updater-trial` CLI 开启 `check_systemd=True` |
+| `infra/n3w-t1/systemd/n3w-t1-updater-activate.service` | 新增单实例 `Type=oneshot` + `KillMode=control-group` 激活控制器单元 |
+| `infra/n3w-t1/systemd/n3w-t1-updater-recovery.service` | 保持独立不依赖维护锁，补齐 `TimeoutStopSec=15s` 与 `KillMode=control-group` |
+| `infra/n3w-t1/systemd/n3w-t1-ha-ota-ipc.service` | Stage-1 保持 `Type=exec` 滚动回退兼容，配置显式启动限流（`StartLimitIntervalSec=60s`、`StartLimitBurst=5`）、`RestartSec=1s` 与 `KillMode=control-group` |
+
+## 2. FIX-01 ～ FIX-05 与 10 项独立复核反例映射结果
+
+| 门禁 | 覆盖测试与原始结果 | 结论 |
+|---|---|---|
+| **FIX-01** | `test_fix01_single_continuous_maintenance_lock_and_lock_order_enforced`、`test_fix01_arm_prepared_trial_shares_same_core_for_ttl_and_eio`、`PROD-SYS-05`、`PROD-SYS-06`（`frozen_eio`/`guarded_eio`）：所有签票入口共用 `_issue_trial_locked`，维护锁连续获取 1 次，逆序取锁报 `updater_lock_order_violation`，单次 `dir_fsync` `EIO` 锁内补偿吊销至 `remaining_attempts=0`，下一次启动仅选 `accepted`（候选启动 0 次） | **PASS** |
+| **FIX-02 (A2)** | `test_fix02_a2_dual_persistence_fault_and_storage_recovery_lifecycle[False/True]`、`PROD-SYS-06`（`a2_dual_fault`）：双故障抛出 `updater_persist_uncertain_dir_fsync_and_revoke_failed`（保留两层错误、`persistence_uncertain=True`、`restart_forbidden=True`、主动重启 0 次）；持续故障下候选启动 0 次、业务写入 0 次；存储恢复后独立正式 IPC 锁内复核全量绑定并持久消费 `1→0`，原期限内最多一次只读试用，未转正到期独立恢复且水位不降、授权不可重放 | **PASS** |
+| **FIX-03** | `test_fix03_ttl_defaults_bounds_expiry_clamping_and_tx_validation`：产品默认 TTL 为 60s、上限 300s，拒绝 `0/-5/301/True/False/"60"/60.5` 及非法事务号，授权剩余更短时按较短值截断 | **PASS** |
+| **FIX-04** | `test_fix04_strict_systemd_state_and_pid_whitelist`、`test_fix04_zero_systemctl_calls_allowed_inside_state_dir_lock`、`PROD-SYS-07`：严格校验 `list-jobs`、`show`、`MainPID` 与 `(ActiveState, SubState)` 白名单，锁内调用 `systemctl` 硬阻断（`audit_systemctl_calls_inside_state_dir_lock=0`） | **PASS** |
+| **FIX-05 (10+1)** | `test_fix05_all_ten_independent_review_cases_pass_on_product` + `PROD-SYS-06`：历史实验 `3fdde495` 独立复核 5/10 项 `ok=false` 已原样归档至 `historical_independent_review_3fdde495.json`（`EV-20261225-010`）；产品双入口（`issue_trial` 与 `issue_trial_systemd_guarded`）10/10 项 + `a2_dual_fault` 全部 `ok=true` | **PASS** |
+
+## 3. 产品级软件回归与真实 `systemd 255` 隔离验证结果
+
+### 3.1 Python / 契约 / 打包回归（提交 `120afd6a556f2a3e741809f4d6e6b8a650fd531c`，`EV-20261225-011`）
+
+- 6 套核心/契约/FIX-01～05/IPC/A2 套件（`test_n3w_t1_kf199_option_c_product.py`、`test_n3w_t1_core_updater_bootstrap.py`、`test_n3w_t1_core_updater_ha_ipc.py`、`test_n3w_t1_core_updater_a2.py`、`test_n3w_t1_core_updater_release_contract.py`、`test_n3w_t1_core_updater_signed_release.py`）：**353 passed, 1 skipped**
+- 2 套自更新与出厂打包套件（`test_n3w_t1_core_updater_self_update.py`、`test_n3w_t1_core_updater_ha_recovery_deploy.py`，排除依赖 `paho` 的 2 项 Manager compose 用例）：**104 passed, 2 deselected**
+- 2 套核心引擎与 Broker 套件（`test_n3w_t1_core_updater.py`、`test_n3w_t1_core_updater_broker_engine.py`）：**129 passed**
+- **合计（10 套不重叠）**：**586 passed, 1 skipped, 2 deselected（本地无 `paho`）, 0 failed**。
+
+### 3.2 真实 `systemd 255` 隔离产品接入验证（`verify_kf199_option_c_systemd.py`，`EV-20261225-012`）
+
+原始脱敏证据文件：`docs/test-evidence/n3w-t1-v3-1-kf199-product/SYSTEMD_PRODUCT_EVIDENCE.json`（退出码 `0`，**10/10 PASS**）：
+
+| 用例 | 对应目标 | 真实 `systemd 255` 关键观测 | 结果 |
+|---|---|---|---|
+| `PROD-SYS-01` | `SYS-F01` 冻结旧激活器清场 | `SIGSTOP` 冻结激活器被 `KillMode=control-group` 彻底终止（`alive=false`, `Result=signal`），`tx2(1.2.0)` 转正 | **PASS** |
+| `PROD-SYS-02` | `SYS-F02` 在途 `restart` 排空 | 在途重启被拒（`updater_service_switch_in_progress`），排空后签票成功 | **PASS** |
+| `PROD-SYS-03` | `SYS-F03` 异常退出后即时新事务 | 非零退出（`Result=exit-code`）后立即发起 `tx3(1.3.0)` 并转正 | **PASS** |
+| `PROD-SYS-04` | `SYS-F04` 定时恢复与维护锁卡死独立恢复 | 到期前定时触发不误杀活票；激活器持 `.maintenance.lock` 卡死时，独立 `recovery.timer` 在 `3.928s` 内自动恢复 `1.0.0` | **PASS** |
+| `PROD-SYS-05` | `SYS-F05` 单次连续维护锁无空窗 | `maint_lock_acquisitions=1`，严格满足 `maintenance_lock -> systemd_check -> state_dir_lock -> write_ticket` | **PASS** |
+| `PROD-SYS-06` | `SYS-F06` + `FIX-04/05` + `A2` | 10 项独立复核反例 + `a2_dual_fault` 合计 11/11 全过 | **PASS** |
+| `PROD-SYS-07` | `SYS-F07` 官方 `MainPID` 准入与锁内 0 `systemctl` | 官方 `MainPID=40078` 写放行，伪造实例拒写（`updater_ipc_not_official_instance`），`audit_systemctl_calls_inside_state_dir_lock=0` | **PASS** |
+| `PROD-SYS-08` | `SYS-F08` 启动限流正反双面验证 | 候选 `1.1.0` 闪退自动恢复 `1.0.0` 未误触限流；持续崩溃循环触发限流（`ActiveState=failed`, `NRestarts=5`）且状态文件字节不变 | **PASS** |
+| `PROD-SYS-09` | `SYS-F09` 切换窗口期写入零副作用 | 12/12 写请求全部拒绝（`updater_maintenance_active=12`, `accepted_writes=0`），只读 `status` 可用，零业务文件变更 | **PASS** |
+| `PROD-SYS-10` | `Type=notify` + 看门狗 + 超期退出 + `Type=exec` 回退兼容 | `READY=1` 与主循环 `WATCHDOG=1` 稳定存活 >2.8s（超越 `WatchdogSec=2s`）；阻塞主循环被 `systemd` 看门狗击杀；未转正试运行到期主动返回 `status=75` 并自动恢复 `1.0.0`；切换回 `Type=exec` 运行旧版无通知槽 `0.9.0` 正常就绪 | **PASS** |
+
+- **清理前后核查**：
+  - 清理前：`/run/systemd/system/` 含 5 个 `n3w-kf199-prodtest-*` 临时单元，`/tmp/n3w-kf199-prodtest` 存在。
+  - 清理后：`unit_files_remaining=[]`、`loaded_units_remaining=[]`、`work_root_exists=false`、`daemon_reload_rc=0`、`cleanup_ok=true`。
+
+## 4. 未证明范围、剩余风险与备用 T1 `T1-C01 ～ T1-C05` 准备方案（待单独授权）
+
+- **本轮未证明范围（单列）**：
+  1. 真实 ARM64 备用 T1 硬件与 `SO_PEERCRED (uid=999)` 跨容器真实 Manager/Broker/HA 联调；
+  2. 物理断电在真实 eMMC/文件系统块层的 `fsync` 耐久行为（`T1-C04`）；
+  3. 实机冷启动、存量 9 阶段记录真实迁移、两步从 `Type=exec` 切换至 `Type=notify` + `WatchdogSec` 以及实机超时/限流参数最终定值（`T1-C05`）；
+  4. 依赖 `paho-mqtt` 的 2 项 `test_empty_factory_composes_and_retries_with_real_manager` 用例（本云端系统 `pipx pytest` 环境未装 `paho`，需由 GitHub CI 或完整 `.venv` 覆盖）。
+- **备用 T1 `T1-C01 ～ T1-C05` 执行前置准备（等待单独授权，本轮未触碰实机）**：
+  - `T1-C01`：备用机登记正式包与固定启动器，实测一次试运行、同进程转正与业务读回；
+  - `T1-C02`：注入候选闪退、主循环卡死及连续崩溃，实测实机通知/看门狗/启动限流实际耗时分布以定值；
+  - `T1-C03`：实测激活器被杀/持锁卡死后 `n3w-t1-updater-recovery.timer` 独立恢复；
+  - `T1-C04`：签票、消费、转正、撤权及清票 5 个落盘断点物理断电与冷启续办；
+  - `T1-C05`：新装、存量两步 `Type=exec -> Type=notify` 迁移与旧版回退兼容性及 Manager/Broker/HA 回归。
