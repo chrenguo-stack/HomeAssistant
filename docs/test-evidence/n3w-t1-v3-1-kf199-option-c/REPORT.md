@@ -173,3 +173,75 @@ python3 docs/test-evidence/n3w-t1-v3-1-kf199-option-c/run_feasibility.py --json
 - 第二轮 `option_c_prototype.py` SHA256：`6d94033f65e5e8e89409b9a9590b09dc58a681525407ef4d08026c7b488fb528`
 - 第二轮 `run_feasibility.py` SHA256：`5784a10f0ac8cfc1e38da3175e1c9c88a570d9de47086fb3035e3adcb9d7a9cd`
 - 当前门禁状态：`PRODUCT_IMPLEMENTATION=HOLD` · `MERGE_ALLOWED=false`（等待 [GPT] 第二轮独立复核及用户下一步指令）
+
+---
+
+## 9. 第三轮极简收口与真实 `systemd`（PID 1）可行性验证（基于 `1a0879b` 追加）
+
+- 日期：2026-12-25 UTC
+- 父提交：`1a0879b1406833f6913724966d16caee32a3d2bb`（完整保留第一轮 14/14 与第二轮 21/21 全部记录与证据）
+- 状态：`STATUS=FEASIBILITY_ONLY` · `PYTHON_PROTOTYPE_FROZEN=true` · `PRODUCT_IMPLEMENTATION=HOLD` · `PHYSICAL_USE_READY=false` · `MERGE_ALLOWED=false`
+- 护栏核对：Python 原型在此正式封板，仍严格保持 **3 个派生逻辑状态 + 2 类锁**（维护锁 -> 状态目录锁），**零产品代码改动、零第三类锁、零长期 Controller 锁、零假 `systemd` 模拟器**。
+
+### 9.1 第一部分：Python 隔离原型最终收口（`1a0879b` 负对照 -> 极简收口）
+
+先在未改动的 `1a0879b` 上复现 R-04A、R-04B、R-01A、R-01B 四个反例（负对照证据 `EV-20261225-006`），随后仅对 `option_c_prototype.py` 做最小收口（**`+74 / -12` 行**），并在 `run_feasibility.py` 新增 4 项用例（**`+369 / -12` 行**，共 25 项，按实测如实标注状态，不凑全绿；证据 `EV-20261225-007`）：
+
+| 编号 / 用例 | `1a0879b` 修复前复现结果 | 本轮最小收口处理 | 实测结果与诚实状态 |
+|---|---|---|---|
+| **R-04A / `C-01.7`** | 不传 `fail_stage`、在 `os.fsync(dir_fd)` 注入真实 `EIO`：`issue_trial` 误报 `updater_persist_failed_io`，未触发就地吊销，后续消费放行 `candidate` | `atomic_write_json()` 内部按实际执行阶段变量 `stage`（`write`/`file_fsync`/`replace`/`dir_fsync`）分类错误，彻底与测试标签 `fail_stage` 解耦 | **`PASS`**：无 `fail_stage` 注入真实 `dir_fsync` `EIO` 准确返回 `updater_persist_failed_dir_fsync`（`stage="dir_fsync"`），触发就地吊销（`remaining=0`），候选启动 `0` 次 |
+| **R-04B / `C-01.8`** | `dir_fsync` 失败且补偿吊销 `write` 失败：`except OptionCError: pass` 静默吞错，仅抛出 `dir_fsync` 错误，磁盘留存 `remaining=1` | 删除静默吞错，双故障时显式抛出 `updater_persist_uncertain_dir_fsync_and_revoke_failed`（完整保留 `primary_error`、`compensating_error` 并置 `allow_service_restart=false`），禁止激活流程继续主动重启服务；**不引入 2PC 或第三把锁** | **`DESIGN_DECISION_REQUIRED`**：子项 1（补偿成功，候选启动 `0`）、子项 2（双故障明确报错、主动重启 `0`）、子项 3（存储持续 `EIO` 被消费前 `dir_fsync` 屏障拦截、候选启动 `0`）均 **`PASS`**；子项 4（双故障后存储自愈且磁盘留存已替换完整 `remaining=1` 票据时，若外部发生无关重启会消费该唯一只读试用机会）如实标记 **`DESIGN_DECISION_REQUIRED`**，待人工/评审决策是否接受或定义 V3.1 策略 |
+| **R-01A / `C-02.11`** | 旧恢复任务在 `tx1` 进程退出后、清理 `socket_path` 前暂停，跨 `tx2` 复苏后无条件 `unlink()` 删掉 `tx2` 监听套接字（`tx2_ipc_health_ok=false`） | 新增 `_unlink_socket_if_owned()`，在 `stop_current()` 与 `stop_verified_target()` 中仅当 `official-service.json` 仍归属已停止旧 PID 且套接字 `(st_dev, st_ino)` 未变时才清理路径 | **`PASS`**：跨 `tx2` 复苏后 `tx2` 新候选进程存活、套接字 inode 未变、正式 IPC 健康与转正后业务写入均正常 |
+| **R-01B / `C-02.12`** | 旧恢复任务拿到 `consume_for_ipc_launch` 最终启动决定后暂停，跨 `tx2` 复苏后迟到拉起旧 `1.0.0` 进程覆盖 `tx2` 的 `1.2.0` 监听套接字 | **遵守护栏不在 Python 原型中编造假 `systemd` 作业调度器**，保留该反例记录并移交真实 `systemd` Socket Activation（`SYS-04`）验证 | **`NOT_PROVEN`**（Python 原型反例已复现留痕，移交真实 `systemd` `SYS-04`） |
+
+**第一部分 25 项状态总表**（运行命令：`python3 docs/test-evidence/n3w-t1-v3-1-kf199-option-c/run_feasibility.py --json`，总耗时 `32.972s`）：
+- 原有 21 项回归（`C-01.1`~`C-01.6`、`C-02.1`~`C-02.10`、`C-03.1`~`C-03.5`）：**21/21 `PASS`**
+- 新增 4 项收口：`C-01.7` **`PASS`**、`C-01.8` **`DESIGN_DECISION_REQUIRED`**、`C-02.11` **`PASS`**、`C-02.12` **`NOT_PROVEN`**
+- 合计：**23 `PASS` / 0 `FAIL` / 1 `DESIGN_DECISION_REQUIRED` / 1 `NOT_PROVEN`**（原型代码到此封板）。
+
+### 9.2 第二部分：真实 `systemd`（PID 1）环境核查与 `SYS-01 ~ SYS-05` 实测
+
+#### 环境只读核查结果
+- `PID 1` 进程：`/sbin/init`（`comm=systemd`）
+- `systemd` 版本：`systemd 255 (255.4-1ubuntu8.18)`
+- `/run/systemd/system`：存在（`systemctl is-system-running` = `running`）
+- 隔离运行权限：具备通过 `sudo` 在 `/run/systemd/system/` 创建并清理 `n3w-kf199-exp-*` 临时运行期单元的权限（**绝不触碰 `/etc/systemd/system`、任何产品单元或生产路径**）
+
+#### 归档的轻量 `systemd` 验证脚本（`systemd_exp/`）
+- `docs/test-evidence/n3w-t1-v3-1-kf199-option-c/systemd_exp/cleanup_systemd_exp.sh`（27 行）：完整停止、移除 `n3w-kf199-exp-*` 运行期单元、`daemon-reload` 并删除 `/tmp/n3w-kf199-exp`
+- `docs/test-evidence/n3w-t1-v3-1-kf199-option-c/systemd_exp/systemd_ipc_slot.py`（265 行）：基于 `LISTEN_PID`/`LISTEN_FDS=1`/`fd/3` Socket Activation 的极简启动器与 `oneshot` 恢复入口（直接复用 `option_c_prototype.py`）
+- `docs/test-evidence/n3w-t1-v3-1-kf199-option-c/systemd_exp/run_systemd_feasibility.py`（540 行）：安装 4 个临时运行期单元、执行 `SYS-01 ~ SYS-05` 并在 `finally` 中自动清理
+
+复跑命令：
+
+```bash
+python3 docs/test-evidence/n3w-t1-v3-1-kf199-option-c/systemd_exp/run_systemd_feasibility.py
+```
+
+#### `SYS-01 ~ SYS-05` 真实 `systemd 255` 实测结果（证据 `EV-20261225-008`）
+
+| 编号 | 验证目标 | 真实 `systemd 255` 原始观测结果 | 诚实状态 |
+|---|---|---|---|
+| **`SYS-01`** | 恢复单元 `Type=oneshot` 单实例串行 + 定时与人工 CLI 统一入口 | 4 路并发 `systemctl start n3w-kf199-exp-recovery.service` 合并串行执行，再叠加 `n3w-kf199-exp-recovery.timer`（`Triggers=n3w-kf199-exp-recovery.service`）：共 2 次串行运行，`max_concurrent_overlap=1`（重叠 `0`） | **`PASS`** |
+| **`SYS-02`** | 已发出的迟到 `restart` 作业跨事务是否干扰新事务 | 在 `tx2` 候选 `1.2.0`（`MainPID=32404`）健康运行期间，未终止的旧事务迟到发出 `systemctl restart n3w-kf199-exp-ipc.service`：**真实 `systemd 255` 无条件终止了 `tx2` 的 `1.2.0` 进程**并重启回 `accepted 1.0.0`（`MainPID=32410`）。安全性底线未破（`1.2.0` 启动 `1` 次、脏写 `0` 次），但严格“旧请求不切断新事务”不满足 | **`FAIL`**（真实反例已留痕；需决策是否将激活控制器本身纳入单实例 `systemd Type=oneshot` 单元由 cgroup 强杀兜底，或在 V3.1 中明确允许该场景安全回退） |
+| **`SYS-03`** | 上一轮服务切换未结束时阻止下一轮签票 | 注入 `1.2s` 慢停期间观测到真实状态 `ActiveState=deactivating`、`SubState=stop-sigterm`、`pending_jobs_observed=1`，`issue_trial` 被可靠拒绝（`updater_service_switch_in_progress`）；切换完成后签票成功 | **`PASS`** |
+| **`SYS-04`** | `systemd` Socket Activation 与监听入口所有权（验证 R-01A / R-01B） | `n3w-kf199-exp-ipc.socket` 全程独占套接字 inode `52314` 及文件系统 `(st_dev, st_ino)`，跨 `1.0.0 -> 1.1.0 -> 1.0.0` 重启 100% 不变；脱离 `systemd` 的裸进程无 `LISTEN_FDS=1` 直接退出（`rc=2`，`ha_ota_ipc_socket_activation_required`），根除 R-01A 与裸进程 R-01B 接管 | **`PASS`** |
+| **`SYS-05`** | `MainPID`、实际程序身份与正式监听身份一致核验及失效拒写 | 真实 `systemctl show -p MainPID --value`（`32410`）+ `/proc/<MainPID>/fd/3` inode + SHA-256 放行官方 `1.0.0` 写入；同版同 SHA-256 的第二进程及停服后（`MainPID=0`）均立即拒写（`updater_ipc_not_official_instance`） | **`PASS`** |
+
+- **清理验证**：`cleanup_rc=0`、`remaining_exp_units=""`、`exp_tmp_removed=true`（零残留临时单元与临时目录）。
+- **额外实测发现（供 T1 落地参考）**：在连续 4 秒内执行 5 次服务重启时，真实 `systemd 255` 默认 `StartLimitBurst=5 / StartLimitIntervalSec=10s` 触发了 `Failed with result 'start-limit-hit'`；产品实施阶段（`T1-C02`）须结合真实试用/回退频率校准 `StartLimitBurst`，避免正常连续演练或快速回退误触限速锁死。
+
+### 9.3 第三轮改动行数统计与证据索引
+
+- 本轮原型改动行数：`option_c_prototype.py` **`+74 / -12`** 行（正式封板）；`run_feasibility.py` **`+369 / -12`** 行；新增轻量 `systemd_exp/` 3 个文件共 `832` 行（含清理脚本 27 行）。
+- `TEST_EVIDENCE_IDS=EV-20261225-006,EV-20261225-007,EV-20261225-008`（全周期累计 `EV-20261225-001` ~ `EV-20261225-008`）
+- 封板文件 SHA256：
+  - `option_c_prototype.py`: `50c4af1b1e11f8a41acdcf4b75ea03ea11458b12d7a7bfcdc7d94b3662c5c46e`
+  - `run_feasibility.py`: `647ccf268025a9c4f19b006af1b8c8d0215c7de01e2ed36a10d5b9eb8985700e`
+  - `systemd_exp/systemd_ipc_slot.py`: `25fb8ba366c0ad8431f0e471236cc6456413e70a16be361719911a85ccef9482`
+  - `systemd_exp/run_systemd_feasibility.py`: `93e71d3924238c15832221f7f80164ca5f3ea648c14ab11446c5c1622e3a3754`
+- **待拍板与移交项**：
+  1. **`C-01.8`（`DESIGN_DECISION_REQUIRED`）**：双持久化故障后若存储自愈、磁盘留存已替换完整 `remaining=1` 票据的极窄窗口，确认 V3.1 是否接受“不引入 2PC/第三把锁，且不主动重启，仅在外部无关重启时最多只读试用 1 次”的边界，或给出替代决策。
+  2. **`SYS-02`（`FAIL` 真实反例）**：未终止旧激活控制器迟到发出 `systemctl restart` 会安全回退并切断新事务 `tx2` 候选；建议评审是否将激活控制器本身纳入单实例 `systemd Type=oneshot` 单元（由 `systemd` cgroup 在超期/启动下轮前强制终止旧控制器）以零新增锁解决该反例，或明确接受安全回退。
+  3. **仍待实机 `T1-C01 ~ T1-C05` 验证项**：`Type=notify` 与 `WatchdogSec`、真实物理断电块层落盘、ARM64 备用 T1 实机、`SO_PEERCRED` (`uid=999`)、真实 `Manager`/`Broker`/`HA` 容器及存量 9 阶段迁移。
+- **当前门禁状态**：`PRODUCT_IMPLEMENTATION=HOLD` · `PHYSICAL_USE_READY=false` · `MERGE_ALLOWED=false`（等待第三轮复核与设计拍板）。

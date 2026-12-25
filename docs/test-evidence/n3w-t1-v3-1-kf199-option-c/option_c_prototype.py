@@ -82,9 +82,10 @@ WRITE_IPC_OPERATIONS = frozenset(
 class OptionCError(RuntimeError):
     """Fail-closed error carrying a machine-checkable error code."""
 
-    def __init__(self, code: str) -> None:
+    def __init__(self, code: str, *, details: dict[str, Any] | None = None) -> None:
         super().__init__(code)
         self.code = code
+        self.details = details or {}
 
 
 class LockBusyError(OptionCError):
@@ -380,6 +381,7 @@ def atomic_write_json(
     fd, tmp_path = tempfile.mkstemp(prefix=f".{filename}.", dir=root)
     tmp_name = Path(tmp_path).name
     replaced = False
+    stage = "write"
     try:
         with os.fdopen(fd, "wb") as stream:
             os.fchmod(stream.fileno(), 0o600)
@@ -387,18 +389,24 @@ def atomic_write_json(
                 raise OSError(errno.EIO, "injected write failure")
             stream.write(encoded)
             stream.flush()
+            stage = "file_fsync"
             if fail_stage == "file_fsync":
                 raise OSError(errno.EIO, "injected file fsync failure")
             os.fsync(stream.fileno())
+        stage = "replace"
         if fail_stage == "replace":
             raise OSError(errno.EIO, "injected os.replace failure")
         os.replace(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         replaced = True
+        stage = "dir_fsync"
         if fail_stage == "dir_fsync":
             raise OSError(errno.EIO, "injected dir fsync failure")
         os.fsync(dir_fd)
     except OSError as exc:
-        raise OptionCError(f"updater_persist_failed_{fail_stage or 'io'}") from exc
+        raise OptionCError(
+            f"updater_persist_failed_{stage}",
+            details={"stage": stage, "errno": exc.errno, "strerror": exc.strerror},
+        ) from exc
     finally:
         if not replaced:
             Path(tmp_path).unlink(missing_ok=True)
@@ -583,8 +591,17 @@ def issue_trial(
                         revoked_record,
                         fail_stage=fallback_fail_stage,
                     )
-                except OptionCError:
-                    pass
+                except OptionCError as comp_err:
+                    raise OptionCError(
+                        "updater_persist_uncertain_dir_fsync_and_revoke_failed",
+                        details={
+                            "primary_error": err.code,
+                            "primary_details": err.details,
+                            "compensating_error": comp_err.code,
+                            "compensating_details": comp_err.details,
+                            "allow_service_restart": False,
+                        },
+                    ) from comp_err
             raise
         return new_record
 
@@ -1174,10 +1191,51 @@ class RealProcessServiceHandle:
                 pass
         meta_path.unlink(missing_ok=True)
 
+    def _owned_socket_fs_stat(self, pid: int | None) -> tuple[int, int] | None:
+        if pid is None:
+            return None
+        try:
+            meta = read_official_service_meta(self.run_root)
+        except OptionCError:
+            return None
+        if meta.get("pid") != pid:
+            return None
+        return (int(meta["socket_fs_dev"]), int(meta["socket_fs_ino"]))
+
+    def _unlink_socket_if_owned(
+        self,
+        *,
+        expected_pid: int | None,
+        expected_fs_stat: tuple[int, int] | None,
+    ) -> bool:
+        """R-01A fix: Unlink socket_path ONLY if it still belongs to the stopped process/inode."""
+        if expected_pid is None or expected_fs_stat is None:
+            return False
+        meta_path = self.run_root / OFFICIAL_SERVICE_META_NAME
+        if meta_path.exists():
+            try:
+                cur_meta = read_official_service_meta(self.run_root)
+                if cur_meta.get("pid") != expected_pid:
+                    return False
+            except OptionCError:
+                return False
+        try:
+            cur_st = os.lstat(self.socket_path)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return False
+        if (cur_st.st_dev, cur_st.st_ino) != expected_fs_stat:
+            return False
+        self.socket_path.unlink(missing_ok=True)
+        return True
+
     def stop_current(self, *, timeout_s: float = 2.0) -> None:
         stopped_pid: int | None = None
+        owned_fs_stat: tuple[int, int] | None = None
         if self.proc is not None:
             stopped_pid = self.proc.pid
+            owned_fs_stat = self._owned_socket_fs_stat(stopped_pid)
             if self.proc.poll() is None:
                 self.proc.terminate()
                 try:
@@ -1188,7 +1246,7 @@ class RealProcessServiceHandle:
             self.proc = None
             self.identity = None
         self._clear_official_meta(only_if_pid=stopped_pid)
-        self.socket_path.unlink(missing_ok=True)
+        self._unlink_socket_if_owned(expected_pid=stopped_pid, expected_fs_stat=owned_fs_stat)
 
     def stop_verified_target(
         self,
@@ -1199,7 +1257,8 @@ class RealProcessServiceHandle:
     ) -> str:
         """R-01 fix: Stop ONLY if the currently running process belongs to expected_tx_id.
 
-        Never blindly kills a newly switched transaction's candidate or unrelated process.
+        Never blindly kills a newly switched transaction's candidate or unrelated process,
+        and never unlinks socket_path unless ownership still matches the stopped process/inode.
         Returns one of: "stopped", "no_process", "foreign_target_protected".
         """
         proc = self.proc
@@ -1228,6 +1287,7 @@ class RealProcessServiceHandle:
             return "no_process"
 
         pid = proc.pid
+        owned_fs_stat = self._owned_socket_fs_stat(pid)
         proc.terminate()
         try:
             proc.wait(timeout=timeout_s)
@@ -1239,7 +1299,7 @@ class RealProcessServiceHandle:
             self.proc = None
             self.identity = None
         self._clear_official_meta(only_if_pid=pid)
-        self.socket_path.unlink(missing_ok=True)
+        self._unlink_socket_if_owned(expected_pid=pid, expected_fs_stat=owned_fs_stat)
         return "stopped"
 
     def _spawn_from_decision(
