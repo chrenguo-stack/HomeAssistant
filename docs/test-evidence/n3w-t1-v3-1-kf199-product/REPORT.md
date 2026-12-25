@@ -77,3 +77,45 @@
   - `T1-C03`：实测激活器被杀/持锁卡死后 `n3w-t1-updater-recovery.timer` 独立恢复；
   - `T1-C04`：签票、消费、转正、撤权及清票 5 个落盘断点物理断电与冷启续办；
   - `T1-C05`：新装、存量两步 `Type=exec -> Type=notify` 迁移与旧版回退兼容性及 Manager/Broker/HA 回归。
+
+---
+
+## 5. 第一轮定向修复与正式入口复验（`PROD-FIX-01` ～ `PROD-FIX-06`，`[AGY]` 工程自检）
+
+- **承接复核结论**：针对 `37f3af96d9a9b2903de0f3461aac0b8816c69213` 的独立复核结论（`CHANGES_REQUIRED`，4 P0 + 2 P1），基于分支 `feat/n3w-t1-v3-1-kf199-option-c` 追加可独立回退的产品修复提交 `694d60a2cafb6dfc5fa6c5985b49e9b724eea5ec`（Tree SHA：`1caa03b4bbf14ce02c7be199371cb4039fb5d65f`）。
+- **新增证据 ID**：`EV-20261225-013`（`37f3af96` 原始 7/7 红灯基线复现，`outcome=FAIL`）、`EV-20261225-014`（完整依赖 `.venv` 全量 10 套 610 passed / 1 skipped / 0 failed + 7 项独立复核测试连续 2 轮 7/7 PASS）、`EV-20261225-015`（真实 `systemd 255` 正式 CLI 入口 `PROD-SYS-01～13` 13/13 PASS、锁内 `systemctl=0`、`cleanup_ok=true`）。
+- **门禁状态保持不变**：`KF_199=OPEN` · `PHYSICAL_USE_READY=false` · `MERGE_ALLOWED=false` · `PRODUCTION_AUTHORITY=false`。
+
+### 5.1 先红后绿基线复现与 `PROD-FIX-01` ～ `PROD-FIX-06` 修复清单
+
+原始红灯复现留档：`red_repro_review_37f3af96.txt`（未改产品代码在 `37f3af96` 上复现 7/7 FAIL，exit code 1）；修复后两轮绿灯与全量回归留档：`green_regression_694d60a2.txt`（Commit A `694d60a2` 连续两轮 7/7 PASS）。
+
+| 修复项 | 级别 | 产品改动定位（文件 / 函数 / 行号） | 红灯基线（`37f3af96`） | 绿灯复验（`694d60a2`） |
+|---|---|---|---|---|
+| **PROD-FIX-01** | P0 | `tools/n3w_t1_core_updater_bootstrap.py`：`_require_controller_unit`（L1934）、`delegate_controlled_unit`（L1945）、`HostRuntime.trigger_recovery_unit`（L2144）、`controlled_restart_ipc`（L2158）、`_revoke_failed_activation_for_recovery`（L2300）、`_finish_recovery`（L2318）、`activate_trial`（L2439）、`resume_recovery`（L2581）、`main`（L2616）；`infra/n3w-t1/systemd/n3w-t1-updater-activate.service`（增加 `OnFailure=n3w-t1-updater-recovery.service`） | `test_inactive_controller_cgroup` FAIL（非归属控制器到达 `restart_ipc`） | 7/7 + `PROD-SYS-11`/`13` PASS（默认强制校验期望单元 cgroup；激活失败仅锁内吊销 Step 1 并委托独立 `recovery.service` 在自身 cgroup 执行 Steps 2-4） |
+| **PROD-FIX-02** | P0 | `tools/n3w_t1_core_updater_bootstrap.py`：`_verify_formal_ipc_launch_context`（L1963）、`main`（L2616，消费前前置校验 `LISTEN_PID`/`LISTEN_FDS`/`fd/3` 监听 UNIX 套接字及 `ipc_unit` cgroup，无调试后门） | `test_non_socket_launch` FAIL（无 socket activation 仍消费 `1→0` 并尝试 `execve`） | 7/7 + `PROD-SYS-12` PASS（报错 `updater_ipc_socket_activation_required`，`remaining_attempts=1`、候选启动 0 次） |
+| **PROD-FIX-03** | P0 | `tools/n3w_t1_core_updater_bootstrap.py`：`_read_trial_authorization_locked`（L680）、`_ensure_trial_authorization_binding_locked`（L719）、`_verify_trial_authorization_binding_locked`（L775）、`_cleanup_trial_authorization_locked`（L801）、`_issue_trial_locked`（L1095）、`select_updater_with_context`（L1513）、转正/回退终态后清理授权文件；升级 `test_fix02` 移除手工回写并接入真实重启计数 | `test_a2_changed_authority` FAIL（篡改原授权 `manifest_sha256` 后仍选候选） | 7/7 + `test_prod_fix03`（6 组正负对照）+ `test_fix02` PASS（自然 `['dir','file']` 双故障保留票据，存储恢复端到端重核原授权与清单绑定） |
+| **PROD-FIX-04** | P0 | `tools/n3w_t1_core_updater_bootstrap.py`：`_issue_trial_locked`（L1095 验权即锚定绝对单调/墙钟上限，水位后落盘前复核）、`select_updater_with_context`（L1513 重校验前置至写 `1→0` 前，写前与落盘后双次复核单调时钟且越界绝不补票）、`main`（L2616 `execve` 前最终复核） | `test_expiry_during_watermark` 与 `test_consume_expiry_during_checks` FAIL | 7/7 + `test_prod_fix04`（含写前、落盘后、`execve` 前三点越界）PASS（0 候选启动、绝不恢复已消费次数） |
+| **PROD-FIX-05** | P1 | `tools/n3w_t1_core_updater_bootstrap.py`：`registered_maintenance_idle`（L273，缺维护目录直接 fail-closed 报 `updater_registered_maintenance_missing`，运行时绝不自动 `mkdir`）；`tools/n3w_t1_core_updater_ha_recovery_deploy.py`：`_enroll_factory`（L930 创建维护目录）、`install_factory`（L1043 仅空白主机首次登记允许缺失） | `test_missing_maintenance` FAIL（缺目录静默 `yield` 无锁放行） | 7/7 + `test_prod_fix05` PASS（明确拒绝、不建目录、0 签票） |
+| **PROD-FIX-06** | P1 | `tools/n3w_t1_core_updater_self_update.py`：`arm_local_updater_trial`（L305，外层单次连续 `maintenance_lock`，将 OpenSSL 验签、归档检查、非 pyz 校验与候选暂存移出 `store.lock()`，末尾毫秒级 `store.lock()` 短锁复核后原子签票） | `test_preflight_lock` FAIL（OpenSSL 验签时持有 `state_dir_lock`） | 7/7 + `test_prod_fix06`（慢验签期间并发独立恢复线程立即获取 `state_dir_lock`）PASS |
+
+### 5.2 完整依赖 10 套软件回归与 Docker 路径兼容修复（Commit A `694d60a2`，`EV-20261225-014`）
+
+- 将 `tools/n3w_t1_core_updater_ha_recovery_deploy.py` 中的 `/usr/bin/docker` 提取为模块常量 `DOCKER_BIN`（L333），并在 `tests/tools/test_n3w_t1_core_updater_ha_recovery_deploy.py` 的 `test_runtime_candidate_preserves_production_hybrid_binding_contract` 中通过 `shutil.which("docker")` 注入，消除跨环境路径硬编码。
+- 在完整依赖 `.venv`（含 `pytest`、`paho-mqtt`、`jsonschema`、`cryptography`、`pyyaml`）与 `umask 022` 下执行全部 10 套不重叠 updater 套件（0 deselected）：**610 passed, 1 skipped（缺少外部冻结 HA 归档）, 0 failed**；原被排除的 2 项 `test_empty_factory_composes_and_retries_with_real_manager[False/True]` 与 `test_runtime_candidate_preserves_production_hybrid_binding_contract` 全部 **PASS**。
+- 独立复核脚本 `test_kf199_product_review.py` 在 Commit A 上连续执行两轮：**Round 1: 7 passed (1.01s)**、**Round 2: 7 passed (1.37s)**。
+
+### 5.3 真实 `systemd 255` 正式入口复验（Commit A `694d60a2`，`EV-20261225-015`）
+
+- 更新 `tests/tools/verify_kf199_option_c_systemd.py`：移除绕开正式入口的 `_helper_*` 快捷路径，隔离单元直接由 `infra/n3w-t1/systemd/n3w-t1-*` 正式模板派生，所有 IPC / 激活 / 恢复服务统一执行正式 `boot.main(...)` 入口（`official_entry_used=true`）。
+- 原始证据文件：`SYSTEMD_PRODUCT_EVIDENCE.json`（退出码 `0`，**13/13 PASS**）：
+  - `PROD-SYS-01` ～ `PROD-SYS-10`：全部 **PASS**（含 `PROD-SYS-01`/`04` 验证终态自动清理 `updater-trial-authorization.json`）。
+  - `PROD-SYS-11`（新增负向）：直接 CLI 与异单元 `systemd-run --unit=n3w-kf199-prodtest-foreign.service` 调用 `--activate-updater-trial` / `--recover-updater` / `--resume-updater-recovery` 6/6 全部拒斥（`updater_controller_unit_mismatch`），0 次 IPC 重启，状态文件字节零变更 -> **PASS**。
+  - `PROD-SYS-12`（新增负向）：缺失 socket activation 直接调用正式 `boot.main(["--serve-ipc"])` 拒斥（`updater_ipc_socket_activation_required`），`remaining_attempts` 保持 `1`，候选启动 `0` 次 -> **PASS**。
+  - `PROD-SYS-13`（新增委托）：真实 `activate.service` 内候选校验失败后，在短锁内吊销 Step 1 并经 `trigger_recovery_unit()` 正常委托独立 `recovery.service` 在其自身 cgroup 完成 Steps 2–4（`recovery_unit_result.Result=success`、`ExecMainStatus=0`、`final_accepted_version=1.0.0`、`watermark_preserved=1.1.0`、`grant_cleaned=true`、`ipc_healthy=true`）-> **PASS**。
+- 锁内 `systemctl` 审计实测：**`audit_systemctl_calls_inside_state_dir_lock=0`**；清理前后核查：**`cleanup_ok=true`**（`unit_files_remaining=[]`、`loaded_units_remaining=[]`、`work_root_exists=false`）；`product_sha256` 完整绑定 Commit A 全部 5 个产品 Python 模块及 3 个正式 systemd 单元模板。
+
+### 5.4 `.github/workflows/` 触发策略只读核查结论
+
+对 `.github/workflows/` 下全部 84 个工作流只读排查（未改动任何工作流文件）：涉及 updater / bootstrap / 安全门禁的 6 个工作流（`n3w-t1-core-updater-homeassistant-target-binding-ci.yml`、`n3w-t1-core-updater-manager-a-to-b-ci.yml`、`n3w-t1-fresh-bootstrap-deployable-payload-ci.yml`、`n3w-t1-fresh-install-exact-arm64-ci.yml`、`n3w-t1-ha-bootstrap-isolated-ci.yml`、`public-repository-safety-ci.yml`）仅在 `pull_request`、`workflow_dispatch`、`workflow_call` 或 `push: branches: [main]` 时触发，未对 `feat/*` 分支直接 push 开放触发；因此在未开 PR 的情况下直接推送 `feat/n3w-t1-v3-1-kf199-option-c` 不触发 GitHub Actions 属于仓库既有策略行为。
+

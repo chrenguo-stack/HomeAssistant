@@ -9,8 +9,10 @@
     },
     "pre_cleanup": {
       "loaded_units_remaining": [
-        "n3w-kf199-prodtest-ipc.service loaded active running KF-199 Product Isolated Test IPC Service",
-        "n3w-kf199-prodtest-ipc.socket  loaded active running KF-199 Product Isolated Test IPC Socket"
+        "\u25cf n3w-kf199-prodtest-activate.service loaded failed   failed  Single-instance T1 Updater trial activation controller",
+        "n3w-kf199-prodtest-ipc.service      loaded active   running N3-W Home Assistant OTA host request service",
+        "n3w-kf199-prodtest-recovery.service loaded inactive dead    Reconcile the independent T1 Updater activation record",
+        "n3w-kf199-prodtest-ipc.socket       loaded active   running N3-W Home Assistant OTA local control socket"
       ],
       "unit_files_remaining": [
         "n3w-kf199-prodtest-activate.service",
@@ -24,7 +26,7 @@
   },
   "host": {
     "platform": "Linux-6.18.65-x86_64-with-glibc2.39",
-    "python": "3.12.16",
+    "python": "3.12.3",
     "systemd_version": "systemd 255 (255.4-1ubuntu8.18)"
   },
   "isolated_units_template_keys": [
@@ -34,13 +36,17 @@
     "n3w-kf199-prodtest-recovery.service",
     "n3w-kf199-prodtest-recovery.timer"
   ],
+  "official_entry_used": true,
   "overall_pass": true,
-  "pass_count": 10,
+  "pass_count": 13,
   "product_sha256": {
-    "tools/n3w_t1_core_updater_bootstrap.py": "7bb2f2b74f1c4c9c4dce31252fed5088ad20cb21a1f5892ee6f2613edc1cdeb9",
+    "infra/n3w-t1/systemd/n3w-t1-ha-ota-ipc.service": "1ec7d30a6faedc3a16ae92215e1d376fad59d205fdb060885f8440358c7ac9da",
+    "infra/n3w-t1/systemd/n3w-t1-updater-activate.service": "9e4643af3f320041409f709352704804bd158c8c1b308bbedb5b250dc2ab4803",
+    "infra/n3w-t1/systemd/n3w-t1-updater-recovery.service": "b2a21ce9a4234ad5319062b8f277fc4dfb15929ce554f2a5a8dc02cc495ab725",
+    "tools/n3w_t1_core_updater_bootstrap.py": "60542fc6a17be2677f55784ee4f9c491cae10baac4e75770a772c13d4b1c164c",
     "tools/n3w_t1_core_updater_ha_ipc.py": "46cebe020828ff8e4cd08f7a5d9d7e6850542c48c1d89b6a338641a6a1706af5",
-    "tools/n3w_t1_core_updater_ha_recovery_deploy.py": "3814557374b4c4f7d2e9d335e33eb247e833e70a0085248eafa46b26a1809b69",
-    "tools/n3w_t1_core_updater_self_update.py": "efad4cf107fb363282642c2aefe9881125d4c74d8ee09f5fd9e71034035ca1ee",
+    "tools/n3w_t1_core_updater_ha_recovery_deploy.py": "d6154fc97b8db69856c48335636e1821d58bd7ca88ee8b88238f3a38262226a1",
+    "tools/n3w_t1_core_updater_self_update.py": "28e1d76585d758c9ce3167495a9f900f37fb20b91f84269096af608e8defb08a",
     "tools/n3w_t1_core_updater_v2_state.py": "f920a2ec8451d517871e3ea28e36e4c3abea80311ff6084290ca969b67a6242a"
   },
   "run_error": null,
@@ -48,10 +54,11 @@
     "PROD-SYS-01": {
       "accepted_version": "1.2.0",
       "frozen_pid_alive_after_stop": false,
-      "ipc_main_pid": "39272",
+      "grant_cleaned_after_commit": true,
+      "ipc_main_pid": "81381",
+      "official_activate_rc": 0,
       "ok": true,
-      "stopped_unit_result": "signal",
-      "tx2_phase": "COMMITTED"
+      "stopped_unit_result": "signal"
     },
     "PROD-SYS-02": {
       "after_drain_tx_id": "tx-prodsys02-drain",
@@ -64,9 +71,10 @@
       "tx3_accepted_version": "1.3.0"
     },
     "PROD-SYS-04": {
+      "grant_cleaned_after_recovery": true,
       "ok": true,
       "pre_expiry_kept_trial": true,
-      "recovery_elapsed_s": 3.928,
+      "recovery_elapsed_s": 2.572,
       "timer_recovered_while_maint_locked": true,
       "wedge_activate_state_during_recovery": "activating"
     },
@@ -157,7 +165,7 @@
     "PROD-SYS-07": {
       "audit_systemctl_calls_inside_state_dir_lock": 0,
       "audit_total_systemctl_calls": 1,
-      "official_main_pid": "40078",
+      "official_main_pid": "83201",
       "official_write_accepted": true,
       "ok": true,
       "rogue_rejection_code": "updater_ipc_not_official_instance"
@@ -190,7 +198,74 @@
       "post_timeout_restarted_accepted_1_0_0": true,
       "trial_timeout_exited_nonzero_75": true,
       "type_exec_prenotify_rollback_compat": true
+    },
+    "PROD-SYS-11": {
+      "cases": [
+        {
+          "cmd": "--activate-updater-trial",
+          "ok": true,
+          "rc": 1,
+          "stderr": "updater_controller_unit_mismatch",
+          "via": "direct_cli"
+        },
+        {
+          "cmd": "--activate-updater-trial",
+          "ok": true,
+          "rc": 1,
+          "via": "foreign_systemd_unit"
+        },
+        {
+          "cmd": "--recover-updater",
+          "ok": true,
+          "rc": 1,
+          "stderr": "updater_controller_unit_mismatch",
+          "via": "direct_cli"
+        },
+        {
+          "cmd": "--recover-updater",
+          "ok": true,
+          "rc": 1,
+          "via": "foreign_systemd_unit"
+        },
+        {
+          "cmd": "--resume-updater-recovery",
+          "ok": true,
+          "rc": 1,
+          "stderr": "updater_controller_unit_mismatch",
+          "via": "direct_cli"
+        },
+        {
+          "cmd": "--resume-updater-recovery",
+          "ok": true,
+          "rc": 1,
+          "via": "foreign_systemd_unit"
+        }
+      ],
+      "ipc_restarts_zero": true,
+      "ok": true,
+      "state_unchanged": true
+    },
+    "PROD-SYS-12": {
+      "candidate_launches": 0,
+      "ok": true,
+      "rc": 1,
+      "remaining_attempts_after": 1,
+      "stderr": "updater_ipc_socket_activation_required"
+    },
+    "PROD-SYS-13": {
+      "activate_unit_rc": 1,
+      "audit_systemctl_calls_inside_state_dir_lock": 0,
+      "final_accepted_version": "1.0.0",
+      "final_logical_state": "NORMAL",
+      "grant_cleaned": true,
+      "ipc_healthy": true,
+      "ok": true,
+      "recovery_unit_result": {
+        "ExecMainStatus": "0",
+        "Result": "success"
+      },
+      "watermark_preserved": "1.1.0"
     }
   },
-  "total_count": 10
+  "total_count": 13
 }

@@ -1,3 +1,8 @@
+### 2026-12-25 — KF-199 方案 C 最小产品实现第一轮定向修复 `PROD-FIX-01～06`（OPEN：4 P0 + 2 P1 全部收敛，完整依赖 10 套回归与真实 systemd 255 正式入口 13/13 复验通过，仍待独立复核与备用 T1 实机授权）
+
+- **承接与修复提交**：严格基于 `feat/n3w-t1-v3-1-kf199-option-c`（前序 HEAD `37f3af96`）追加独立产品修复提交 `694d60a2cafb6dfc5fa6c5985b49e9b724eea5ec`（Tree `1caa03b4bbf14ce02c7be199371cb4039fb5d65f`），保留极简架构（3 派生状态、2 类锁、唯一 `_issue_trial_locked`），完成 `PROD-FIX-01`（控制器 cgroup 强制校验 + 激活失败委托独立 `recovery.service` + `OnFailure`）、`PROD-FIX-02`（消费前强制 socket activation 校验）、`PROD-FIX-03`（原授权持久化绑定与 A2 恢复端到端重核，升级 `test_fix02`）、`PROD-FIX-04`（绝对单调截止锚定与写前/落盘后/`execve` 前复核）、`PROD-FIX-05`（缺维护锁目录 fail-closed）、`PROD-FIX-06`（OpenSSL 验签与暂存移出 `state_dir_lock` 短锁）及 `shutil.which("docker")` 兼容修复。
+- **证据与门禁**：[产品验证报告（含 §5 第一轮定向修复）](../test-evidence/n3w-t1-v3-1-kf199-product/REPORT.md) · 证据 ID：`EV-20261225-013`（`37f3af96` 7/7 红灯基线复现）、`EV-20261225-014`（完整 `.venv` 含 `paho-mqtt`/`jsonschema` 10 套回归 610 passed / 1 skipped / 0 failed + 7 项独立复核连续两轮 7/7 PASS）、`EV-20261225-015`（真实 `systemd 255` 正式 CLI 入口 `PROD-SYS-01～13` 13/13 PASS、锁内 `systemctl=0`、`cleanup_ok=true`）。继续保持 `KF_199=OPEN`、`PHYSICAL_USE_READY=false`、`MERGE_ALLOWED=false`、`PRODUCTION_AUTHORITY=false`。
+
 ### 2026-12-25 — KF-199 方案 C 最小产品实现（OPEN：云端产品回归与真实 systemd 255 隔离验证通过，待独立复核与备用 T1 `T1-C01～T1-C05` 实机授权）
 
 - **路线与范围**：用户正式批准路线 1 与 A2 授权语义；从干净 FIX-D 基线（`8969e599`）另开分支 `feat/n3w-t1-v3-1-kf199-option-c`，可独立回退产品提交 `120afd6a556f2a3e741809f4d6e6b8a650fd531c` 仅实施 KF-199 最小产品改动（3 派生状态、2 类锁、唯一签票核心 `_issue_trial_locked`、FIX-01～FIX-05、A2 双故障语义、主循环 `sd_notify`/看门狗与 `Type=exec` 回退兼容），未触碰其余 12 项整改。
