@@ -253,16 +253,20 @@ def test_fix02_a2_dual_persistence_fault_and_storage_recovery_lifecycle(tmp_path
     sb = _init_sandbox(tmp_path)
     real_sync = os.fsync
     storage_broken = True
-    dir_eio_count = 0
-    active_restarts = 0
+    faults: list[str] = []
+    active_restarts: list[str] = []
 
-    def failing_dir_fsync(fd: int) -> None:
-        nonlocal dir_eio_count
-        if storage_broken and stat.S_ISDIR(os.fstat(fd).st_mode):
+    def failing_dir_then_file_fsync(fd: int) -> None:
+        if storage_broken:
             rec = json.loads((sb.state_root / boot.ACTIVATION_RECORD).read_bytes())
             if rec.get("trial") is not None:
-                dir_eio_count += 1
-                raise OSError(errno.EIO, "injected persistent directory fsync failure")
+                mode = os.fstat(fd).st_mode
+                if not faults and stat.S_ISDIR(mode):
+                    faults.append("dir")
+                    raise OSError(errno.EIO, "injected primary directory fsync failure")
+                if faults == ["dir"] and stat.S_ISREG(mode):
+                    faults.append("file")
+                    raise OSError(errno.EIO, "injected compensating revoke file fsync failure")
         real_sync(fd)
 
     fn = boot.issue_trial_systemd_guarded if via_guarded else boot.issue_trial
@@ -270,8 +274,13 @@ def test_fix02_a2_dual_persistence_fault_and_storage_recovery_lifecycle(tmp_path
     if via_guarded:
         opts.update(query_runner=_review_query("normal"), allow_self_activate_unit=True)
 
-    # 1. Dual persistence fault: primary dir_fsync EIO + compensating revoke dir_fsync EIO.
-    with patch.object(os, "fsync", failing_dir_fsync):
+    # 1. Dual persistence fault: primary dir_fsync EIO + compensating revoke file_fsync EIO.
+    # Compensating file_fsync fails BEFORE os.replace, naturally preserving visible remaining_attempts=1
+    # on disk without any manual file tampering!
+    with (
+        patch.object(os, "fsync", failing_dir_then_file_fsync),
+        patch.object(boot.HostRuntime, "restart_ipc", side_effect=lambda self: active_restarts.append("restart")),
+    ):
         with pytest.raises(boot.BootstrapError) as exc_info:
             fn(
                 sb.state_root,
@@ -286,21 +295,20 @@ def test_fix02_a2_dual_persistence_fault_and_storage_recovery_lifecycle(tmp_path
         err = exc_info.value
         assert err.code == "updater_persist_uncertain_dir_fsync_and_revoke_failed"
         assert err.details["primary_error"] == "updater_persist_failed_dir_fsync"
-        assert err.details["compensating_error"] == "updater_persist_failed_dir_fsync"
+        assert err.details["compensating_error"] == "updater_persist_failed_file_fsync"
         assert err.details["persistence_uncertain"] is True
         assert err.details["restart_forbidden"] is True
-        assert dir_eio_count >= 2
+        assert faults == ["dir", "file"]
         # Failing flow MUST NOT trigger active restart.
-        assert active_restarts == 0
+        assert active_restarts == []
 
-        # 2. While storage remains broken (file_fsync fails before replace, leaving visible
-        # remaining_attempts=1 from an A2 dual-fault where compensating revoke failed at file_fsync):
-        # candidate starts = 0, business writes = 0!
+        # Natural on-disk state preserves remaining_attempts=1 & original deadline=1045 (NO manual rewrite!).
         cur = json.loads((sb.state_root / boot.ACTIVATION_RECORD).read_bytes())
-        cur["trial"]["remaining_attempts"] = 1
-        cur["trial"]["deadline_monotonic"] = 1045
-        _write_json(sb.state_root / boot.ACTIVATION_RECORD, cur)
+        assert cur["trial"]["remaining_attempts"] == 1
+        assert cur["trial"]["deadline_monotonic"] == 1045
+        assert (sb.state_root / boot.TRIAL_AUTHORIZATION_RECORD).is_file()
 
+        # 2. While storage remains broken: candidate starts = 0, business writes = 0!
         def failing_all_fsync(fd: int) -> None:
             if storage_broken:
                 raise OSError(errno.EIO, "injected persistent storage EIO")
@@ -314,8 +322,8 @@ def test_fix02_a2_dual_persistence_fault_and_storage_recovery_lifecycle(tmp_path
                     V2StateStore(sb.state_root, releases_root=sb.releases).require_idle()
 
     # 3. Storage recovers: independent formal IPC start encounters intact visible valid ticket
-    # (remaining_attempts=1), re-verifies all bindings inside lock, persists 1->0 durably with
-    # dir_fsync, and allows AT MOST ONE read-only trial within original deadline!
+    # (remaining_attempts=1), re-verifies persisted authorization binding inside lock, persists
+    # 1->0 durably with dir_fsync, and allows AT MOST ONE read-only trial within original deadline!
     storage_broken = False
     first = boot.select_updater_with_context(sb.state_root, sb.releases, ipc=True, now=1020)
     assert first["role"] == "candidate"
@@ -332,7 +340,7 @@ def test_fix02_a2_dual_persistence_fault_and_storage_recovery_lifecycle(tmp_path
     assert second["role"] == "accepted"
     assert second["path"] == sb.slots["1.0.0"][0]
 
-    # 4. Expiry triggers independent recovery back to accepted (watermark & consumed auth kept!).
+    # 4. Expiry triggers independent recovery back to accepted (watermark & consumed auth kept; grant cleaned!).
     restarts: list[Path] = []
 
     class StubRuntime:
@@ -350,16 +358,17 @@ def test_fix02_a2_dual_persistence_fault_and_storage_recovery_lifecycle(tmp_path
             assert path == identity
 
     # Periodic recovery BEFORE expiry does not preempt live trial.
-    early = boot.resume_recovery(sb.state_root, sb.releases, StubRuntime(), force=False, now=1030)
+    early = boot.resume_recovery(sb.state_root, sb.releases, StubRuntime(), force=False, now=1030, expected_unit=None)
     assert early["recovery_required"] is True
     assert restarts == []
 
-    # Periodic recovery AFTER expiry restores accepted cleanly.
-    recovered = boot.resume_recovery(sb.state_root, sb.releases, StubRuntime(), force=False, now=1050)
+    # Periodic recovery AFTER expiry restores accepted cleanly and cleans up bound grant file.
+    recovered = boot.resume_recovery(sb.state_root, sb.releases, StubRuntime(), force=False, now=1050, expected_unit=None)
     assert recovered["phase"] == "ROLLED_BACK"
     assert recovered["logical_state"] == boot.STATE_NORMAL
     assert recovered["recovery_required"] is False
     assert restarts == [sb.slots["1.0.0"][0]]
+    assert not (sb.state_root / boot.TRIAL_AUTHORIZATION_RECORD).exists()
 
     # Watermark MUST NOT drop and consumed authorization MUST NOT be replayable.
     installed = json.loads((sb.state_root / boot.INSTALLED_RECORD).read_bytes())
@@ -562,7 +571,7 @@ def test_fix_c_activator_killed_and_independent_recovery_under_wedged_maintenanc
             def require_same_process(self, path, identity):
                 assert path == identity
 
-        recovered = boot.resume_recovery(sb.state_root, sb.releases, StubRuntime(), force=False, now=2040)
+        recovered = boot.resume_recovery(sb.state_root, sb.releases, StubRuntime(), force=False, now=2040, expected_unit=None)
         assert recovered["phase"] == "ROLLED_BACK"
         assert recovered["logical_state"] == boot.STATE_NORMAL
         assert restarts == [sb.slots["1.0.0"][0]]
@@ -626,7 +635,7 @@ def test_legacy_v1_unfinished_transaction_never_converts_and_recovers_safely(tmp
         def require_same_process(self, path, identity):
             assert path == identity
 
-    res = boot.resume_recovery(sb.state_root, sb.releases, StubRuntime(), force=True)
+    res = boot.resume_recovery(sb.state_root, sb.releases, StubRuntime(), force=True, expected_unit=None)
     assert res["phase"] == "ROLLED_BACK"
     assert res["recovery_required"] is False
 
@@ -780,3 +789,490 @@ def test_fix01_arm_prepared_trial_shares_same_core_for_ttl_and_eio(tmp_path):
     assert snap["trial"]["remaining_attempts"] == 0
     decision = boot.select_updater_with_context(sb.state_root, sb.releases, ipc=True)
     assert decision["role"] == "accepted"
+
+
+# ---------------------------------------------------------------------------
+# PROD-FIX-01 ~ PROD-FIX-06: Independent Review Counterexamples & Hardening
+# ---------------------------------------------------------------------------
+
+import itertools  # noqa: E402
+from test_n3w_t1_core_updater_self_update import (  # noqa: E402, F401
+    enrolled_host,
+    offer,
+    recovery,
+    update,
+)
+
+
+def _issue_review_ticket(sb: SimpleNamespace, **kw) -> dict:
+    return boot.issue_trial_systemd_guarded(
+        sb.state_root,
+        sb.releases,
+        host_root=sb.host_root,
+        query_runner=_review_query("normal"),
+        transaction_id="tx-prodfix-0001",
+        candidate_version="1.1.0",
+        candidate_expected_sha256=sb.slots["1.1.0"][1],
+        manifest_sha256=_sha("manifest-prodfix"),
+        authorization_sha256=_sha("auth-prodfix"),
+        **kw,
+    )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [boot.ACTIVATE_COMMAND, boot.RECOVERY_COMMAND, boot.RESUME_COMMAND],
+)
+def test_prod_fix01_foreign_controller_cgroup_rejected_before_state_or_restart(
+    tmp_path, capsys, command,
+):
+    """PROD-FIX-01 (Review #1): Foreign cgroup controller is rejected before any state mutation or restart."""
+    sb = _init_sandbox(tmp_path)
+    _issue_review_ticket(sb)
+    before_act = (sb.state_root / boot.ACTIVATION_RECORD).read_bytes()
+    before_inst = (sb.state_root / boot.INSTALLED_RECORD).read_bytes()
+    called: list[str] = []
+
+    def fail_if_restart(self):
+        called.append("restart")
+        raise AssertionError("foreign controller must never reach restart_ipc")
+
+    uid = tmp_path.stat().st_uid
+    answers = itertools.chain([0], itertools.repeat(uid))
+    with (
+        patch.object(os, "geteuid", side_effect=lambda: next(answers)),
+        patch.object(boot, "_current_process_cgroup", return_value="0::/other.service"),
+        patch.object(boot.HostRuntime, "verify_slot", return_value={}),
+        patch.object(boot.HostRuntime, "restart_ipc", fail_if_restart),
+    ):
+        rc = boot.main([command], state_root=sb.state_root, releases=sb.releases)
+
+    err_out = capsys.readouterr().err.strip()
+    assert rc == 1
+    assert err_out == "updater_controller_unit_mismatch"
+    assert called == []
+    assert (sb.state_root / boot.ACTIVATION_RECORD).read_bytes() == before_act
+    assert (sb.state_root / boot.INSTALLED_RECORD).read_bytes() == before_inst
+
+
+@pytest.mark.parametrize(
+    ("command", "expected_unit"),
+    [
+        (boot.DELEGATE_ACTIVATE_COMMAND, boot.ACTIVATE_SERVICE),
+        (boot.DELEGATE_RECOVERY_COMMAND, boot.RECOVERY_SERVICE),
+    ],
+)
+def test_prod_fix01_manual_cli_delegates_to_controlled_unit(tmp_path, capsys, command, expected_unit):
+    """PROD-FIX-01: Manual CLI delegation routes cleanly through systemctl start <controlled-unit>."""
+    invoked: list[list[str]] = []
+
+    def fake_systemctl(args, timeout_s=10.0, **_kw):
+        invoked.append(list(args))
+        return subprocess.CompletedProcess(["systemctl", *args], 0, "", "")
+
+    with (
+        patch.object(os, "geteuid", return_value=0),
+        patch.object(boot, "run_systemctl", side_effect=fake_systemctl),
+    ):
+        rc = boot.main([command], state_root=tmp_path, releases=tmp_path)
+
+    assert rc == 0
+    assert invoked == [["start", expected_unit]]
+    assert json.loads(capsys.readouterr().out) == {"delegated": True, "unit": expected_unit}
+
+
+def test_prod_fix01_activation_failure_revokes_and_delegates_independent_recovery_unit(tmp_path):
+    """PROD-FIX-01 anti-regression: Activate failure NEVER impersonates recovery unit; delegates cleanly."""
+    sb = _init_sandbox(tmp_path)
+    _issue_review_ticket(sb)
+    events: list[tuple[str, object]] = []
+
+    class DelegatingRuntime(boot.HostRuntime):
+        def verify_slot(self, path: Path) -> dict:
+            if path == sb.slots["1.1.0"][0]:
+                raise boot.BootstrapError("fixture_candidate_verify_failed")
+            return {}
+
+        def controlled_restart_ipc(self, state_root, *, caller_role, expected_tx_id, expected_unit=boot._DEFAULT_UNIT):
+            events.append(("controlled_restart", caller_role, expected_unit))
+            raise AssertionError("activate unit must never call recovery restart inline")
+
+        def trigger_recovery_unit(self) -> None:
+            # Must be invoked strictly OUTSIDE state_dir_lock, after Step-1 revoke in-place!
+            assert not boot.is_state_dir_lock_held()
+            snap = boot.readonly_inspect_state(sb.state_root)
+            assert snap["trial"] is not None
+            assert snap["trial"]["remaining_attempts"] == 0
+            events.append(("trigger_recovery_unit", self.recovery_unit))
+            # Simulate independent recovery.service executing inside ITS OWN recovery cgroup.
+            with patch.object(boot, "_current_process_cgroup", return_value=f"0::/{self.recovery_unit}"):
+                class RecoveryStub:
+                    recovery_unit = self.recovery_unit
+
+                    def verify_slot(self, path):
+                        return {}
+
+                    def restart_ipc(self):
+                        p, _ = boot.select_updater(sb.state_root, sb.releases, ipc=True)
+                        events.append(("recovery_restart", p))
+
+                    def verify_ipc(self, path):
+                        return path
+
+                    def require_same_process(self, path, identity):
+                        assert path == identity
+
+                res = boot.resume_recovery(
+                    sb.state_root, sb.releases, RecoveryStub(), force=False, expected_unit=self.recovery_unit,
+                )
+                assert res["phase"] == "ROLLED_BACK"
+
+    runtime = DelegatingRuntime()
+    with patch.object(boot, "_current_process_cgroup", return_value=f"0::/{boot.ACTIVATE_SERVICE}"):
+        result = boot.activate_trial(sb.state_root, sb.releases, runtime, expected_unit=boot.ACTIVATE_SERVICE)
+
+    assert result["phase"] == "ROLLED_BACK"
+    assert result["logical_state"] == boot.STATE_NORMAL
+    assert result["recovery_required"] is False
+    assert result["delegated_recovery"] is True
+    assert events == [
+        ("trigger_recovery_unit", boot.RECOVERY_SERVICE),
+        ("recovery_restart", sb.slots["1.0.0"][0]),
+    ]
+    assert boot.readonly_inspect_state(sb.state_root)["trial"] is None
+    assert not (sb.state_root / boot.TRIAL_AUTHORIZATION_RECORD).exists()
+
+
+@pytest.mark.parametrize(
+    ("env_override", "cgroup", "expected_err"),
+    [
+        ({}, f"0::/{boot.IPC_SERVICE}", "updater_ipc_socket_activation_required"),
+        ({"LISTEN_PID": "9999999", "LISTEN_FDS": "1"}, f"0::/{boot.IPC_SERVICE}", "updater_ipc_socket_activation_required"),
+        ({"LISTEN_PID": "SELF", "LISTEN_FDS": "2"}, f"0::/{boot.IPC_SERVICE}", "updater_ipc_socket_activation_required"),
+        ({"LISTEN_PID": "SELF", "LISTEN_FDS": "1"}, "0::/foreign.service", "updater_ipc_unit_mismatch"),
+        ({"LISTEN_PID": "SELF", "LISTEN_FDS": "1"}, f"0::/{boot.IPC_SERVICE}", "updater_ipc_socket_activation_required"),
+    ],
+)
+def test_prod_fix02_non_socket_or_foreign_ipc_launch_fails_closed_without_consuming(
+    tmp_path, capsys, env_override, cgroup, expected_err,
+):
+    """PROD-FIX-02 (Review #2): Unauthorized --serve-ipc fails closed with 0 ticket consumption and 0 execve."""
+    sb = _init_sandbox(tmp_path)
+    _issue_review_ticket(sb)
+    env = {k: (str(os.getpid()) if v == "SELF" else v) for k, v in env_override.items()}
+    with (
+        patch.dict(os.environ, env, clear=True),
+        patch.object(boot, "_current_process_cgroup", return_value=cgroup),
+        patch.object(os, "execve") as mock_execve,
+    ):
+        rc = boot.main(["--serve-ipc"], state_root=sb.state_root, releases=sb.releases)
+
+    err_out = capsys.readouterr().err.strip()
+    assert rc == 1
+    assert err_out == expected_err
+    assert not mock_execve.called
+    snap = boot.readonly_inspect_state(sb.state_root)
+    assert snap["trial"]["remaining_attempts"] == 1
+
+
+def test_prod_fix02_valid_socket_activation_consumes_once_and_launches_candidate_once(tmp_path):
+    """PROD-FIX-02 positive control: Real listening AF_UNIX socket on fd 3 + matching cgroup consumes once."""
+    sb = _init_sandbox(tmp_path)
+    _issue_review_ticket(sb)
+    sock_path = tmp_path / "ha-ota-test.sock"
+    launched: list[tuple[str, tuple[str, ...]]] = []
+
+    class ExecStop(Exception):
+        pass
+
+    def fake_execve(exe, argv, env):
+        launched.append((exe, tuple(argv)))
+        raise ExecStop()
+
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(str(sock_path))
+        listener.listen(4)
+        saved_fd3: int | None = None
+        try:
+            try:
+                saved_fd3 = os.dup(3)
+            except OSError:
+                saved_fd3 = None
+            os.dup2(listener.fileno(), 3)
+            env = {"LISTEN_PID": str(os.getpid()), "LISTEN_FDS": "1"}
+            with (
+                patch.dict(os.environ, env, clear=True),
+                patch.object(boot, "_current_process_cgroup", return_value=f"0::/{boot.IPC_SERVICE}"),
+                patch.object(os, "execve", side_effect=fake_execve),
+            ):
+                # 1st formal launch consumes 1->0 and launches candidate.
+                with pytest.raises(ExecStop):
+                    boot.main(
+                        ["--serve-ipc"],
+                        state_root=sb.state_root,
+                        releases=sb.releases,
+                        ipc_socket=sock_path,
+                    )
+                # 2nd formal launch MUST select accepted (0 additional candidate launches).
+                with pytest.raises(ExecStop):
+                    boot.main(
+                        ["--serve-ipc"],
+                        state_root=sb.state_root,
+                        releases=sb.releases,
+                        ipc_socket=sock_path,
+                    )
+        finally:
+            if saved_fd3 is not None:
+                os.dup2(saved_fd3, 3)
+                os.close(saved_fd3)
+            else:
+                try:
+                    os.close(3)
+                except OSError:
+                    pass
+
+    assert len(launched) == 2
+    assert launched[0][1][2] == str(sb.slots["1.1.0"][0])
+    assert launched[1][1][2] == str(sb.slots["1.0.0"][0])
+    assert boot.readonly_inspect_state(sb.state_root)["trial"]["remaining_attempts"] == 0
+
+
+@pytest.mark.parametrize(
+    ("mutation", "expected_err"),
+    [
+        ("unmodified", None),
+        ("manifest_tampered", "updater_trial_authorization_mismatch"),
+        ("predecessor_tampered", "updater_trial_authorization_mismatch"),
+        ("expired", "updater_trial_authorization_expired"),
+        ("missing", "updater_trial_authorization_missing"),
+        ("revoked_consumed", "updater_activation_transaction_invalid"),
+    ],
+)
+def test_prod_fix03_a2_dual_fault_arm_local_updater_trial_authority_verification(
+    offer, enrolled_host, mutation, expected_err,
+):
+    """PROD-FIX-03 (Review #3): Natural ['dir','file'] A2 dual fault via arm_local_updater_trial + authority re-verify."""
+    host, releases, _ = enrolled_host
+    store = offer.state
+    act_path = store / boot.ACTIVATION_RECORD
+    grant_path = store / boot.TRIAL_AUTHORIZATION_RECORD
+    real_sync = os.fsync
+    faults: list[str] = []
+    restarts: list[str] = []
+
+    def once_each(fd: int) -> None:
+        if json.loads(act_path.read_bytes()).get("trial") is not None:
+            mode = os.fstat(fd).st_mode
+            if not faults and stat.S_ISDIR(mode):
+                faults.append("dir")
+                raise OSError(errno.EIO, "directory sync")
+            if faults == ["dir"] and stat.S_ISREG(mode):
+                faults.append("file")
+                raise OSError(errno.EIO, "compensating file sync")
+        real_sync(fd)
+
+    with (
+        patch.object(os, "fsync", once_each),
+        patch.object(boot.HostRuntime, "restart_ipc", side_effect=lambda self: restarts.append("restart")),
+        pytest.raises(UpdaterV2Error, match="updater_persist_uncertain_dir_fsync_and_revoke_failed"),
+    ):
+        update.arm_local_updater_trial(
+            offer.package,
+            state_root=store,
+            releases=releases,
+            host_root=host,
+            check_systemd=True,
+            query_runner=_review_query("normal"),
+        )
+
+    assert faults == ["dir", "file"]
+    assert restarts == []
+    assert json.loads(act_path.read_bytes())["trial"]["remaining_attempts"] == 1
+    assert grant_path.is_file()
+
+    consume_kwargs: dict = {"ipc": True}
+    if mutation == "manifest_tampered":
+        doc = json.loads(grant_path.read_bytes())
+        doc["manifest_sha256"] = "0" * 64
+        grant_path.write_text(json.dumps(doc), encoding="utf-8")
+        grant_path.chmod(0o600)
+    elif mutation == "predecessor_tampered":
+        doc = json.loads(grant_path.read_bytes())
+        doc["predecessor_pyz_sha256"] = "0" * 64
+        grant_path.write_text(json.dumps(doc), encoding="utf-8")
+        grant_path.chmod(0o600)
+    elif mutation == "expired":
+        consume_kwargs["now_wall"] = 2147483648.0
+    elif mutation == "missing":
+        grant_path.unlink()
+    elif mutation == "revoked_consumed":
+        rec = json.loads(act_path.read_bytes())
+        rec["consumed_authorizations"] = []
+        act_path.write_text(json.dumps(rec), encoding="utf-8")
+        act_path.chmod(0o600)
+
+    if expected_err is None:
+        first = boot.select_updater_with_context(store, releases, **consume_kwargs)
+        assert first["role"] == "candidate"
+        assert first["slot"].version == "0.2.0"
+        second = boot.select_updater_with_context(store, releases, ipc=True)
+        assert second["role"] == "accepted"
+        assert second["slot"].version == "0.1.0"
+    else:
+        with pytest.raises(boot.BootstrapError, match=expected_err):
+            boot.select_updater_with_context(store, releases, **consume_kwargs)
+        if mutation != "revoked_consumed":
+            assert json.loads(act_path.read_bytes())["trial"]["remaining_attempts"] == 1
+
+
+def test_prod_fix04_expiry_during_watermark_rejected_at_issue(tmp_path):
+    """PROD-FIX-04 (Review #4a): Monotonic & wall deadline anchored before watermark; expiry during watermark rejects."""
+    sb = _init_sandbox(tmp_path)
+    wall = [1000]
+    orig_watermark = boot._raise_watermark
+
+    def slow_watermark(*args, **kwargs):
+        result = orig_watermark(*args, **kwargs)
+        wall[0] += 3
+        return result
+
+    with (
+        patch.object(boot.time, "time", side_effect=lambda: wall[0]),
+        patch.object(boot.time, "monotonic", side_effect=lambda: wall[0] - 800),
+        patch.object(boot, "_raise_watermark", slow_watermark),
+    ):
+        with pytest.raises(boot.BootstrapError, match="updater_trial_authorization_expired"):
+            _issue_review_ticket(sb, expires_at_unix=1002)
+
+    assert boot.readonly_inspect_state(sb.state_root)["trial"] is None
+
+
+def test_prod_fix04_consume_expiry_before_and_after_persist_never_launches_or_restores(tmp_path):
+    """PROD-FIX-04 (Review #4b): Expiry during pre-write checks OR post-persist pre-execve forbids candidate & never restores."""
+    # Case A: Expiry during _verified_pyz BEFORE 1->0 write -> revokes & returns accepted.
+    sb_a = _init_sandbox(tmp_path / "case_a")
+    _issue_review_ticket(sb_a, now_monotonic=100, ttl_seconds=2)
+    ticks_a = [101]
+    orig_pyz = boot._verified_pyz
+
+    def delayed_pyz(*args, **kwargs):
+        res = orig_pyz(*args, **kwargs)
+        ticks_a[0] = 103
+        return res
+
+    with (
+        patch.object(boot.time, "monotonic", side_effect=lambda: ticks_a[0]),
+        patch.object(boot, "_verified_pyz", side_effect=delayed_pyz),
+    ):
+        dec_a = boot.select_updater_with_context(sb_a.state_root, sb_a.releases, ipc=True)
+
+    assert dec_a["role"] == "accepted"
+    assert boot.readonly_inspect_state(sb_a.state_root)["trial"]["remaining_attempts"] == 0
+
+    # Case B: Expiry DURING/AFTER durable 1->0 write -> returns accepted, NEVER launches candidate, NEVER restores 1!
+    sb_b = _init_sandbox(tmp_path / "case_b")
+    _issue_review_ticket(sb_b, now_monotonic=200, ttl_seconds=2)
+    ticks_b = [201]
+    orig_write = boot._write_record_staged
+
+    def delayed_write(root, directory, name, doc):
+        orig_write(root, directory, name, doc)
+        if name == boot.ACTIVATION_RECORD and doc.get("trial", {}).get("remaining_attempts") == 0:
+            ticks_b[0] = 205
+
+    with (
+        patch.object(boot.time, "monotonic", side_effect=lambda: ticks_b[0]),
+        patch.object(boot, "_write_record_staged", side_effect=delayed_write),
+    ):
+        dec_b = boot.select_updater_with_context(sb_b.state_root, sb_b.releases, ipc=True)
+
+    assert dec_b["role"] == "accepted"
+    assert boot.readonly_inspect_state(sb_b.state_root)["trial"]["remaining_attempts"] == 0
+
+    # Case C: Expiry right between select_updater_with_context returning candidate and os.execve in main()!
+    sb_c = _init_sandbox(tmp_path / "case_c")
+    _issue_review_ticket(sb_c, now_monotonic=300, ttl_seconds=2)
+    ticks_c = [301]
+    orig_select = boot.select_updater_with_context
+
+    def select_then_expire(*args, **kwargs):
+        res = orig_select(*args, **kwargs)
+        ticks_c[0] = 305
+        return res
+
+    with (
+        patch.object(boot.time, "monotonic", side_effect=lambda: ticks_c[0]),
+        patch.object(boot, "_verify_formal_ipc_launch_context", return_value=None),
+        patch.object(boot, "select_updater_with_context", side_effect=select_then_expire),
+        patch.object(os, "execve") as mock_execve,
+    ):
+        rc = boot.main(["--serve-ipc"], state_root=sb_c.state_root, releases=sb_c.releases)
+
+    assert rc == 1
+    assert not mock_execve.called
+    assert boot.readonly_inspect_state(sb_c.state_root)["trial"]["remaining_attempts"] == 0
+
+
+def test_prod_fix05_missing_maintenance_dir_fails_closed_without_mkdir(tmp_path):
+    """PROD-FIX-05 (Review #5): Missing maintenance directory fails closed without silently yielding or creating dir."""
+    sb = _init_sandbox(tmp_path)
+    sb.maint_dir.rmdir()
+    trace: list[str] = []
+    with pytest.raises(boot.BootstrapError, match="updater_registered_maintenance_missing"):
+        _issue_review_ticket(sb, lock_trace=trace)
+    assert not sb.maint_dir.exists()
+    assert boot.readonly_inspect_state(sb.state_root)["trial"] is None
+
+
+def test_prod_fix06_preflight_openssl_outside_state_lock_and_concurrent_recovery(offer, enrolled_host):
+    """PROD-FIX-06 (Review #6): OpenSSL signature verification runs outside state_dir_lock so recovery never blocks."""
+    host, releases, _ = enrolled_host
+    observed_lock_held: list[bool] = []
+    recovery_acquired_during_verify = threading.Event()
+    verify_started = threading.Event()
+    allow_verify_finish = threading.Event()
+    orig_verify = update.verify_signed_bytes
+
+    def slow_verify(*args, **kwargs):
+        observed_lock_held.append(boot.is_state_dir_lock_held())
+        verify_started.set()
+        allow_verify_finish.wait(timeout=5.0)
+        return orig_verify(*args, **kwargs)
+
+    recovery_errors: list[BaseException] = []
+
+    def concurrent_recovery():
+        try:
+            assert verify_started.wait(timeout=5.0)
+            # While arm_local_updater_trial is inside OpenSSL verification (holding maintenance_lock),
+            # independent recovery MUST immediately acquire state_dir_lock without blocking!
+            with boot._locked_state(offer.state, timeout_s=0.5) as directory:
+                assert boot._required_activation(directory)["trial"] is None
+            recovery_acquired_during_verify.set()
+        except BaseException as exc:
+            recovery_errors.append(exc)
+        finally:
+            allow_verify_finish.set()
+
+    worker = threading.Thread(target=concurrent_recovery)
+    worker.start()
+    try:
+        with patch.object(update, "verify_signed_bytes", side_effect=slow_verify):
+            armed = update.arm_local_updater_trial(
+                offer.package,
+                state_root=offer.state,
+                releases=releases,
+                host_root=host,
+                check_systemd=True,
+                query_runner=_review_query("normal"),
+            )
+    finally:
+        allow_verify_finish.set()
+        worker.join(timeout=5.0)
+
+    assert not recovery_errors
+    assert observed_lock_held == [False]
+    assert recovery_acquired_during_verify.is_set()
+    assert armed["status"] == "TRIAL_ARMED"
+    assert (offer.state / boot.TRIAL_AUTHORIZATION_RECORD).is_file()
+

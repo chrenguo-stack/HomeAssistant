@@ -1,20 +1,27 @@
 #!/usr/bin/env python3
 """Isolated real systemd 255 product integration verifier for KF-199 V3.1 Option C.
 
-Exercises REAL product code:
+Exercises REAL product code via the OFFICIAL CLI entrypoint (`boot.main(...)`) and
+isolated units rendered directly from the OFFICIAL templates under `infra/n3w-t1/systemd/`:
 - tools/n3w_t1_core_updater_bootstrap.py
+- tools/n3w_t1_core_updater_self_update.py
 - tools/n3w_t1_core_updater_ha_ipc.py
 - tools/n3w_t1_core_updater_v2_state.py
-- tools/n3w_t1_core_updater_ha_usb_state.py
+- tools/n3w_t1_core_updater_ha_recovery_deploy.py
 
 Creates temporary runtime units ONLY under /run/systemd/system/n3w-kf199-prodtest-*
 and temporary state ONLY under /tmp/n3w-kf199-prodtest. Never touches any host
 production unit or state directory.
 
-Runs 10 product scenarios (PROD-SYS-01 .. PROD-SYS-10) mapping SYS-F01 .. SYS-F09
-plus Type=notify / WatchdogSec / trial-timeout non-zero exit / Type=exec rollback
-compatibility, then performs guaranteed cleanup with pre/post audit.
-Returns exit code 0 ONLY if all 10 scenarios PASS and post-cleanup audit is clean.
+Runs 13 product scenarios (PROD-SYS-01 .. PROD-SYS-13):
+- PROD-SYS-01 .. PROD-SYS-10: Core V3.1 Option C + FIX-01..FIX-05 + Type=notify/WatchdogSec/Type=exec
+- PROD-SYS-11: Foreign controller cgroup / direct CLI rejected by official boot.main()
+- PROD-SYS-12: Non-socket-activated --serve-ipc rejected by official boot.main() with 0 ticket consumption
+- PROD-SYS-13: Activation failure inside activate.service revokes Step 1 & delegates Steps 2-4
+  to independent recovery.service in its own cgroup without impersonation
+
+Performs guaranteed cleanup with pre/post audit and returns exit code 0 ONLY if all
+13 scenarios PASS, audit_systemctl_calls_inside_state_dir_lock == 0, and cleanup_ok == True.
 """
 
 from __future__ import annotations
@@ -31,7 +38,6 @@ import socket
 import stat
 import subprocess
 import sys
-import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -40,13 +46,12 @@ from zipfile import ZipFile
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TOOLS_DIR = REPO_ROOT / "tools"
+SYSTEMD_TEMPLATES_DIR = REPO_ROOT / "infra/n3w-t1/systemd"
 sys.path.insert(0, str(TOOLS_DIR))
 
 import n3w_t1_core_updater_bootstrap as boot
 import n3w_t1_core_updater_ha_ipc as ha_ipc
 from n3w_t1_core_updater_ha_usb_state import HaUsbStateStore
-from n3w_t1_core_updater_v2_common import UpdaterV2Error
-from n3w_t1_core_updater_v2_state import V2StateStore
 
 UNIT_PREFIX = "n3w-kf199-prodtest"
 RUNTIME_SYSTEMD_DIR = Path("/run/systemd/system")
@@ -57,12 +62,14 @@ IPC_SERVICE_UNIT = f"{UNIT_PREFIX}-ipc.service"
 ACTIVATE_SERVICE_UNIT = f"{UNIT_PREFIX}-activate.service"
 RECOVERY_SERVICE_UNIT = f"{UNIT_PREFIX}-recovery.service"
 RECOVERY_TIMER_UNIT = f"{UNIT_PREFIX}-recovery.timer"
+FOREIGN_SERVICE_UNIT = f"{UNIT_PREFIX}-foreign.service"
 ALL_UNITS = (
     RECOVERY_TIMER_UNIT,
     RECOVERY_SERVICE_UNIT,
     ACTIVATE_SERVICE_UNIT,
     IPC_SERVICE_UNIT,
     IPC_SOCKET_UNIT,
+    FOREIGN_SERVICE_UNIT,
 )
 
 STATE_ROOT = WORK_ROOT / "state"
@@ -72,7 +79,7 @@ RELEASES_ROOT = WORK_ROOT / "releases"
 IPC_SOCKET_PATH = WORK_ROOT / "ha-ota.sock"
 LAUNCH_LOG = WORK_ROOT / "launches.jsonl"
 AUDIT_LOG = WORK_ROOT / "lock-audit.jsonl"
-ACTIVATE_CFG = WORK_ROOT / "activate-cfg.json"
+FAULT_CFG = WORK_ROOT / "fault-cfg.json"
 
 
 def _sha(text: str) -> str:
@@ -88,7 +95,18 @@ def _write_json(path: Path, doc: dict[str, Any]) -> None:
     os.chmod(path, 0o600)
 
 
-def _sys(*args: str, timeout: float = 15.0) -> subprocess.CompletedProcess[str]:
+def _audit_to_file(event: str, data: dict[str, Any]) -> None:
+    if not WORK_ROOT.exists():
+        return
+    fd = os.open(AUDIT_LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    try:
+        payload = json.dumps({"event": event, "pid": os.getpid(), **data}, sort_keys=True) + "\n"
+        os.write(fd, payload.encode("utf-8"))
+    finally:
+        os.close(fd)
+
+
+def _sys(*args: str, timeout: float = 20.0) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["/usr/bin/systemctl", *args],
         capture_output=True,
@@ -138,7 +156,6 @@ sys.path.insert(0, {str(TOOLS_DIR)!r})
 import n3w_t1_core_updater_bootstrap as boot
 import n3w_t1_core_updater_ha_ipc as ha_ipc
 from n3w_t1_core_updater_ha_usb_state import HaUsbStateStore
-from n3w_t1_core_updater_v2_common import UpdaterV2Error
 
 VERSION = {version!r}
 LEGACY_NO_NOTIFY = {legacy_no_notify!r}
@@ -174,7 +191,6 @@ def _run_ipc() -> int:
     if (STATE_ROOT / f".crash-version-{{VERSION}}").exists():
         return 42
     if (STATE_ROOT / ".stall-main-loop").exists():
-        # Notify READY=1 once, then stall main loop to prove systemd Watchdog kills hung loop!
         if not LEGACY_NO_NOTIFY:
             ha_ipc._sd_notify("READY=1")
         while True:
@@ -238,6 +254,9 @@ def main() -> int:
         print("MANAGER_TARGET_ACCEPTANCE_V1")
         return 0
     if args == ["--product-status"]:
+        if (STATE_ROOT / f".fail-verify-{{VERSION}}").exists():
+            print(json.dumps({{"schema": "gh.n3w-t1-ota-status/1", "transaction_state_available": False}}))
+            return 0
         comp = {{"transaction_status": "IDLE", "phase": None, "media_state": "NOT_APPLICABLE", "recovery_required": False}}
         print(json.dumps({{
             "schema": "gh.n3w-t1-ota-status/1",
@@ -259,99 +278,106 @@ if __name__ == "__main__":
     return pyz_path, _sha_file(pyz_path)
 
 
-def _write_units(*, ipc_type: str = "exec", watchdog_sec: str | None = None) -> dict[str, str]:
-    """Write isolated runtime units under /run/systemd/system/n3w-kf199-prodtest-*."""
+def _render_official_unit(
+    template_name: str,
+    *,
+    ipc_type: str = "exec",
+    watchdog_sec: str | None = None,
+) -> str:
+    """Render an isolated unit directly from the official template under infra/n3w-t1/systemd/."""
+    raw = (SYSTEMD_TEMPLATES_DIR / template_name).read_text(encoding="utf-8")
     runner_path = Path(__file__).resolve()
     py = sys.executable
+    official_launcher = f"{py} -I {runner_path} --official-entry --"
 
-    watchdog_lines = ""
-    if ipc_type == "notify":
-        watchdog_lines = f"TimeoutStartSec=5s\n"
-        if watchdog_sec:
-            watchdog_lines += f"WatchdogSec={watchdog_sec}\n"
-    else:
-        watchdog_lines = "TimeoutStartSec=10s\n"
+    rendered = raw
+    rendered = rendered.replace("n3w-t1-ha-ota-ipc.socket", IPC_SOCKET_UNIT)
+    rendered = rendered.replace("n3w-t1-ha-ota-ipc.service", IPC_SERVICE_UNIT)
+    rendered = rendered.replace("n3w-t1-updater-activate.service", ACTIVATE_SERVICE_UNIT)
+    rendered = rendered.replace("n3w-t1-updater-recovery.service", RECOVERY_SERVICE_UNIT)
+    rendered = rendered.replace("n3w-t1-updater-recovery.timer", RECOVERY_TIMER_UNIT)
+    rendered = rendered.replace("/run/n3w/t1-ota/ha-ota.sock", str(IPC_SOCKET_PATH))
+    rendered = rendered.replace(
+        "/var/lib/n3w-t1-core-updater/updater-activation.json",
+        str(STATE_ROOT / boot.ACTIVATION_RECORD),
+    )
+    rendered = rendered.replace(
+        "/usr/bin/python3 -I /opt/n3w-t1-core-updater/ha-recovery.pyz",
+        official_launcher,
+    )
+    if template_name == "n3w-t1-ha-ota-ipc.socket":
+        rendered = rendered.replace("SocketGroup=999", "SocketGroup=0")
+    elif template_name == "n3w-t1-ha-ota-ipc.service":
+        rendered = rendered.replace("After=docker.service", f"After={IPC_SOCKET_UNIT}")
+        rendered = rendered.replace("Requires=docker.service", f"Requires={IPC_SOCKET_UNIT}")
+        rendered = rendered.replace("StartLimitIntervalSec=60s", "StartLimitIntervalSec=30s")
+        rendered = rendered.replace("StartLimitBurst=5", "StartLimitBurst=6")
+        rendered = rendered.replace("RestartSec=1s", "RestartSec=100ms")
+        rendered = rendered.replace("TimeoutStopSec=15s", "TimeoutStopSec=5s")
+        if ipc_type == "notify":
+            rendered = rendered.replace("Type=exec", "Type=notify")
+            rendered = rendered.replace("TimeoutStartSec=30s", "TimeoutStartSec=5s")
+            if watchdog_sec:
+                rendered += f"WatchdogSec={watchdog_sec}\n"
+        else:
+            rendered = rendered.replace("TimeoutStartSec=30s", "TimeoutStartSec=10s")
+    elif template_name == "n3w-t1-updater-activate.service":
+        rendered = rendered.replace("TimeoutStartSec=90s", "TimeoutStartSec=15s")
+        rendered = rendered.replace("TimeoutStopSec=15s", "TimeoutStopSec=3s")
+    elif template_name == "n3w-t1-updater-recovery.service":
+        rendered = rendered.replace("TimeoutStartSec=90s", "TimeoutStartSec=15s")
+        rendered = rendered.replace("TimeoutStopSec=15s", "TimeoutStopSec=3s")
+    elif template_name == "n3w-t1-updater-recovery.timer":
+        rendered = rendered.replace("OnBootSec=30s", "OnActiveSec=1s")
+        rendered = rendered.replace("OnUnitInactiveSec=30s", "OnUnitInactiveSec=1s\nAccuracySec=200ms")
+    return rendered
 
-    units = {
-        IPC_SOCKET_UNIT: (
-            "[Unit]\n"
-            "Description=KF-199 Product Isolated Test IPC Socket\n\n"
-            "[Socket]\n"
-            f"ListenStream={IPC_SOCKET_PATH}\n"
-            "SocketMode=0660\n"
-            "RemoveOnStop=yes\n"
-        ),
-        IPC_SERVICE_UNIT: (
-            "[Unit]\n"
-            "Description=KF-199 Product Isolated Test IPC Service\n"
-            f"Requires={IPC_SOCKET_UNIT}\n"
-            f"After={IPC_SOCKET_UNIT}\n"
-            "StartLimitIntervalSec=30s\n"
-            "StartLimitBurst=6\n\n"
-            "[Service]\n"
-            f"Type={ipc_type}\n"
-            f"ExecStart={py} -I {runner_path} --helper launch-ipc\n"
-            "Restart=on-failure\n"
-            "RestartSec=100ms\n"
-            f"{watchdog_lines}"
-            "TimeoutStopSec=5s\n"
-            "KillMode=control-group\n"
-        ),
-        ACTIVATE_SERVICE_UNIT: (
-            "[Unit]\n"
-            "Description=KF-199 Product Isolated Test Activate Controller\n"
-            f"After={IPC_SOCKET_UNIT}\n\n"
-            "[Service]\n"
-            "Type=oneshot\n"
-            f"ExecStart={py} -I {runner_path} --helper activate-oneshot\n"
-            "TimeoutStartSec=15s\n"
-            "TimeoutStopSec=3s\n"
-            "KillMode=control-group\n"
-        ),
-        RECOVERY_SERVICE_UNIT: (
-            "[Unit]\n"
-            "Description=KF-199 Product Isolated Test Independent Recovery\n"
-            f"After={IPC_SOCKET_UNIT}\n\n"
-            "[Service]\n"
-            "Type=oneshot\n"
-            f"ExecStart={py} -I {runner_path} --helper recover-oneshot\n"
-            "TimeoutStartSec=15s\n"
-            "TimeoutStopSec=3s\n"
-            "KillMode=control-group\n"
-        ),
-        RECOVERY_TIMER_UNIT: (
-            "[Unit]\n"
-            "Description=KF-199 Product Isolated Test Recovery Timer\n\n"
-            "[Timer]\n"
-            "OnActiveSec=1s\n"
-            "OnUnitInactiveSec=1s\n"
-            "AccuracySec=200ms\n"
-            f"Unit={RECOVERY_SERVICE_UNIT}\n"
-        ),
+
+def _write_units(*, ipc_type: str = "exec", watchdog_sec: str | None = None) -> dict[str, str]:
+    """Write isolated runtime units derived from official infra/n3w-t1/systemd templates."""
+    mapping = {
+        IPC_SOCKET_UNIT: "n3w-t1-ha-ota-ipc.socket",
+        IPC_SERVICE_UNIT: "n3w-t1-ha-ota-ipc.service",
+        ACTIVATE_SERVICE_UNIT: "n3w-t1-updater-activate.service",
+        RECOVERY_SERVICE_UNIT: "n3w-t1-updater-recovery.service",
+        RECOVERY_TIMER_UNIT: "n3w-t1-updater-recovery.timer",
     }
-    for name, body in units.items():
-        (RUNTIME_SYSTEMD_DIR / name).write_text(body, encoding="utf-8")
+    units: dict[str, str] = {}
+    for target_name, template_name in mapping.items():
+        body = _render_official_unit(template_name, ipc_type=ipc_type, watchdog_sec=watchdog_sec)
+        (RUNTIME_SYSTEMD_DIR / target_name).write_text(body, encoding="utf-8")
+        units[target_name] = body
     reload_res = _sys("daemon-reload")
     if reload_res.returncode != 0:
         raise RuntimeError(f"daemon-reload failed: {reload_res.stderr}")
     return units
 
 
-def _make_runtime(*, require_cgroup: bool = True) -> boot.HostRuntime:
-    return boot.HostRuntime(
-        ipc_unit=IPC_SERVICE_UNIT,
-        socket_unit=IPC_SOCKET_UNIT,
-        recovery_unit=RECOVERY_SERVICE_UNIT,
-        activate_unit=ACTIVATE_SERVICE_UNIT,
-        ipc_socket=IPC_SOCKET_PATH,
-        manager_uid=os.geteuid(),
-        use_sudo=False,
-        require_cgroup=require_cgroup,
-        verify_ipc_timeout_s=6.0,
-    )
+def _set_activate_fault_dropin(mode: str | None, extra: dict[str, Any] | None = None) -> None:
+    """Apply or clear a temporary drop-in override ONLY for non-activation fault simulations."""
+    dropin_dir = RUNTIME_SYSTEMD_DIR / f"{ACTIVATE_SERVICE_UNIT}.d"
+    if mode is None:
+        if dropin_dir.exists():
+            shutil.rmtree(dropin_dir)
+        FAULT_CFG.unlink(missing_ok=True)
+    else:
+        dropin_dir.mkdir(parents=True, exist_ok=True)
+        cfg = {"mode": mode, **(extra or {})}
+        FAULT_CFG.write_text(json.dumps(cfg, sort_keys=True), encoding="utf-8")
+        runner_path = Path(__file__).resolve()
+        (dropin_dir / "99-fault.conf").write_text(
+            "[Service]\n"
+            "ExecStart=\n"
+            f"ExecStart={sys.executable} -I {runner_path} --fault-helper\n",
+            encoding="utf-8",
+        )
+    reload_res = _sys("daemon-reload")
+    if reload_res.returncode != 0:
+        raise RuntimeError(f"daemon-reload failed: {reload_res.stderr}")
 
 
 def _reset_state(slots: dict[str, tuple[Path, str]], version: str = "1.0.0") -> None:
+    _set_activate_fault_dropin(None)
     _sys("stop", RECOVERY_TIMER_UNIT, ACTIVATE_SERVICE_UNIT, RECOVERY_SERVICE_UNIT, IPC_SERVICE_UNIT)
     _sys("reset-failed", *ALL_UNITS)
     for flag in STATE_ROOT.glob(".*"):
@@ -364,7 +390,7 @@ def _reset_state(slots: dict[str, tuple[Path, str]], version: str = "1.0.0") -> 
     LAUNCH_LOG.write_text("", encoding="utf-8")
     AUDIT_LOG.write_text("", encoding="utf-8")
 
-    slot_path, sha = slots[version]
+    _, sha = slots[version]
     slot = boot.Slot(version, sha)
     _write_json(STATE_ROOT / boot.INSTALLED_RECORD, {
         "schema": boot.INSTALLED_SCHEMA,
@@ -376,7 +402,6 @@ def _reset_state(slots: dict[str, tuple[Path, str]], version: str = "1.0.0") -> 
     _sys("start", IPC_SOCKET_UNIT)
     _sys("start", IPC_SERVICE_UNIT)
     _wait_active(IPC_SERVICE_UNIT, timeout=5.0)
-    # Wait until IPC status responds so Python signal handlers are guaranteed installed.
     deadline = time.monotonic() + 4.0
     while time.monotonic() < deadline:
         try:
@@ -391,7 +416,11 @@ def _wait_active(unit: str, timeout: float = 5.0) -> dict[str, str]:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         props = _show_props(unit, "ActiveState", "SubState", "MainPID", "Result")
-        if props.get("ActiveState") == "active" and props.get("SubState") == "running" and int(props.get("MainPID", "0") or 0) > 0:
+        if (
+            props.get("ActiveState") == "active"
+            and props.get("SubState") == "running"
+            and int(props.get("MainPID", "0") or 0) > 0
+        ):
             return props
         time.sleep(0.1)
     return _show_props(unit, "ActiveState", "SubState", "MainPID", "Result")
@@ -413,7 +442,10 @@ def _cleanup_all() -> dict[str, Any]:
     _sys("stop", *ALL_UNITS)
     _sys("reset-failed", *ALL_UNITS)
     for unit_path in RUNTIME_SYSTEMD_DIR.glob(f"{UNIT_PREFIX}*"):
-        unit_path.unlink(missing_ok=True)
+        if unit_path.is_dir():
+            shutil.rmtree(unit_path, ignore_errors=False)
+        else:
+            unit_path.unlink(missing_ok=True)
     reload_res = _sys("daemon-reload")
     _sys("reset-failed")
     if WORK_ROOT.exists():
@@ -429,33 +461,33 @@ def _cleanup_all() -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Helper modes invoked by isolated systemd units
+# Official product CLI entry & isolated fault-simulation helper
 # ---------------------------------------------------------------------------
 
-def _helper_launch_ipc() -> int:
-    decision = boot.select_updater_with_context(STATE_ROOT, RELEASES_ROOT, ipc=True, lock_timeout_s=2.0)
-    env = os.environ.copy()
-    env[boot.ENV_SLOT_PATH] = str(decision["path"])
-    env[boot.ENV_SLOT_SHA256] = decision["slot"].pyz_sha256
-    if decision["trial_tx_id"] is not None:
-        env[boot.ENV_TRIAL_TX_ID] = decision["trial_tx_id"]
-        env[boot.ENV_TRIAL_DEADLINE_MONOTONIC] = str(decision["deadline_monotonic"])
-    else:
-        env.pop(boot.ENV_TRIAL_TX_ID, None)
-        env.pop(boot.ENV_TRIAL_DEADLINE_MONOTONIC, None)
-    os.execve(sys.executable, (sys.executable, "-I", str(decision["path"]), "--serve-ipc"), env)
-    return 1
+def _run_official_entry(cli_args: list[str]) -> int:
+    """Invoke REAL product boot.main() directly with ZERO bypass flags or shortcuts."""
+    boot.set_lock_audit_hook(_audit_to_file)
+    return boot.main(
+        cli_args,
+        state_root=STATE_ROOT,
+        releases=RELEASES_ROOT,
+        ipc_unit=IPC_SERVICE_UNIT,
+        socket_unit=IPC_SOCKET_UNIT,
+        activate_unit=ACTIVATE_SERVICE_UNIT,
+        recovery_unit=RECOVERY_SERVICE_UNIT,
+        ipc_socket=IPC_SOCKET_PATH,
+        manager_uid=0,
+    )
 
 
-def _helper_activate_oneshot() -> int:
-    cfg = json.loads(ACTIVATE_CFG.read_text(encoding="utf-8"))
-    mode = cfg.get("mode", "activate")
+def _run_fault_helper() -> int:
+    """Fault-injection helper used ONLY by temporary drop-ins in PROD-SYS-01/03/04."""
+    cfg = json.loads(FAULT_CFG.read_text(encoding="utf-8"))
+    mode = cfg["mode"]
     if mode == "freeze_before_restart":
         Path(cfg["pid_file"]).write_text(str(os.getpid()), encoding="utf-8")
         os.kill(os.getpid(), signal.SIGSTOP)
-        # If ever resumed, would attempt restart (should never happen because KillMode=control-group kills us!).
-        _make_runtime().restart_ipc()
-        return 0
+        return 1
     if mode == "exit_nonzero":
         return 1
     if mode == "wedge_holding_maint_lock":
@@ -463,37 +495,11 @@ def _helper_activate_oneshot() -> int:
             Path(cfg["ready_file"]).write_text(str(os.getpid()), encoding="utf-8")
             time.sleep(30.0)
         return 0
-    runtime = _make_runtime(require_cgroup=True)
-    res = boot.activate_trial(
-        STATE_ROOT,
-        RELEASES_ROOT,
-        runtime,
-        host_root=HOST_ROOT,
-        expected_tx_id=cfg.get("tx_id"),
-        require_unit_cgroup=True,
-    )
-    if cfg.get("result_file"):
-        Path(cfg["result_file"]).write_text(json.dumps(res, sort_keys=True), encoding="utf-8")
-    return 0 if res["phase"] == "COMMITTED" else 1
-
-
-def _helper_recover_oneshot() -> int:
-    force = (STATE_ROOT / ".force-recovery").exists()
-    runtime = _make_runtime(require_cgroup=True)
-    res = boot.resume_recovery(
-        STATE_ROOT,
-        RELEASES_ROOT,
-        runtime,
-        force=force,
-        require_unit_cgroup=True,
-    )
-    out_file = STATE_ROOT / "last-recovery.json"
-    out_file.write_text(json.dumps(res, sort_keys=True), encoding="utf-8")
-    return 0
+    return 1
 
 
 # ---------------------------------------------------------------------------
-# PROD-SYS-01 .. PROD-SYS-10
+# PROD-SYS-01 .. PROD-SYS-13
 # ---------------------------------------------------------------------------
 
 def run_all_scenarios() -> dict[str, Any]:
@@ -511,12 +517,13 @@ def run_all_scenarios() -> dict[str, Any]:
     }
     units_text = _write_units(ipc_type="exec")
     results: dict[str, dict[str, Any]] = {}
+    runner_path = Path(__file__).resolve()
 
-    # PROD-SYS-01: Frozen stale activator cleaned up by KillMode=control-group, then tx2 commits cleanly.
+    # PROD-SYS-01: Frozen stale activator cleaned up by KillMode=control-group, then official activate.service commits tx2.
     _reset_state(slots, "1.0.0")
     pid_file = WORK_ROOT / "frozen-act.pid"
     pid_file.unlink(missing_ok=True)
-    ACTIVATE_CFG.write_text(json.dumps({"mode": "freeze_before_restart", "pid_file": str(pid_file)}), encoding="utf-8")
+    _set_activate_fault_dropin("freeze_before_restart", {"pid_file": str(pid_file)})
     _sys("start", "--no-block", ACTIVATE_SERVICE_UNIT)
     deadline = time.monotonic() + 5.0
     while not pid_file.exists() and time.monotonic() < deadline:
@@ -526,6 +533,7 @@ def run_all_scenarios() -> dict[str, Any]:
     _sys("stop", ACTIVATE_SERVICE_UNIT)
     alive_after_stop = Path(f"/proc/{frozen_pid}").exists()
     act_props = _show_props(ACTIVATE_SERVICE_UNIT, "ActiveState", "Result")
+    _set_activate_fault_dropin(None)
 
     boot.issue_trial_systemd_guarded(
         STATE_ROOT, RELEASES_ROOT,
@@ -540,19 +548,22 @@ def run_all_scenarios() -> dict[str, Any]:
         recovery_unit=RECOVERY_SERVICE_UNIT,
         activate_unit=ACTIVATE_SERVICE_UNIT,
     )
-    res_file = WORK_ROOT / "act01.json"
-    ACTIVATE_CFG.write_text(json.dumps({"mode": "activate", "tx_id": "tx-prodsys01-120", "result_file": str(res_file)}), encoding="utf-8")
     start_res = _sys("start", ACTIVATE_SERVICE_UNIT)
-    act01 = json.loads(res_file.read_text()) if res_file.exists() else {}
     snap01 = boot.readonly_inspect_state(STATE_ROOT)
     ipc01 = _wait_active(IPC_SERVICE_UNIT)
+    grant_cleaned01 = not (STATE_ROOT / boot.TRIAL_AUTHORIZATION_RECORD).exists()
     results["PROD-SYS-01"] = {
-        "ok": (not alive_after_stop and start_res.returncode == 0 and act01.get("phase") == "COMMITTED"
-               and snap01["accepted"]["version"] == "1.2.0" and snap01["logical_state"] == boot.STATE_NORMAL),
+        "ok": (
+            not alive_after_stop and start_res.returncode == 0
+            and snap01["accepted"]["version"] == "1.2.0"
+            and snap01["logical_state"] == boot.STATE_NORMAL
+            and grant_cleaned01
+        ),
         "frozen_pid_alive_after_stop": alive_after_stop,
         "stopped_unit_result": act_props.get("Result"),
-        "tx2_phase": act01.get("phase"),
+        "official_activate_rc": start_res.returncode,
         "accepted_version": snap01["accepted"]["version"],
+        "grant_cleaned_after_commit": grant_cleaned01,
         "ipc_main_pid": ipc01.get("MainPID"),
     }
 
@@ -598,11 +609,14 @@ def run_all_scenarios() -> dict[str, Any]:
         "after_drain_tx_id": after_drain["trial"]["transaction_id"],
     }
 
-    # PROD-SYS-03: After abnormal non-zero activator exit, immediate new tx3 commits cleanly.
+    # PROD-SYS-03: After abnormal non-zero activator exit, immediate new tx3 commits cleanly via official activate.service.
     _reset_state(slots, "1.0.0")
-    ACTIVATE_CFG.write_text(json.dumps({"mode": "exit_nonzero"}), encoding="utf-8")
+    _set_activate_fault_dropin("exit_nonzero")
     bad_start = _sys("start", ACTIVATE_SERVICE_UNIT)
     bad_props = _show_props(ACTIVATE_SERVICE_UNIT, "ActiveState", "Result", "ExecMainStatus")
+    _set_activate_fault_dropin(None)
+    # Wait briefly if OnFailure triggered idle recovery.service.
+    time.sleep(0.2)
     boot.issue_trial_systemd_guarded(
         STATE_ROOT, RELEASES_ROOT,
         transaction_id="tx-prodsys03-130",
@@ -615,8 +629,6 @@ def run_all_scenarios() -> dict[str, Any]:
         recovery_unit=RECOVERY_SERVICE_UNIT,
         activate_unit=ACTIVATE_SERVICE_UNIT,
     )
-    res_file03 = WORK_ROOT / "act03.json"
-    ACTIVATE_CFG.write_text(json.dumps({"mode": "activate", "tx_id": "tx-prodsys03-130", "result_file": str(res_file03)}), encoding="utf-8")
     ok_start = _sys("start", ACTIVATE_SERVICE_UNIT)
     snap03 = boot.readonly_inspect_state(STATE_ROOT)
     results["PROD-SYS-03"] = {
@@ -625,7 +637,7 @@ def run_all_scenarios() -> dict[str, Any]:
         "tx3_accepted_version": snap03["accepted"]["version"],
     }
 
-    # PROD-SYS-04: Periodic vs forced recovery & timer-driven independent recovery while maintenance_lock is wedged.
+    # PROD-SYS-04: Periodic recovery before expiry keeps trial; timer recovers while maintenance_lock is wedged.
     _reset_state(slots, "1.0.0")
     boot.issue_trial_systemd_guarded(
         STATE_ROOT, RELEASES_ROOT,
@@ -640,15 +652,14 @@ def run_all_scenarios() -> dict[str, Any]:
         recovery_unit=RECOVERY_SERVICE_UNIT,
         activate_unit=ACTIVATE_SERVICE_UNIT,
     )
-    # Periodic recovery BEFORE expiry must leave trial untouched.
-    (STATE_ROOT / ".force-recovery").unlink(missing_ok=True)
-    _sys("start", RECOVERY_SERVICE_UNIT)
-    pre_exp_rec = json.loads((STATE_ROOT / "last-recovery.json").read_text())
+    # Periodic official recovery.service BEFORE expiry must leave trial untouched.
+    pre_res = _sys("start", RECOVERY_SERVICE_UNIT)
+    pre_exp_snap = boot.readonly_inspect_state(STATE_ROOT)
 
-    # Now wedge activate.service holding .maintenance.lock and start recovery.timer!
+    # Wedge activate.service holding .maintenance.lock and start recovery.timer!
     ready_wedge = WORK_ROOT / "wedge.ready"
     ready_wedge.unlink(missing_ok=True)
-    ACTIVATE_CFG.write_text(json.dumps({"mode": "wedge_holding_maint_lock", "ready_file": str(ready_wedge)}), encoding="utf-8")
+    _set_activate_fault_dropin("wedge_holding_maint_lock", {"ready_file": str(ready_wedge)})
     _sys("start", "--no-block", ACTIVATE_SERVICE_UNIT)
     wd_deadline = time.monotonic() + 5.0
     while not ready_wedge.exists() and time.monotonic() < wd_deadline:
@@ -665,13 +676,22 @@ def run_all_scenarios() -> dict[str, Any]:
     recovery_elapsed = round(time.monotonic() - t0, 3)
     wedge_state = _show_props(ACTIVATE_SERVICE_UNIT, "ActiveState")
     _sys("stop", RECOVERY_TIMER_UNIT, ACTIVATE_SERVICE_UNIT)
+    _set_activate_fault_dropin(None)
     snap04 = boot.readonly_inspect_state(STATE_ROOT)
+    grant_cleaned04 = not (STATE_ROOT / boot.TRIAL_AUTHORIZATION_RECORD).exists()
     results["PROD-SYS-04"] = {
-        "ok": (pre_exp_rec.get("recovery_required") is True and rec_done
-               and snap04["accepted"]["version"] == "1.0.0" and snap04["logical_state"] == boot.STATE_NORMAL),
-        "pre_expiry_kept_trial": pre_exp_rec.get("recovery_required") is True,
+        "ok": (
+            pre_res.returncode == 0
+            and pre_exp_snap["trial"] is not None
+            and rec_done
+            and snap04["accepted"]["version"] == "1.0.0"
+            and snap04["logical_state"] == boot.STATE_NORMAL
+            and grant_cleaned04
+        ),
+        "pre_expiry_kept_trial": pre_exp_snap["trial"] is not None,
         "wedge_activate_state_during_recovery": wedge_state.get("ActiveState"),
         "timer_recovered_while_maint_locked": rec_done,
+        "grant_cleaned_after_recovery": grant_cleaned04,
         "recovery_elapsed_s": recovery_elapsed,
     }
 
@@ -707,8 +727,10 @@ def run_all_scenarios() -> dict[str, Any]:
 
     # PROD-SYS-06: All 10 independent review counterexamples + A2 dual-fault on real product core.
     review_rows = []
-    for case in ("normal", "busy", "list_rc1", "bad_pid", "mismatched_state",
-                 "unknown_recovery", "frozen_ttl301", "guarded_ttl301", "frozen_eio", "guarded_eio", "a2_dual_fault"):
+    for case in (
+        "normal", "busy", "list_rc1", "bad_pid", "mismatched_state",
+        "unknown_recovery", "frozen_ttl301", "guarded_ttl301", "frozen_eio", "guarded_eio", "a2_dual_fault",
+    ):
         _reset_state(slots, "1.0.0")
         real_sync = os.fsync
         faults = 0
@@ -798,7 +820,6 @@ def run_all_scenarios() -> dict[str, Any]:
         "schema": ha_ipc.REQUEST_SCHEMA, "operation": "submit",
         "action": "PREPARE", "target_release_id": "homeassistant-2026.10.4",
     })
-    # Verify rogue instance (not official MainPID) is rejected by verify_official_ipc_instance_outside_lock.
     rogue_code = "admitted"
     try:
         boot.verify_official_ipc_instance_outside_lock(
@@ -810,8 +831,12 @@ def run_all_scenarios() -> dict[str, Any]:
     inside_lock_sys = [e for e in audit_lines if e["event"] == "exec_systemctl" and e["state_dir_lock_held"]]
     total_sys = [e for e in audit_lines if e["event"] == "exec_systemctl"]
     results["PROD-SYS-07"] = {
-        "ok": (official_resp.get("accepted") is True and rogue_code == "updater_ipc_not_official_instance"
-               and len(inside_lock_sys) == 0 and len(total_sys) >= 1),
+        "ok": (
+            official_resp.get("accepted") is True
+            and rogue_code == "updater_ipc_not_official_instance"
+            and len(inside_lock_sys) == 0
+            and len(total_sys) >= 1
+        ),
         "official_main_pid": ipc_props07.get("MainPID"),
         "official_write_accepted": official_resp.get("accepted"),
         "rogue_rejection_code": rogue_code,
@@ -835,7 +860,6 @@ def run_all_scenarios() -> dict[str, Any]:
         activate_unit=ACTIVATE_SERVICE_UNIT,
     )
     _sys("restart", IPC_SERVICE_UNIT)
-    # Wait for 1.1.0 to launch, exit 42, and systemd Restart=on-failure to auto-restart 1.0.0.
     pos_deadline = time.monotonic() + 6.0
     pos_props: dict[str, str] = {}
     launches08: list[dict[str, Any]] = []
@@ -852,7 +876,6 @@ def run_all_scenarios() -> dict[str, Any]:
             pos_ok = True
             break
         time.sleep(0.1)
-    # Negative: sustained crash loop on 1.0.0 trips StartLimitBurst=6 -> ActiveState=failed, state bytes untouched.
     _reset_state(slots, "1.0.0")
     before_bytes = (STATE_ROOT / boot.ACTIVATION_RECORD).read_bytes()
     (STATE_ROOT / ".crash-version-1.0.0").write_text("1", encoding="utf-8")
@@ -918,7 +941,6 @@ def run_all_scenarios() -> dict[str, Any]:
     _write_units(ipc_type="notify", watchdog_sec="2s")
     _reset_state(slots, "1.0.0")
     notify_props = _wait_active(IPC_SERVICE_UNIT, timeout=5.0)
-    # Confirm main-loop WATCHDOG=1 keeps service alive past WatchdogSec=2s!
     time.sleep(2.8)
     alive_past_wd = _show_props(IPC_SERVICE_UNIT, "ActiveState", "SubState", "MainPID", "NRestarts")
     wd_alive_ok = (
@@ -927,10 +949,8 @@ def run_all_scenarios() -> dict[str, Any]:
         and alive_past_wd.get("MainPID") == notify_props.get("MainPID")
     )
 
-    # Inject main-loop stall -> systemd MUST kill hung loop with Result=watchdog!
     (STATE_ROOT / ".stall-main-loop").write_text("1", encoding="utf-8")
     _sys("restart", IPC_SERVICE_UNIT)
-    # Wait for WatchdogSec=2s to kill the stalled process; prevent auto-restart loop by checking journal/Result.
     time.sleep(2.6)
     (STATE_ROOT / ".stall-main-loop").unlink(missing_ok=True)
     jres = subprocess.run(
@@ -939,7 +959,6 @@ def run_all_scenarios() -> dict[str, Any]:
     )
     watchdog_triggered = ("Watchdog timeout" in jres.stdout) or ("watchdog" in jres.stdout.lower())
 
-    # Trial deadline non-zero active exit (ExecMainStatus=75) without commit!
     _reset_state(slots, "1.0.0")
     boot.issue_trial_systemd_guarded(
         STATE_ROOT, RELEASES_ROOT,
@@ -957,7 +976,6 @@ def run_all_scenarios() -> dict[str, Any]:
     _sys("restart", IPC_SERVICE_UNIT)
     _wait_active(IPC_SERVICE_UNIT, timeout=5.0)
     time.sleep(2.8)
-    # After trial candidate exits rc=75, Restart=on-failure auto-restarts into accepted 1.0.0!
     jres2 = subprocess.run(
         ["journalctl", "-u", IPC_SERVICE_UNIT, "-n", "40", "--no-pager"],
         capture_output=True, text=True, check=False,
@@ -966,7 +984,6 @@ def run_all_scenarios() -> dict[str, Any]:
     post_timeout_launches = [json.loads(l) for l in LAUNCH_LOG.read_text().splitlines() if l.strip()]
     recovered_to_10 = bool(post_timeout_launches) and post_timeout_launches[-1]["version"] == "1.0.0"
 
-    # Type=exec rollback compatibility with pre-notify slot 0.9.0 (does NOT send READY=1).
     _write_units(ipc_type="exec")
     _reset_state(slots, "0.9.0")
     exec_props = _wait_active(IPC_SERVICE_UNIT, timeout=5.0)
@@ -986,18 +1003,179 @@ def run_all_scenarios() -> dict[str, Any]:
         "type_exec_prenotify_rollback_compat": exec_compat_ok,
     }
 
+    # PROD-SYS-11 (NEW): Foreign controller cgroup / direct CLI rejected by official boot.main() with 0 restarts & 0 state mutation.
+    _reset_state(slots, "1.0.0")
+    boot.issue_trial_systemd_guarded(
+        STATE_ROOT, RELEASES_ROOT,
+        transaction_id="tx-prodsys11-neg",
+        candidate_version="1.1.0",
+        candidate_expected_sha256=slots["1.1.0"][1],
+        manifest_sha256=_sha("m11"),
+        authorization_sha256=_sha("a11"),
+        host_root=HOST_ROOT,
+        ipc_unit=IPC_SERVICE_UNIT,
+        recovery_unit=RECOVERY_SERVICE_UNIT,
+        activate_unit=ACTIVATE_SERVICE_UNIT,
+    )
+    before_act11 = (STATE_ROOT / boot.ACTIVATION_RECORD).read_bytes()
+    before_pid11 = _wait_active(IPC_SERVICE_UNIT).get("MainPID")
+    before_launches11 = LAUNCH_LOG.read_text()
+
+    neg11_rows: list[dict[str, Any]] = []
+    for cli_cmd in (boot.ACTIVATE_COMMAND, boot.RECOVERY_COMMAND, boot.RESUME_COMMAND):
+        # Direct CLI outside expected controller unit.
+        direct = subprocess.run(
+            [sys.executable, "-I", str(runner_path), "--official-entry", "--", cli_cmd],
+            capture_output=True, text=True, timeout=10.0, check=False,
+        )
+        neg11_rows.append({
+            "via": "direct_cli",
+            "cmd": cli_cmd,
+            "rc": direct.returncode,
+            "stderr": direct.stderr.strip(),
+            "ok": direct.returncode == 1 and direct.stderr.strip() == "updater_controller_unit_mismatch",
+        })
+        # Foreign transient systemd service unit.
+        _sys("reset-failed", FOREIGN_SERVICE_UNIT)
+        foreign = subprocess.run(
+            [
+                "/usr/bin/systemd-run", "--wait", "--collect", "--quiet",
+                f"--unit={FOREIGN_SERVICE_UNIT}",
+                sys.executable, "-I", str(runner_path), "--official-entry", "--", cli_cmd,
+            ],
+            capture_output=True, text=True, timeout=15.0, check=False,
+        )
+        neg11_rows.append({
+            "via": "foreign_systemd_unit",
+            "cmd": cli_cmd,
+            "rc": foreign.returncode,
+            "ok": foreign.returncode != 0,
+        })
+    after_act11 = (STATE_ROOT / boot.ACTIVATION_RECORD).read_bytes()
+    after_pid11 = _wait_active(IPC_SERVICE_UNIT).get("MainPID")
+    after_launches11 = LAUNCH_LOG.read_text()
+    results["PROD-SYS-11"] = {
+        "ok": (
+            all(r["ok"] for r in neg11_rows)
+            and before_act11 == after_act11
+            and before_pid11 == after_pid11
+            and before_launches11 == after_launches11
+        ),
+        "cases": neg11_rows,
+        "state_unchanged": before_act11 == after_act11,
+        "ipc_restarts_zero": before_pid11 == after_pid11 and before_launches11 == after_launches11,
+    }
+
+    # PROD-SYS-12 (NEW): Non-socket-activated --serve-ipc rejected by official boot.main() with 0 ticket consumption.
+    _reset_state(slots, "1.0.0")
+    boot.issue_trial_systemd_guarded(
+        STATE_ROOT, RELEASES_ROOT,
+        transaction_id="tx-prodsys12-nosock",
+        candidate_version="1.1.0",
+        candidate_expected_sha256=slots["1.1.0"][1],
+        manifest_sha256=_sha("m12"),
+        authorization_sha256=_sha("a12"),
+        host_root=HOST_ROOT,
+        ipc_unit=IPC_SERVICE_UNIT,
+        recovery_unit=RECOVERY_SERVICE_UNIT,
+        activate_unit=ACTIVATE_SERVICE_UNIT,
+    )
+    launches_before12 = [json.loads(l) for l in LAUNCH_LOG.read_text().splitlines() if l.strip()]
+    direct_ipc = subprocess.run(
+        [sys.executable, "-I", str(runner_path), "--official-entry", "--", "--serve-ipc"],
+        capture_output=True, text=True, timeout=10.0, check=False,
+        env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin"},
+    )
+    snap12 = boot.readonly_inspect_state(STATE_ROOT)
+    launches_after12 = [json.loads(l) for l in LAUNCH_LOG.read_text().splitlines() if l.strip()]
+    cand_launches12 = [l for l in launches_after12 if l["version"] == "1.1.0"]
+    results["PROD-SYS-12"] = {
+        "ok": (
+            direct_ipc.returncode == 1
+            and direct_ipc.stderr.strip() == "updater_ipc_socket_activation_required"
+            and snap12["trial"]["remaining_attempts"] == 1
+            and len(launches_after12) == len(launches_before12)
+            and len(cand_launches12) == 0
+        ),
+        "rc": direct_ipc.returncode,
+        "stderr": direct_ipc.stderr.strip(),
+        "remaining_attempts_after": snap12["trial"]["remaining_attempts"],
+        "candidate_launches": len(cand_launches12),
+    }
+
+    # PROD-SYS-13 (NEW): Activation failure inside real activate.service revokes Step 1 & delegates Steps 2-4 to independent recovery.service!
+    _reset_state(slots, "1.0.0")
+    (STATE_ROOT / ".fail-verify-1.1.0").write_text("1", encoding="utf-8")
+    boot.issue_trial_systemd_guarded(
+        STATE_ROOT, RELEASES_ROOT,
+        transaction_id="tx-prodsys13-deleg",
+        candidate_version="1.1.0",
+        candidate_expected_sha256=slots["1.1.0"][1],
+        manifest_sha256=_sha("m13"),
+        authorization_sha256=_sha("a13"),
+        host_root=HOST_ROOT,
+        ipc_unit=IPC_SERVICE_UNIT,
+        recovery_unit=RECOVERY_SERVICE_UNIT,
+        activate_unit=ACTIVATE_SERVICE_UNIT,
+    )
+    act13_res = _sys("start", ACTIVATE_SERVICE_UNIT)
+    # Wait briefly if OnFailure also fires idempotently.
+    time.sleep(0.3)
+    snap13 = boot.readonly_inspect_state(STATE_ROOT)
+    installed13 = json.loads((STATE_ROOT / boot.INSTALLED_RECORD).read_bytes())
+    ipc13 = _wait_active(IPC_SERVICE_UNIT)
+    status13 = _ipc_request(IPC_SOCKET_PATH, {"schema": ha_ipc.REQUEST_SCHEMA, "operation": "status"})
+    rec13_props = _show_props(RECOVERY_SERVICE_UNIT, "Result", "ExecMainStatus")
+    grant_cleaned13 = not (STATE_ROOT / boot.TRIAL_AUTHORIZATION_RECORD).exists()
+    audit_final = [json.loads(line) for line in AUDIT_LOG.read_text().splitlines() if line.strip()]
+    inside_lock_final = [e for e in audit_final if e["event"] == "exec_systemctl" and e["state_dir_lock_held"]]
+    results["PROD-SYS-13"] = {
+        "ok": (
+            act13_res.returncode != 0
+            and snap13["trial"] is None
+            and snap13["logical_state"] == boot.STATE_NORMAL
+            and snap13["accepted"]["version"] == "1.0.0"
+            and installed13["updater_version"] == "1.0.0"
+            and installed13["highest_accepted_version"] == "1.1.0"
+            and rec13_props.get("Result") == "success"
+            and rec13_props.get("ExecMainStatus") == "0"
+            and ipc13.get("ActiveState") == "active"
+            and status13.get("accepted") is True
+            and grant_cleaned13
+            and len(inside_lock_final) == 0
+        ),
+        "activate_unit_rc": act13_res.returncode,
+        "recovery_unit_result": rec13_props,
+        "final_accepted_version": snap13["accepted"]["version"],
+        "final_logical_state": snap13["logical_state"],
+        "watermark_preserved": installed13["highest_accepted_version"],
+        "grant_cleaned": grant_cleaned13,
+        "ipc_healthy": status13.get("accepted") is True,
+        "audit_systemctl_calls_inside_state_dir_lock": len(inside_lock_final),
+    }
+
     return {
         "host": {
             "platform": platform.platform(),
             "python": platform.python_version(),
             "systemd_version": _sys("--version").stdout.splitlines()[0] if _sys("--version").stdout else "unknown",
         },
+        "official_entry_used": True,
         "product_sha256": {
             "tools/n3w_t1_core_updater_bootstrap.py": _sha_file(TOOLS_DIR / "n3w_t1_core_updater_bootstrap.py"),
             "tools/n3w_t1_core_updater_self_update.py": _sha_file(TOOLS_DIR / "n3w_t1_core_updater_self_update.py"),
             "tools/n3w_t1_core_updater_ha_ipc.py": _sha_file(TOOLS_DIR / "n3w_t1_core_updater_ha_ipc.py"),
             "tools/n3w_t1_core_updater_v2_state.py": _sha_file(TOOLS_DIR / "n3w_t1_core_updater_v2_state.py"),
             "tools/n3w_t1_core_updater_ha_recovery_deploy.py": _sha_file(TOOLS_DIR / "n3w_t1_core_updater_ha_recovery_deploy.py"),
+            "infra/n3w-t1/systemd/n3w-t1-updater-activate.service": _sha_file(
+                SYSTEMD_TEMPLATES_DIR / "n3w-t1-updater-activate.service"
+            ),
+            "infra/n3w-t1/systemd/n3w-t1-updater-recovery.service": _sha_file(
+                SYSTEMD_TEMPLATES_DIR / "n3w-t1-updater-recovery.service"
+            ),
+            "infra/n3w-t1/systemd/n3w-t1-ha-ota-ipc.service": _sha_file(
+                SYSTEMD_TEMPLATES_DIR / "n3w-t1-ha-ota-ipc.service"
+            ),
         },
         "isolated_units_template_keys": sorted(units_text.keys()),
         "scenarios": results,
@@ -1008,16 +1186,17 @@ def run_all_scenarios() -> dict[str, Any]:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--helper", choices=("launch-ipc", "activate-oneshot", "recover-oneshot"))
+    parser.add_argument("--official-entry", action="store_true")
+    parser.add_argument("--fault-helper", action="store_true")
     parser.add_argument("--write-evidence", type=Path, default=None)
+    parser.add_argument("cli_args", nargs=argparse.REMAINDER)
     args = parser.parse_args()
 
-    if args.helper == "launch-ipc":
-        return _helper_launch_ipc()
-    if args.helper == "activate-oneshot":
-        return _helper_activate_oneshot()
-    if args.helper == "recover-oneshot":
-        return _helper_recover_oneshot()
+    if args.official_entry:
+        forwarded = args.cli_args[1:] if args.cli_args[:1] == ["--"] else args.cli_args
+        return _run_official_entry(forwarded)
+    if args.fault_helper:
+        return _run_fault_helper()
 
     if os.geteuid() != 0:
         print("ERROR: isolated systemd product verifier requires root (run via sudo)", file=sys.stderr)
@@ -1036,7 +1215,7 @@ def main() -> int:
     report["cleanup"] = cleanup
     all_ok = (
         run_error is None
-        and report.get("pass_count") == report.get("total_count") == 10
+        and report.get("pass_count") == report.get("total_count") == 13
         and cleanup.get("cleanup_ok") is True
     )
     report["overall_pass"] = all_ok

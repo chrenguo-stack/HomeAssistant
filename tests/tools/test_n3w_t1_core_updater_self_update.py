@@ -358,6 +358,7 @@ def enrolled_host(offer, tmp_path):
     import n3w_t1_core_updater_bootstrap as bootstrap
 
     host = tmp_path / "host"
+    (host / "var/lib/n3w-t1-maintenance").mkdir(parents=True, mode=0o700)
     releases = host / "opt/n3w-t1-core-updater/releases"
     previous = releases / "0.1.0" / deploy.ARCHIVE
     previous.parent.mkdir(parents=True)

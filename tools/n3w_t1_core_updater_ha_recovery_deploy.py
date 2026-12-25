@@ -330,6 +330,9 @@ def _systemctl(*args: str, check: bool = True) -> str:
     ).stdout.strip()
 
 
+DOCKER_BIN = "/usr/bin/docker"
+
+
 def _render_candidate_compose(path: Path, *, predecessor_version: str | None = None) -> dict:
     environment = {"PATH": os.defpath}
     if predecessor_version is not None:
@@ -337,7 +340,7 @@ def _render_candidate_compose(path: Path, *, predecessor_version: str | None = N
             raise UpdaterError("ha_recovery_candidate_predecessor_version_invalid")
         environment["GH_N3W_T1_OTA_INSTALLED_VERSION"] = predecessor_version
     result = subprocess.run(
-        ("/usr/bin/docker", "compose", "--project-name", PROJECT,
+        (DOCKER_BIN, "compose", "--project-name", PROJECT,
          "--project-directory", str(COMPOSE.parent), "--env-file", str(COMPOSE_ENV),
          "-f", str(path), "--profile", "application", "config", "--format", "json"),
         cwd=COMPOSE.parent, env=environment, capture_output=True, timeout=120,
@@ -990,6 +993,9 @@ def _enroll_factory(root, payload, files, manifest, slot, trust):
             finally:
                 os.close(fd)
         _updater_trust_key(state)
+        maint_dir = root / "var/lib/n3w-t1-maintenance"
+        if not os.path.lexists(maint_dir):
+            maint_dir.mkdir(mode=0o700, parents=True)
         fd = boot._private_directory(state)
         try:
             boot._write_record(state, fd, boot.ACTIVATION_RECORD, boot.new_idle_activation_record(slot))
@@ -1019,7 +1025,7 @@ def _installed_targets(root, payload):
 def _sync_factory_roles(image: str, system_id: str) -> None:
     broker_host = os.environ.get("GH_BROKER_TLS_HOST")
     command = (
-        "/usr/bin/docker", "run", "--rm", "--pull=never", "--network=host",
+        DOCKER_BIN, "run", "--rm", "--pull=never", "--network=host",
         *(["--env", f"GH_BROKER_TLS_HOST={broker_host}"] if broker_host else []),
         "--add-host=armbian:127.0.0.1", "--read-only", "--cap-drop=ALL", "--user=0:0",
         "--security-opt=no-new-privileges",
@@ -1039,7 +1045,8 @@ def install_factory(package, authority, *, root=Path("/"), systemctl=_systemctl,
     import n3w_t1_core_updater_bootstrap as boot
 
     runtime = runtime or LocalHaPredecessorRuntime()
-    with boot.registered_maintenance_idle(root), tempfile.TemporaryDirectory(prefix="t1-factory-") as temp:
+    blank_host = not os.path.lexists(root / boot.STATE_ROOT.relative_to("/") / boot.ACTIVATION_RECORD)
+    with boot.registered_maintenance_idle(root, allow_missing_on_blank_host=blank_host), tempfile.TemporaryDirectory(prefix="t1-factory-") as temp:
         work = Path(temp)
         binding, payload, files, manifest, slot, trust = _factory_inputs(
             package, authority, work, machine or os.uname().machine,

@@ -328,7 +328,8 @@ def test_live_candidate_renderer_reports_missing_required_variable(monkeypatch):
 
 
 def test_runtime_candidate_preserves_production_hybrid_binding_contract(tmp_path, monkeypatch):
-    if shutil.which("docker") is None:
+    docker_bin = shutil.which("docker")
+    if docker_bin is None:
         pytest.skip("Docker Compose CLI unavailable")
 
     active = tmp_path / "docker-compose.yml"
@@ -369,6 +370,7 @@ def test_runtime_candidate_preserves_production_hybrid_binding_contract(tmp_path
     )
     assert "GH_BROKER_IMAGE=" not in env_file.read_text()
 
+    monkeypatch.setattr(deploy, "DOCKER_BIN", docker_bin)
     monkeypatch.setattr(deploy, "COMPOSE", active)
     monkeypatch.setattr(deploy, "COMPOSE_ENV", env_file)
 
