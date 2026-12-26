@@ -119,3 +119,40 @@
 
 对 `.github/workflows/` 下全部 84 个工作流只读排查（未改动任何工作流文件）：涉及 updater / bootstrap / 安全门禁的 6 个工作流（`n3w-t1-core-updater-homeassistant-target-binding-ci.yml`、`n3w-t1-core-updater-manager-a-to-b-ci.yml`、`n3w-t1-fresh-bootstrap-deployable-payload-ci.yml`、`n3w-t1-fresh-install-exact-arm64-ci.yml`、`n3w-t1-ha-bootstrap-isolated-ci.yml`、`public-repository-safety-ci.yml`）仅在 `pull_request`、`workflow_dispatch`、`workflow_call` 或 `push: branches: [main]` 时触发，未对 `feat/*` 分支直接 push 开放触发；因此在未开 PR 的情况下直接推送 `feat/n3w-t1-v3-1-kf199-option-c` 不触发 GitHub Actions 属于仓库既有策略行为。
 
+---
+
+## 6. 第二轮定向收口与入口级终审复验（`R2-01` ～ `R2-06`，`[AGY]` 工程自检）
+
+- **承接复核结论**：针对 `ed910ac54f1a5be6cc85cfe6a0e8f2ce6dab7f45` 双模型交叉复核结论（`CHANGES_REQUIRED`，0 P0 / 3 P1 / 3 P2 及格式清理）与补充的 `ha_ipc.py` 超期入口反例，基于 `feat/n3w-t1-v3-1-kf199-option-c` 追加可独立回退的产品收口提交 `f2b7c4745e2b4733dd5eb129c3b340cfd355039e`（Tree SHA：`7bce8d1dc19c6c66a26b67da08283a5fa04c3338`），严守极简架构红线（3 派生逻辑状态、2 类锁、0 新增常驻进程/数据库、唯一 `_issue_trial_locked`），零修改 `install()`、`install_factory()`、`arm_local_updater_trial()`、`.github/workflows/` 及 `REMEDIATION_V3_1.md` 历史原文与 §6 A2。
+- **新增证据 ID**：`EV-20261226-001`（`ed910ac5` 红灯基线复现，`outcome=FAIL`）、`EV-20261226-002`（`f2b7c474` 完整依赖 `.venv` 10 套回归连续两轮 623 passed / 1 skipped / 0 failed + 7 项独立复核连续两轮 7/7 PASS + `R2-01`～`R2-04` 13/13 PASS）、`EV-20261226-003`（`f2b7c474` 真实 `systemd 255` 正式入口 13/13 PASS、全轮累计锁内 `systemctl=0/151`、`OnFailure` 幂等实测、`cleanup_ok=true`）。
+- **门禁状态保持不变**：`KF_199=OPEN` · `PHYSICAL_USE_READY=false` · `MERGE_ALLOWED=false` · `PRODUCTION_AUTHORITY=false`。
+
+### 6.1 先红后绿基线复现与 `R2-01` ～ `R2-06` 收口清单
+
+原始红灯复现留档：`red_repro_r2_ed910ac5.txt`（未改产品代码在 `ed910ac5` 上复现全部 11 项观察 + `ha_ipc.py` 启用/未启用看门狗超期入口仍发 `READY=1`/`WATCHDOG=1`）；收口后双轮全量回归留档：`green_regression_r2_f2b7c474.txt`。
+
+| 收口项 | 级别 | 产品改动定位（文件 / 函数 / 行号） | 红灯基线（`ed910ac5`） | 绿灯复验（`f2b7c474`） |
+|---|---|---|---|---|
+| **R2-01** | P1 | `tools/n3w_t1_core_updater_bootstrap.py`：`_run_systemctl_control`（L2001–2021）、`delegate_controlled_unit`（L2024–2041）、`HostRuntime.restart_ipc`（L2271–2290）、`trigger_recovery_unit`（L2292–2305）、`ipc_has_inflight_job_or_transition`（L2307–2340）、`_running_identity`（L2383–2402）、`_finish_recovery`（L2503–2629，Step 2 锁外检测未完作业/过渡态时绝不跳过 `controlled_restart_ipc`） | `socket start TimeoutExpired` 穿透 `activate_trial`，`delegate calls 0`，`OnFailure` 遗留 `PENDING_TRIAL(1)` 选出候选 | `test_r2_01_*`（4 组单测）PASS：超时统一转为 `updater_runtime_command_timeout`，执行短锁撤权并委托 `recovery.service`；在途作业/过渡态不跳过同步重启，保留 `query_systemd_switch_state` 原 `updater_systemd_query_timeout` 语义 |
+| **R2-02** | P2 | `tools/n3w_t1_core_updater_bootstrap.py`：`_verify_formal_ipc_launch_context`（L2044–2187，消费前增加监听路径 `lstat`/防符号链接/`S_ISSOCK`/属主与权限/父目录校验及 `/proc/net/unix` `St=01` 唯一 inode 绑定校验，兼容 `SocketGroup=0/999`，不比较 sockfs/fs inode、不发起主动 `connect()`） | 监听后删除路径保留 `fd/3` 仍消费票据（`remaining=0`）并执行 `execve` | `test_r2_02_*`（2 组负向：删路径保留 `fd/3`、删后同路径重建新套接字）PASS：`remaining_attempts=1`、候选启动 `0` 次 |
+| **R2-03** | P1/P2 | `tools/n3w_t1_core_updater_bootstrap.py`：`_ensure_trial_authorization_binding_locked`（L730–805）、`_issue_trial_locked`（L1128–1323）、`arm_prepared_trial`（L1326–1367，强制 `require_existing_authorization=True` 与严格 4 字段）、`issue_trial`（L1370–1450）、`issue_trial_systemd_guarded`（L1453–1507，显式 `False` 时写 `auto_generated: true`、替换前异常锁内清理并保留水位、`SIGKILL` 后安全清理自动生成孤儿、绝不触碰外部预置文件或已替换 A2 记录） | 预置授权消失被自动重建且放行候选；程序化中止后残留授权阻塞下次 `1.2.0` 签票 | `test_r2_03_*`（4 组单测含预置缺失/异常中止/`SIGKILL` 孤儿/外部预置不误删与 A2 双故障回归）PASS |
+| **R2-04** | P1 | `tools/n3w_t1_core_updater_bootstrap.py`：`main`（L2877–2882，最终单调时钟复核移至 `os.environ.copy()` 与 `exec_argv` 构造完毕后紧邻 `os.execve()`，超期拒启且绝不补票）；`tools/n3w_t1_core_updater_ha_ipc.py`：`UnixSocketHaOtaServer._serve`（L842–896，在首次发送 `READY=1`/`WATCHDOG=1` 及接收业务前先执行 `_trial_expired_without_commit()` L819–840） | `main()` 构造环境间隙超期仍 `execve`；`ha_ipc.py` 入口超期 1s 仍先发 `READY_COUNT=1`（`watchdog=True` 时 `WATCHDOG_COUNT=1`） | `test_r2_04_*`（3 组单测，同时覆盖 `watchdog=False/True`）PASS：`READY_COUNT==0`、`WATCHDOG_COUNT==0`、`BUSINESS_DISPATCH_COUNT==0`、`EXIT_CODE==75`、`REMAINING_ATTEMPTS==0` |
+| **R2-05** | P2 | `tests/tools/verify_kf199_option_c_systemd.py`：`run_all_scenarios`（`PROD-SYS-06` L865 对齐自然 `['dir','file']` 双故障；`PROD-SYS-11` L1120 精确断言异单元 `updater_controller_unit_mismatch`；`PROD-SYS-13` L1221 实测主动委托 + `OnFailure` 幂等；L1215–1264 全轮累计锁内 `systemctl` 审计） | 仅单场景审计；`PROD-SYS-11` 未精确匹配错误码；`PROD-SYS-06` 双故障使用手工构造 | 真实 `systemd 255` 13/13 PASS：全轮累计 `systemctl` 锁内 `0/151`（`forbidden=0`）；`PROD-SYS-11` 6/6 精确匹配 `updater_controller_unit_mismatch`；`PROD-SYS-13` `recovery_executions=2`、`recovery_ipc_restarts=1`、终态 SHA-256 幂等 `true` |
+| **R2-06** | 低风险 | `tests/tools/test_n3w_t1_kf199_option_c_product.py`（Commit A 清除文件末尾多余空行）；`docs/test-evidence/n3w-t1-v3-1-kf199-product/REPORT.md`（Commit B 清除文件末尾多余空行） | `git diff --check 8969e599..ed910ac5` 报 2 处 EOF 多余空行 | `git diff --check 8969e599..HEAD` **零告警** |
+
+### 6.2 全量 10 套软件回归双轮汇总（Commit A `f2b7c474`，`EV-20261226-002`）
+
+- 完整依赖 `.venv`（`pytest`、`paho-mqtt`、`jsonschema`、`cryptography`、`pyyaml`，`umask 022`，`0 deselected`）：
+  - **Round 1**：**623 passed, 1 skipped（外部冻结 HA 归档）, 0 failed**（`84.15s`）
+  - **Round 2**：**623 passed, 1 skipped（外部冻结 HA 归档）, 0 failed**（`80.55s`）
+- 7 项独立复核脚本 `test_kf199_product_review.py` 连续两轮：**Round 1: 7 passed (1.03s)**、**Round 2: 7 passed (1.00s)**。
+- 本轮专项 `R2-01` ～ `R2-04`（`-k test_r2_`）：**13 passed (1.66s)**；Manager compose (`paho-mqtt`) 与 Docker hybrid binding 3 项用例：**3 passed (7.48s)**。
+
+### 6.3 真实 `systemd 255` 正式入口全量复验（Commit A `f2b7c474`，`EV-20261226-003`）
+
+- 原始证据：`SYSTEMD_PRODUCT_EVIDENCE.json`（`systemd 255 (255.4-1ubuntu8.18)`，`official_entry_used=true`，`overall_pass=true`，**13/13 PASS**）：
+  - **全轮累计锁内审计**：`cumulative_audit.total_systemctl_calls=151`、`systemctl_calls_inside_state_dir_lock=0`、`forbidden_systemctl_events=0`。
+  - **`PROD-SYS-06`**：11/11 PASS，其中 `a2_dual_fault` 自然 `faults=["dir", "file"]` 触发 `updater_persist_uncertain_dir_fsync_and_revoke_failed` 且磁盘自然保持 `remaining=1`。
+  - **`PROD-SYS-11`**：6/6 PASS，直接 CLI 与异单元 `systemd-run` 均精确输出 `updater_controller_unit_mismatch`，0 次 IPC 重启，状态字节零变更。
+  - **`PROD-SYS-13`（主动委托 + `OnFailure` 真实叠加幂等实测）**：`original_transaction_id="tx-prodsys13-deleg"`、`activate_unit_rc=1`、`recovery_executions=2`（第 1 次由主动委托触发、`ipc_restarts=1` 将版本回切 `1.0.0`；第 2 次由 `OnFailure=recovery.service` 触发、`ipc_restarts=0` 且 `activation.json`/`installed.json` 前后 SHA-256 完全一致）、`recovery_ipc_restarts=1`、`terminal_state_sha256_idempotent_across_onfailure=true`、`watermark_preserved="1.1.0"`、`grant_cleaned=true`、`ipc_healthy=true`。
+  - **隔离清理与 SHA-256 绑定**：`cleanup_ok=true`（`unit_files_remaining=[]`、`loaded_units_remaining=[]`、`work_root_exists=false`、`daemon_reload_rc=0`）；`product_sha256` 全部 8 个产品模块与正式单元模板（含本轮修改的 `n3w_t1_core_updater_bootstrap.py` 与 `n3w_t1_core_updater_ha_ipc.py`）与 Commit A `f2b7c474` **8/8 100% 一致**。

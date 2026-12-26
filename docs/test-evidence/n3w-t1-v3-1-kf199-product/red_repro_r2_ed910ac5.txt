@@ -1,0 +1,22 @@
+=== STEP 0 RED REPRO ON UNMODIFIED ed910ac5 ===
+HEAD=ed910ac54f1a5be6cc85cfe6a0e8f2ce6dab7f45
+
+--- 1. observations.py (11 baseline observations on ed910ac5) ---
+interrupted after watermark 1.1.0 trial=None, grant exists, 1.2.0: updater_trial_authorization_mismatch
+.socket start TimeoutExpired, delegate calls 0 OnFailure resume PENDING_TRIAL 1 next selection candidate
+.sequential delegation + OnFailure: restarts 1 same terminal bytes
+.prepared grant disappeared after reread TRIAL_ARMED regenerated True same digest False selection candidate
+.deadline 102 candidate execve requested at 102.01
+.deploy.install systemctl callback while state lock held: ['is-enabled', 'is-enabled', 'is-enabled', '--no-reload', 'is-enabled', 'is-enabled', 'is-enabled', 'daemon-reload']
+.factory: independent maintenance lock acquired after enrollment, before install
+enrolled factory refuses missing directory
+.arm_local trace ['maintenance+', 'query', 'query', 'query', 'query', 'state+', 'state-', 'stage', 'state+', 'hash:0.1.0', 'hash:0.1.0', 'hash:0.2.0', 'state-', 'maintenance-']
+.fd3 bound_only 1 remaining 1
+.fd3 wrong_path 1 remaining 1
+.fd3 unlinked execve remaining 0
+.
+11 passed in 4.47s
+
+--- 2. R2-04 extra counterexample: ha_ipc.py entry already expired by 1s (watchdog=False & True) ---
+RED_REPRO watchdog=False: EXIT_CODE=75 READY_COUNT=1 WATCHDOG_COUNT=0 BUSINESS_DISPATCH_COUNT=0 REMAINING_ATTEMPTS=0 events=['READY=1', 'STATUS=Updater trial deadline expired without commit']
+RED_REPRO watchdog=True: EXIT_CODE=75 READY_COUNT=1 WATCHDOG_COUNT=1 BUSINESS_DISPATCH_COUNT=0 REMAINING_ATTEMPTS=0 events=['READY=1', 'WATCHDOG=1', 'STATUS=Updater trial deadline expired without commit']

@@ -1,0 +1,77 @@
+=== R2 GREEN REGRESSION ON COMMIT A f2b7c4745e2b4733dd5eb129c3b340cfd355039e ===
+
+--- R1 7-Test Independent Review Suite: Round 1 ---
+foreign controller reached restart []
+.without socket activation 1 None
+....signature verification under state lock [False]
+.consume at 103 deadline 102 selected accepted
+.
+7 passed in 1.03s
+
+--- R1 7-Test Independent Review Suite: Round 2 ---
+foreign controller reached restart []
+.without socket activation 1 None
+....signature verification under state lock [False]
+.consume at 103 deadline 102 selected accepted
+.
+7 passed in 1.00s
+
+--- Full 10 Non-Overlapping Updater Suites: Round 1 (0 deselected) ---
+........................................................................ [ 11%]
+........................................................................ [ 23%]
+........................................................................ [ 34%]
+........................................................................ [ 46%]
+........................................................................ [ 57%]
+............................s........................................... [ 69%]
+........................................................................ [ 80%]
+........................................................................ [ 92%]
+................................................                         [100%]
+=========================== short test summary info ============================
+SKIPPED [1] tests/tools/test_n3w_t1_core_updater_signed_release.py:349: frozen HA archive is supplied by the exact target-binding job
+623 passed, 1 skipped in 84.15s (0:01:24)
+
+--- Full 10 Non-Overlapping Updater Suites: Round 2 (0 deselected) ---
+........................................................................ [ 11%]
+........................................................................ [ 23%]
+........................................................................ [ 34%]
+........................................................................ [ 46%]
+........................................................................ [ 57%]
+............................s........................................... [ 69%]
+........................................................................ [ 80%]
+........................................................................ [ 92%]
+................................................                         [100%]
+=========================== short test summary info ============================
+SKIPPED [1] tests/tools/test_n3w_t1_core_updater_signed_release.py:349: frozen HA archive is supplied by the exact target-binding job
+623 passed, 1 skipped in 80.55s (0:01:20)
+
+--- Targeted R2-01..04 + Manager Compose (paho-mqtt) + Docker Hybrid Binding ---
+============================= test session starts ==============================
+platform linux -- Python 3.12.16, pytest-9.2.0, pluggy-1.7.0 -- <scratch-env>
+rootdir: <repo>
+collecting ... collected 64 items / 51 deselected / 13 selected
+
+tests/tools/test_n3w_t1_kf199_option_c_product.py::test_r2_01_systemctl_timeouts_revoke_and_delegate_recovery[start_socket] PASSED [  7%]
+tests/tools/test_n3w_t1_kf199_option_c_product.py::test_r2_01_systemctl_timeouts_revoke_and_delegate_recovery[restart_ipc] PASSED [ 15%]
+tests/tools/test_n3w_t1_kf199_option_c_product.py::test_r2_01_systemctl_timeouts_revoke_and_delegate_recovery[show_mainpid] PASSED [ 23%]
+tests/tools/test_n3w_t1_kf199_option_c_product.py::test_r2_01_late_systemd_job_prevents_recovery_from_skipping_restart[pending_job] PASSED [ 30%]
+tests/tools/test_n3w_t1_kf199_option_c_product.py::test_r2_01_late_systemd_job_prevents_recovery_from_skipping_restart[transitional_state] PASSED [ 38%]
+tests/tools/test_n3w_t1_kf199_option_c_product.py::test_r2_01_late_systemd_job_prevents_recovery_from_skipping_restart[query_timeout] PASSED [ 46%]
+tests/tools/test_n3w_t1_kf199_option_c_product.py::test_r2_02_unlinked_or_rebound_listening_socket_rejected_without_consuming[unlinked] PASSED [ 53%]
+tests/tools/test_n3w_t1_kf199_option_c_product.py::test_r2_02_unlinked_or_rebound_listening_socket_rejected_without_consuming[rebound_same_path] PASSED [ 61%]
+tests/tools/test_n3w_t1_kf199_option_c_product.py::test_r2_03_prepared_authorization_never_auto_rebuilt_and_rejects_auto_generated PASSED [ 69%]
+tests/tools/test_n3w_t1_kf199_option_c_product.py::test_r2_03_programmatic_orphan_cleanup_on_abort_sigkill_and_external_preservation PASSED [ 76%]
+tests/tools/test_n3w_t1_kf199_option_c_product.py::test_r2_04_final_clock_adjacent_to_execve_blocks_expiry_during_env_copy PASSED [ 84%]
+tests/tools/test_n3w_t1_kf199_option_c_product.py::test_r2_04_candidate_ipc_expired_at_entry_never_emits_ready_or_watchdog[False] PASSED [ 92%]
+tests/tools/test_n3w_t1_kf199_option_c_product.py::test_r2_04_candidate_ipc_expired_at_entry_never_emits_ready_or_watchdog[True] PASSED [100%]
+
+====================== 13 passed, 51 deselected in 1.66s =======================
+============================= test session starts ==============================
+platform linux -- Python 3.12.16, pytest-9.2.0, pluggy-1.7.0 -- <scratch-env>
+rootdir: <repo>
+collecting ... collected 58 items / 55 deselected / 3 selected
+
+tests/tools/test_n3w_t1_core_updater_ha_recovery_deploy.py::test_runtime_candidate_preserves_production_hybrid_binding_contract PASSED [ 33%]
+tests/tools/test_n3w_t1_core_updater_ha_recovery_deploy.py::test_empty_factory_composes_and_retries_with_real_manager[False] PASSED [ 66%]
+tests/tools/test_n3w_t1_core_updater_ha_recovery_deploy.py::test_empty_factory_composes_and_retries_with_real_manager[True] PASSED [100%]
+
+======================= 3 passed, 55 deselected in 7.48s =======================
