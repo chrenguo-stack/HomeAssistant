@@ -988,8 +988,15 @@ def _boot_sha256() -> str:
     return hashlib.sha256(value).hexdigest()
 
 
-def _write_record_staged(root: Path, directory: int, name: str, record: dict) -> None:
-    """Atomic temp write -> file fsync -> os.replace -> dir fsync with stage-specific errors."""
+def _write_record_staged(
+    root: Path,
+    directory: int,
+    name: str,
+    record: dict,
+    *,
+    pre_replace_check: Callable[[], None] | None = None,
+) -> None:
+    """Atomic temp write -> file fsync -> [optional pre_replace_check] -> os.replace -> dir fsync."""
     if not os.path.samestat(os.fstat(directory), root.lstat()):
         raise BootstrapError("updater_activation_directory_changed")
     descriptor, temporary = tempfile.mkstemp(prefix=".updater-activation-", dir=root)
@@ -1009,6 +1016,8 @@ def _write_record_staged(root: Path, directory: int, name: str, record: dict) ->
                 "updater_persist_failed_file_fsync",
                 details={"file": name, "stage": "file_fsync", "errno": error.errno},
             ) from error
+        if pre_replace_check is not None:
+            pre_replace_check()
         try:
             os.replace(temp_path.name, name, src_dir_fd=directory, dst_dir_fd=directory)
             replaced = True
@@ -1032,6 +1041,9 @@ def _write_record_staged(root: Path, directory: int, name: str, record: dict) ->
                 pass
         if not replaced:
             temp_path.unlink(missing_ok=True)
+
+
+_WRITE_RECORD_STAGED_IMPL = _write_record_staged
 
 
 def _write_record(root: Path, directory: int, name: str, record: dict) -> None:
@@ -2751,7 +2763,39 @@ def activate_trial(
                 "trial": None,
             }
             _validate_activation_v2(committed)
-            _write_record_staged(root, directory, ACTIVATION_RECORD, committed)
+
+            def _pre_commit_replace_check() -> None:
+                # P1-R2-01: Pure kernel/memory check after temp file fsync, immediately before os.replace().
+                # Uses already-verified candidate_path without re-hashing the .pyz archive on disk.
+                runtime.require_same_process(candidate_path, identity)
+                if not _trial_live_v2(cur_trial, boot_sha256, now):
+                    raise BootstrapError("updater_trial_expired")
+
+            if _write_record_staged is _WRITE_RECORD_STAGED_IMPL:
+                _write_record_staged(
+                    root,
+                    directory,
+                    ACTIVATION_RECORD,
+                    committed,
+                    pre_replace_check=_pre_commit_replace_check,
+                )
+            else:
+                import inspect
+
+                params = inspect.signature(_write_record_staged).parameters
+                if "pre_replace_check" in params or any(
+                    param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+                ):
+                    _write_record_staged(
+                        root,
+                        directory,
+                        ACTIVATION_RECORD,
+                        committed,
+                        pre_replace_check=_pre_commit_replace_check,
+                    )
+                else:
+                    _pre_commit_replace_check()
+                    _write_record_staged(root, directory, ACTIVATION_RECORD, committed)
             _cleanup_trial_authorization_locked(directory)
     except BootstrapError as error:
         if error.details.get("restart_forbidden"):

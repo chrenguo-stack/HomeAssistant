@@ -1694,3 +1694,378 @@ def test_r2_04_candidate_ipc_expired_at_entry_never_emits_ready_or_watchdog(tmp_
     assert len(dispatched) == 0
     assert exit_code == ha_ipc.TRIAL_TIMEOUT_EXIT_CODE == 75
     assert remaining == 0
+
+
+# ---------------------------------------------------------------------------
+# Round 2.1 (P1-R2-01): Pre-replace commit boundary & process liveness gate
+# ---------------------------------------------------------------------------
+
+
+def test_p1_r2_01_normal_commit_before_deadline_succeeds_without_rehash(tmp_path):
+    """P1-R2-01 Case 1: Normal commit before deadline succeeds, cleans grant, 0 delegations, no .pyz re-hash inside pre_replace_check."""
+    sb = _init_sandbox(tmp_path)
+    issued = boot.issue_trial(
+        sb.state_root,
+        sb.releases,
+        transaction_id="tx-p1r201-normal",
+        candidate_version="1.1.0",
+        candidate_expected_sha256=sb.slots["1.1.0"][1],
+        manifest_sha256=_sha("m-p1r201-normal"),
+        authorization_sha256=_sha("a-p1r201-normal"),
+        ttl_seconds=10,
+        host_root=sb.host_root,
+    )
+    deadline = issued["trial"]["deadline_monotonic"]
+    delegations: list[str] = []
+    replace_offsets: list[float] = []
+    rehash_during_staged: list[int] = []
+    in_terminal_staged = [False]
+    orig_write_staged = boot._write_record_staged
+    orig_verified_pyz = boot._verified_pyz
+    orig_replace = os.replace
+
+    def wrapped_write_staged(root, directory, name, record, *, pre_replace_check=None):
+        is_terminal = name == boot.ACTIVATION_RECORD and record.get("trial") is None
+        if is_terminal:
+            in_terminal_staged[0] = True
+        try:
+            return orig_write_staged(root, directory, name, record, pre_replace_check=pre_replace_check)
+        finally:
+            if is_terminal:
+                in_terminal_staged[0] = False
+
+    def wrapped_verified_pyz(releases, slot):
+        if in_terminal_staged[0]:
+            rehash_during_staged.append(1)
+        return orig_verified_pyz(releases, slot)
+
+    def observe_replace(src, dst, **kwargs):
+        if dst == boot.ACTIVATION_RECORD:
+            data = json.loads((sb.state_root / src).read_bytes())
+            if data.get("trial") is None:
+                replace_offsets.append(time.monotonic() - deadline)
+        return orig_replace(src, dst, **kwargs)
+
+    class Runtime(boot.HostRuntime):
+        def verify_slot(self, path):
+            return {}
+
+        def restart_ipc(self):
+            assert boot.select_updater_with_context(sb.state_root, sb.releases, ipc=True)["role"] == "candidate"
+
+        def verify_ipc(self, path):
+            return path
+
+        def require_same_process(self, path, identity):
+            assert path == identity
+
+        def trigger_recovery_unit(self):
+            delegations.append("recovery")
+
+    with (
+        patch.object(boot, "_current_process_cgroup", return_value=f"0::/{boot.ACTIVATE_SERVICE}"),
+        patch.object(boot, "_write_record_staged", side_effect=wrapped_write_staged),
+        patch.object(boot, "_verified_pyz", side_effect=wrapped_verified_pyz),
+        patch.object(os, "replace", side_effect=observe_replace),
+    ):
+        outcome = boot.activate_trial(sb.state_root, sb.releases, Runtime())
+
+    snap = boot.readonly_inspect_state(sb.state_root)
+    assert outcome["phase"] == "COMMITTED"
+    assert snap["accepted"]["version"] == "1.1.0"
+    assert snap["trial"] is None
+    assert not (sb.state_root / boot.TRIAL_AUTHORIZATION_RECORD).exists()
+    assert delegations == []
+    assert len(replace_offsets) == 1 and replace_offsets[0] < 0
+    assert rehash_during_staged == []
+
+
+def test_p1_r2_01_terminal_fsync_crossing_deadline_blocks_replace_and_rolls_back(tmp_path):
+    """P1-R2-01 Case 2: Crossing deadline during terminal ACTIVATION_RECORD temp fsync aborts replace, cleans temp, preserves watermark, and recovers to 1.0.0."""
+    sb = _init_sandbox(tmp_path)
+    issued = boot.issue_trial(
+        sb.state_root,
+        sb.releases,
+        transaction_id="tx-p1r201-stall",
+        candidate_version="1.1.0",
+        candidate_expected_sha256=sb.slots["1.1.0"][1],
+        manifest_sha256=_sha("m-p1r201-stall"),
+        authorization_sha256=_sha("a-p1r201-stall"),
+        ttl_seconds=2,
+        host_root=sb.host_root,
+    )
+    deadline = issued["trial"]["deadline_monotonic"]
+    orig_fsync = os.fsync
+    orig_replace = os.replace
+    terminal_replaces: list[float] = []
+    delegations: list[str] = []
+
+    def stalled_fsync(fd):
+        orig_fsync(fd)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return
+        doc = json.loads(Path(f"/proc/self/fd/{fd}").read_bytes())
+        if "trial" in doc and doc["trial"] is None and doc["accepted"]["version"] == "1.1.0":
+            assert boot.is_state_dir_lock_held()
+            assert time.monotonic() < deadline
+            time.sleep(max(0.0, deadline - time.monotonic()) + 0.15)
+
+    def observe_replace(src, dst, **kwargs):
+        if dst == boot.ACTIVATION_RECORD:
+            data = json.loads((sb.state_root / src).read_bytes())
+            if data.get("trial") is None and data["accepted"]["version"] == "1.1.0":
+                terminal_replaces.append(time.monotonic() - deadline)
+        return orig_replace(src, dst, **kwargs)
+
+    class RecoveryRuntime(boot.HostRuntime):
+        def verify_slot(self, path):
+            return {}
+
+        def ipc_has_inflight_job_or_transition(self):
+            return True
+
+        def restart_ipc(self):
+            assert boot.select_updater_with_context(sb.state_root, sb.releases, ipc=True)["slot"].version == "1.0.0"
+
+        def verify_ipc(self, path):
+            return path
+
+        def require_same_process(self, path, identity):
+            assert path == identity
+
+    class ActivateRuntime(boot.HostRuntime):
+        def verify_slot(self, path):
+            return {}
+
+        def restart_ipc(self):
+            assert boot.select_updater_with_context(sb.state_root, sb.releases, ipc=True)["role"] == "candidate"
+
+        def verify_ipc(self, path):
+            return path
+
+        def require_same_process(self, path, identity):
+            assert path == identity
+
+        def trigger_recovery_unit(self):
+            assert not boot.is_state_dir_lock_held()
+            delegations.append("recovery")
+            # Before recovery completes, remaining_attempts MUST stay 0 (never restored to 1)
+            # and no unpublished temp file may remain on disk.
+            mid = boot.readonly_inspect_state(sb.state_root)
+            assert mid["accepted"]["version"] == "1.0.0"
+            assert mid["trial"]["remaining_attempts"] == 0
+            assert not list(sb.state_root.glob(".updater-activation-*"))
+            with patch.object(boot, "_current_process_cgroup", return_value=f"0::/{boot.RECOVERY_SERVICE}"):
+                rec = boot.resume_recovery(sb.state_root, sb.releases, RecoveryRuntime())
+                assert rec["phase"] == "ROLLED_BACK"
+
+    with (
+        patch.object(boot, "_current_process_cgroup", return_value=f"0::/{boot.ACTIVATE_SERVICE}"),
+        patch.object(os, "fsync", side_effect=stalled_fsync),
+        patch.object(os, "replace", side_effect=observe_replace),
+    ):
+        outcome = boot.activate_trial(sb.state_root, sb.releases, ActivateRuntime())
+
+    snap = boot.readonly_inspect_state(sb.state_root)
+    installed = json.loads((sb.state_root / boot.INSTALLED_RECORD).read_text(encoding="utf-8"))
+    assert outcome["phase"] == "ROLLED_BACK"
+    assert terminal_replaces == []
+    assert delegations == ["recovery"]
+    assert snap["accepted"]["version"] == "1.0.0"
+    assert snap["trial"] is None
+    assert len(snap["consumed_authorizations"]) == 1
+    assert installed["updater_version"] == "1.0.0"
+    assert installed["highest_accepted_version"] == "1.1.0"
+    assert not (sb.state_root / boot.TRIAL_AUTHORIZATION_RECORD).exists()
+    assert not list(sb.state_root.glob(".updater-activation-*"))
+
+
+def test_p1_r2_01_expired_real_ipc_child_exiting_75_during_terminal_fsync_cannot_commit(tmp_path):
+    """P1-R2-01 Case 3: Real UnixSocketHaOtaServer candidate child exits 75 during slow terminal fsync -> commit blocked and rolled back to 1.0.0."""
+    import selectors
+
+    sb = _init_sandbox(tmp_path)
+    issued = boot.issue_trial(
+        sb.state_root,
+        sb.releases,
+        transaction_id="tx-p1r201-child75",
+        candidate_version="1.1.0",
+        candidate_expected_sha256=sb.slots["1.1.0"][1],
+        manifest_sha256=_sha("m-p1r201-child75"),
+        authorization_sha256=_sha("a-p1r201-child75"),
+        ttl_seconds=3,
+        host_root=sb.host_root,
+    )
+    deadline = issued["trial"]["deadline_monotonic"]
+    orig_fsync = os.fsync
+    orig_replace = os.replace
+    terminal_replaces: list[float] = []
+    delegations: list[str] = []
+
+    child_code = (
+        "import os, socket, sys\n"
+        "from pathlib import Path\n"
+        f"sys.path.insert(0, {str(ROOT / 'tools')!r})\n"
+        "import n3w_t1_core_updater_ha_ipc as h\n"
+        "root, sock_path, tx, dl, digest = sys.argv[1:]\n"
+        "store = h.HaUsbStateStore(Path(root))\n"
+        "disp = h.HaUsbIpcDispatcher(h.HaUsbIpcExecutor(store=store, admission_resolver=None))\n"
+        "app = h.UnixSocketHaOtaServer(\n"
+        "    dispatcher=disp, path=sock_path, expected_peer_uid=os.geteuid(),\n"
+        "    state_root=Path(root), trial_tx_id=tx, trial_deadline_monotonic=int(dl),\n"
+        "    self_slot_sha256=digest, notify_fn=lambda msg: print(msg, flush=True) or True,\n"
+        ")\n"
+        "with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:\n"
+        "    listener.bind(sock_path)\n"
+        "    listener.listen(2)\n"
+        "    raise SystemExit(app.serve_activated(listener))\n"
+    )
+
+    class Runtime(boot.HostRuntime):
+        proc: subprocess.Popen[str] | None = None
+
+        def verify_slot(self, path):
+            return {}
+
+        def restart_ipc(self):
+            decision = boot.select_updater_with_context(sb.state_root, sb.releases, ipc=True)
+            assert decision["role"] == "candidate"
+            self.proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-I",
+                    "-c",
+                    child_code,
+                    str(sb.state_root),
+                    str(tmp_path / "ipc-child75.sock"),
+                    decision["trial_tx_id"],
+                    str(decision["deadline_monotonic"]),
+                    decision["slot"].pyz_sha256,
+                ],
+                stdout=subprocess.PIPE,
+                text=True,
+            )
+
+        def verify_ipc(self, path):
+            assert self.proc is not None and self.proc.stdout is not None
+            with selectors.DefaultSelector() as sel:
+                sel.register(self.proc.stdout, selectors.EVENT_READ)
+                assert sel.select(timeout=4)
+            assert self.proc.stdout.readline().strip() == "READY=1"
+            assert time.monotonic() < deadline
+            return self.proc.pid
+
+        def require_same_process(self, path, identity):
+            assert self.proc is not None
+            if self.proc.poll() is not None or identity != self.proc.pid:
+                raise boot.BootstrapError("updater_ipc_process_changed")
+
+        def trigger_recovery_unit(self):
+            assert not boot.is_state_dir_lock_held()
+            delegations.append("recovery")
+
+    runtime = Runtime()
+
+    def wait_child_exit_during_fsync(fd):
+        orig_fsync(fd)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return
+        doc = json.loads(Path(f"/proc/self/fd/{fd}").read_bytes())
+        if "trial" not in doc or doc["trial"] is not None or doc["accepted"]["version"] != "1.1.0":
+            return
+        assert runtime.proc is not None
+        assert time.monotonic() < deadline
+        assert runtime.proc.wait(timeout=6) == ha_ipc.TRIAL_TIMEOUT_EXIT_CODE == 75
+
+    def observe_replace(src, dst, **kwargs):
+        if dst == boot.ACTIVATION_RECORD:
+            data = json.loads((sb.state_root / src).read_bytes())
+            if data.get("trial") is None:
+                terminal_replaces.append(time.monotonic() - deadline)
+        return orig_replace(src, dst, **kwargs)
+
+    try:
+        with (
+            patch.object(boot, "_current_process_cgroup", return_value=f"0::/{boot.ACTIVATE_SERVICE}"),
+            patch.object(os, "fsync", side_effect=wait_child_exit_during_fsync),
+            patch.object(os, "replace", side_effect=observe_replace),
+        ):
+            outcome = boot.activate_trial(sb.state_root, sb.releases, runtime)
+    finally:
+        if runtime.proc is not None:
+            if runtime.proc.poll() is None:
+                runtime.proc.terminate()
+            runtime.proc.wait(timeout=4)
+            if runtime.proc.stdout is not None:
+                runtime.proc.stdout.close()
+
+    snap = boot.readonly_inspect_state(sb.state_root)
+    assert outcome["phase"] != "COMMITTED"
+    assert terminal_replaces == []
+    assert delegations == ["recovery"]
+    assert snap["accepted"]["version"] == "1.0.0"
+    assert snap["trial"]["remaining_attempts"] == 0
+    assert boot.select_updater_with_context(sb.state_root, sb.releases, ipc=True)["slot"].version == "1.0.0"
+    assert not list(sb.state_root.glob(".updater-activation-*"))
+
+
+def test_p1_r2_01_post_replace_dir_fsync_failure_preserves_existing_persistence_semantics(tmp_path):
+    """P1-R2-01 Case 4: Terminal os.replace() succeeds before deadline then parent dir_fsync fails -> raises updater_persist_failed_dir_fsync without rollback masking."""
+    sb = _init_sandbox(tmp_path)
+    boot.issue_trial(
+        sb.state_root,
+        sb.releases,
+        transaction_id="tx-p1r201-dirfsync",
+        candidate_version="1.1.0",
+        candidate_expected_sha256=sb.slots["1.1.0"][1],
+        manifest_sha256=_sha("m-p1r201-dirfsync"),
+        authorization_sha256=_sha("a-p1r201-dirfsync"),
+        ttl_seconds=10,
+        host_root=sb.host_root,
+    )
+    orig_fsync = os.fsync
+    orig_replace = os.replace
+    terminal_replaced = [False]
+    delegations: list[str] = []
+
+    def track_replace(src, dst, **kwargs):
+        if dst == boot.ACTIVATION_RECORD:
+            data = json.loads((sb.state_root / src).read_bytes())
+            if data.get("trial") is None and data["accepted"]["version"] == "1.1.0":
+                terminal_replaced[0] = True
+        return orig_replace(src, dst, **kwargs)
+
+    def fail_dir_fsync_after_terminal_replace(fd):
+        if terminal_replaced[0] and stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(errno.EIO, "injected terminal commit dir_fsync EIO")
+        return orig_fsync(fd)
+
+    class Runtime(boot.HostRuntime):
+        def verify_slot(self, path):
+            return {}
+
+        def restart_ipc(self):
+            assert boot.select_updater_with_context(sb.state_root, sb.releases, ipc=True)["role"] == "candidate"
+
+        def verify_ipc(self, path):
+            return path
+
+        def require_same_process(self, path, identity):
+            assert path == identity
+
+        def trigger_recovery_unit(self):
+            delegations.append("recovery")
+
+    with (
+        patch.object(boot, "_current_process_cgroup", return_value=f"0::/{boot.ACTIVATE_SERVICE}"),
+        patch.object(os, "replace", side_effect=track_replace),
+        patch.object(os, "fsync", side_effect=fail_dir_fsync_after_terminal_replace),
+    ):
+        with pytest.raises(boot.BootstrapError) as exc_info:
+            boot.activate_trial(sb.state_root, sb.releases, Runtime())
+
+    assert exc_info.value.code == "updater_persist_failed_dir_fsync"
+    assert delegations == []
+    snap = boot.readonly_inspect_state(sb.state_root)
+    assert snap["accepted"]["version"] == "1.1.0"
+    assert snap["trial"] is None
