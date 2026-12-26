@@ -279,3 +279,76 @@ def test_firstboot_successful_probe_with_missing_state_is_observed_mismatch():
     assert result["status"] == "FAIL_REFLASH_REQUIRED"
     assert result["reflash_required"] is True
     assert result["checks"]["HOST.FIRSTBOOT"] == "FAIL"
+
+
+def test_updater_inventory_covers_all_ota_units_and_guards():
+    import n3w_t1_fresh_updater_audit as inventory
+
+    templates = ROOT / "infra/n3w-t1/systemd"
+    assert set(inventory.UNITS) == {p.name for p in templates.glob("n3w-t1-*") if p.is_file()}
+    guards = {str(p.relative_to(templates)) for p in templates.glob("*.d/ota-*.conf")}
+    successor = ROOT / "infra/n3w-t1/f4/reboot-successor"
+    guards.update(str(p.relative_to(successor)) for p in successor.glob("*.d/*.conf"))
+    assert len(guards) == 4 and guards == set(inventory.DROP_INS)
+
+
+def test_updater_inventory_clean_and_precise_residuals(tmp_path):
+    import n3w_t1_fresh_updater_audit as inventory
+
+    untouched = tmp_path / "etc/systemd/system/ssh.service"
+    untouched.parent.mkdir(parents=True)
+    untouched.write_text("unrelated")
+    assert inventory.audit(tmp_path) == {
+        "status": "CLEAN", "residuals": [], "errors": {}, "read_only": True,
+    }
+    paths = [
+        "/var/lib/n3w-t1-core-updater/updater-bootstrap.json",
+        "/var/lib/n3w-t1-core-updater/updater-activation.json",
+        "/opt/n3w-t1-core-updater/releases/0.2.0/ha-recovery.pyz",
+        "/var/lib/n3w-t1-maintenance/.maintenance.lock",
+        "/run/n3w/t1-ota/ha-ota.sock",
+        "/run/systemd/system/n3w-t1-ha-ota-ipc.service.d/override.conf",
+        "/usr/lib/systemd/system/n3w-t1-updater-recovery.service",
+        *(f"/etc/systemd/system/{n}" for n in (*inventory.UNITS, *inventory.DROP_INS)),
+    ]
+    for i, path in enumerate(paths):
+        root = tmp_path / str(i)
+        asset = root / path.lstrip("/")
+        asset.parent.mkdir(parents=True)
+        asset.write_bytes(b"unchanged")
+        before = asset.stat()
+        result = inventory.audit(root)
+        assert result["status"] == "RESIDUALS_FOUND" and not result["errors"]
+        assert path in result["residuals"]
+        assert asset.read_bytes() == b"unchanged" and asset.stat().st_mtime_ns == before.st_mtime_ns
+    assert untouched.read_text() == "unrelated"
+
+
+def test_updater_inventory_cli_links_and_unavailable_root(tmp_path):
+    import json
+    import subprocess
+
+    tool = (sys.executable, str(TOOLS / "n3w_t1_fresh_updater_audit.py"), "--root")
+
+    def check(root, code):
+        proc = subprocess.run((*tool, root), capture_output=True, text=True)
+        assert proc.returncode == code
+        return json.loads(proc.stdout)
+
+    assert check(tmp_path, 0)["status"] == "CLEAN"
+    assert check(tmp_path / "absent", 2)["status"] == "INDETERMINATE"
+    assert not (tmp_path / "absent").exists()
+    data = tmp_path / "var/lib/n3w-t1-core-updater"
+    data.mkdir(parents=True)
+    assert check(tmp_path, 1)["residuals"] == ["/var/lib/n3w-t1-core-updater"]
+    link = tmp_path / "etc/systemd/system/timers.target.wants/n3w-t1-updater-recovery.timer"
+    link.parent.mkdir(parents=True)
+    link.symlink_to("../missing")
+    (tmp_path / "opt").mkdir()
+    (tmp_path / "opt/n3w-t1-core-updater").symlink_to(tmp_path)
+    assert check(tmp_path, 1)["residuals"] == [
+        "/" + str(link.relative_to(tmp_path)), "/opt/n3w-t1-core-updater", "/var/lib/n3w-t1-core-updater",
+    ]
+    (tmp_path / "run").symlink_to(tmp_path)
+    assert check(tmp_path, 2)["errors"] == {"/run": "unsafe_parent"}
+    assert link.is_symlink()

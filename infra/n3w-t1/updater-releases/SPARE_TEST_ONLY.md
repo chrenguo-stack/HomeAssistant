@@ -79,3 +79,21 @@ python tools/n3w_t1_f5_v2_release_builder.py verify --destination "$WORK/spare-r
 
 本步骤不调用生产发布工作流，不传生产授权参数。正式发布继续受 merged-main 门禁约束。
 镜像构建、整包实测、业务分发、主机部署、试用及断电均须另行核验或授权。
+
+## 新装前只读盘点
+
+对离线文件系统快照运行 `python -B tools/n3w_t1_fresh_updater_audit.py --root "$SNAPSHOT"`。
+仅列目录项和元数据，不读取凭据内容，不调用服务管理器，不修复残留。
+检查固定入口、槽位、台账、维护目录、IPC、独立状态页及 systemd 的配置、运行期和供应商目录。
+包括九个 Updater/OTA 单元及各自 override、启用链接、三个业务 OTA 守卫和一个证书重启守卫。
+JSON 的 residuals 使用设备绝对路径，公开归档前需脱敏。
+
+|退出码|状态|下一步|
+|---|---|---|
+|0|CLEAN|继续核对 F5/F3 对应时点的资格和实际运行态|
+|1|RESIDUALS_FOUND|停止并逐项确认归属|
+|2|INDETERMINATE|根无效、父路径不安全或读取失败，停止并补齐可信快照|
+
+必须核对快照覆盖预期文件系统及运行目录。离线 CLEAN 无法证明内存中没有进程、监听或排队作业，
+也不替代 SSH、网络、基础服务与恢复保障核对。若已进入 F4 装配阶段，受管文件本应存在，
+此检查仅供新装前使用。
