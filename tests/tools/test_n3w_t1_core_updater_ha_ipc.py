@@ -832,6 +832,19 @@ def test_activated_ipc_uses_manager_client_and_pinned_release(tmp_path, monkeypa
             listener.bind(str(path))
             listener.listen()
             descriptor = listener.fileno()
+            child_env = {
+                key: value
+                for key, value in os.environ.items()
+                if key not in {
+                    "INVOCATION_ID",
+                    "JOURNAL_STREAM",
+                    "NOTIFY_SOCKET",
+                    "WATCHDOG_PID",
+                    "WATCHDOG_USEC",
+                    "LISTEN_FDNAMES",
+                }
+            }
+            child_env["PYTHONPATH"] = str(repo / "tools")
             process = subprocess.Popen(
                 (sys.executable, "-c", """
 import json
@@ -856,7 +869,7 @@ startup.LocalHaPredecessorRuntime = lambda: SimpleNamespace(_runtime=lambda _: j
 ipc.LocalHost = lambda: SimpleNamespace(running_component_images=lambda: {"manager": [], "homeassistant": [], "broker": []})
 raise SystemExit(startup.cli(["--serve-ipc"]))
 """, str(descriptor), str(path), str(os.getuid() + int(wrong_uid)), str(store.root), json.dumps(current)),
-                env={**os.environ, "PYTHONPATH": str(repo / "tools")}, pass_fds=(descriptor,),
+                env=child_env, pass_fds=(descriptor,),
             )
             try:
                 client = UnixSocketOtaBridge(path)
