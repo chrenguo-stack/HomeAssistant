@@ -1069,3 +1069,20 @@ def test_f5_checks_nested_factory_inputs_before_ssh(factory, tmp_path, fault):
             executor._check_factory_payload(payload, head)
     else:
         executor._check_factory_payload(payload, head)
+
+
+def test_factory_ipc_unit_includes_notify_and_protection_contract(package):
+    import configparser
+
+    staged, _, _ = package
+    unit = configparser.ConfigParser()
+    name = "n3w-t1-ha-ota-ipc.service"
+    assert (staged / name).read_bytes() == (REPO / "infra/n3w-t1/systemd" / name).read_bytes()
+    unit.read_string((staged / name).read_text())
+    assert unit["Unit"]["StartLimitIntervalSec"] == "60s"
+    assert unit["Unit"]["StartLimitBurst"] == "5"
+    assert unit["Service"]["Type"] == "notify"
+    assert unit["Service"]["WatchdogSec"] == "30s"
+    assert unit["Service"]["TimeoutStartSec"] == "30s"
+    assert unit["Service"]["Restart"] == "on-failure"
+    assert unit["Service"]["RestartSec"] == "1s"

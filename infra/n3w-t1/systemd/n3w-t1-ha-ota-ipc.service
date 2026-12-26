@@ -6,10 +6,9 @@ StartLimitIntervalSec=60s
 StartLimitBurst=5
 
 [Service]
-# Stage-1 rolling compatibility: Type=exec preserves rollback compatibility with
-# pre-notify slots while ha-recovery.pyz natively emits main-loop READY=1 / WATCHDOG=1
-# whenever Stage-2 Type=notify + WatchdogSec is enabled.
-Type=exec
+# Fresh Install: both slots signal readiness and progress from the main loop.
+Type=notify
+WatchdogSec=30s
 ExecStart=/usr/bin/python3 -I /opt/n3w-t1-core-updater/ha-recovery.pyz --serve-ipc
 NoNewPrivileges=yes
 Restart=on-failure

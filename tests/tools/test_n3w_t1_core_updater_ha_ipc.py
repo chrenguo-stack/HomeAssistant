@@ -1207,3 +1207,13 @@ def test_product_status_v5_identifies_latest_component_and_fails_closed_on_ties(
     )
     assert v5_tied["latest_component"] is None
 
+
+
+def test_fresh_watchdog_uses_half_interval_only_in_main_process(monkeypatch):
+    from n3w_t1_core_updater_ha_ipc import _watchdog_interval_seconds
+
+    monkeypatch.setenv("WATCHDOG_USEC", "30000000")
+    monkeypatch.setenv("WATCHDOG_PID", str(os.getpid()))
+    assert _watchdog_interval_seconds() == 15.0
+    monkeypatch.setenv("WATCHDOG_PID", str(os.getpid() + 1))
+    assert _watchdog_interval_seconds() is None

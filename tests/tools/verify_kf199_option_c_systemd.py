@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Isolated real systemd 255 product integration verifier for KF-199 V3.1 Option C.
+"""Isolated real systemd product integration verifier for KF-199 V3.1 Option C.
 
 Exercises REAL product code via the OFFICIAL CLI entrypoint (`boot.main(...)`) and
 isolated units rendered directly from the OFFICIAL templates under `infra/n3w-t1/systemd/`:
@@ -14,7 +14,7 @@ and temporary state ONLY under /tmp/n3w-kf199-prodtest. Never touches any host
 production unit or state directory.
 
 Runs 13 product scenarios (PROD-SYS-01 .. PROD-SYS-13):
-- PROD-SYS-01 .. PROD-SYS-10: Core V3.1 Option C + FIX-01..FIX-05 + Type=notify/WatchdogSec/Type=exec
+- PROD-SYS-01 .. PROD-SYS-10: Core V3.1 Option C + FIX-01..FIX-05 + Type=notify/WatchdogSec
 - PROD-SYS-11: Foreign controller cgroup / direct CLI rejected by official boot.main()
 - PROD-SYS-12: Non-socket-activated --serve-ipc rejected by official boot.main() with 0 ticket consumption
 - PROD-SYS-13: Activation failure inside activate.service revokes Step 1 & delegates Steps 2-4
@@ -143,7 +143,7 @@ def _ipc_request(socket_path: Path, req: dict[str, Any], *, timeout: float = 3.0
     return json.loads(raw.decode("utf-8"))
 
 
-def _make_product_slot_pyz(version: str, *, legacy_no_notify: bool = False) -> tuple[Path, str]:
+def _make_product_slot_pyz(version: str) -> tuple[Path, str]:
     """Build a runnable ha-recovery.pyz slot invoking REAL product UnixSocketHaOtaServer."""
     slot_dir = RELEASES_ROOT / version
     slot_dir.mkdir(parents=True, exist_ok=True)
@@ -159,7 +159,6 @@ import n3w_t1_core_updater_ha_ipc as ha_ipc
 from n3w_t1_core_updater_ha_usb_state import HaUsbStateStore
 
 VERSION = {version!r}
-LEGACY_NO_NOTIFY = {legacy_no_notify!r}
 STATE_ROOT = Path({str(STATE_ROOT)!r})
 RELEASES_ROOT = Path({str(RELEASES_ROOT)!r})
 IPC_SOCKET = Path({str(IPC_SOCKET_PATH)!r})
@@ -192,8 +191,7 @@ def _run_ipc() -> int:
     if (STATE_ROOT / f".crash-version-{{VERSION}}").exists():
         return 42
     if (STATE_ROOT / ".stall-main-loop").exists():
-        if not LEGACY_NO_NOTIFY:
-            ha_ipc._sd_notify("READY=1")
+        ha_ipc._sd_notify("READY=1")
         while True:
             time.sleep(1.0)
     if os.environ.get("LISTEN_PID") != str(os.getpid()) or os.environ.get("LISTEN_FDS") != "1":
@@ -222,7 +220,6 @@ def _run_ipc() -> int:
         executor.status = lambda **_kw: {{"phase": "ERROR", "progress_percent": None, "error_code": None}}
     dispatcher = ha_ipc.HaUsbIpcDispatcher(executor)
     trial_tx_id, trial_deadline, slot_sha = ha_ipc._trial_deadline_from_env()
-    notify_fn = (lambda _m: False) if LEGACY_NO_NOTIFY else ha_ipc._sd_notify
     server = ha_ipc.UnixSocketHaOtaServer(
         dispatcher=dispatcher,
         path=IPC_SOCKET,
@@ -231,7 +228,6 @@ def _run_ipc() -> int:
         trial_tx_id=trial_tx_id,
         trial_deadline_monotonic=trial_deadline,
         self_slot_sha256=slot_sha,
-        notify_fn=notify_fn,
     )
     slow_flag = STATE_ROOT / ".slow-stop-delay"
     def _on_term(_sig, _frame):
@@ -284,7 +280,6 @@ if __name__ == "__main__":
 def _render_official_unit(
     template_name: str,
     *,
-    ipc_type: str = "exec",
     watchdog_sec: str | None = None,
 ) -> str:
     """Render an isolated unit directly from the official template under infra/n3w-t1/systemd/."""
@@ -313,17 +308,14 @@ def _render_official_unit(
     elif template_name == "n3w-t1-ha-ota-ipc.service":
         rendered = rendered.replace("After=docker.service", f"After={IPC_SOCKET_UNIT}")
         rendered = rendered.replace("Requires=docker.service", f"Requires={IPC_SOCKET_UNIT}")
-        rendered = rendered.replace("StartLimitIntervalSec=60s", "StartLimitIntervalSec=30s")
-        rendered = rendered.replace("StartLimitBurst=5", "StartLimitBurst=6")
-        rendered = rendered.replace("RestartSec=1s", "RestartSec=100ms")
-        rendered = rendered.replace("TimeoutStopSec=15s", "TimeoutStopSec=5s")
-        if ipc_type == "notify":
-            rendered = rendered.replace("Type=exec", "Type=notify")
-            rendered = rendered.replace("TimeoutStartSec=30s", "TimeoutStartSec=5s")
-            if watchdog_sec:
-                rendered += f"WatchdogSec={watchdog_sec}\n"
-        else:
-            rendered = rendered.replace("TimeoutStartSec=30s", "TimeoutStartSec=10s")
+        for key, value in (("Type", "notify"), ("WatchdogSec", "30s")):
+            settings = [line.strip() for line in raw.splitlines() if line.strip().startswith(key + "=")]
+            if settings != [f"{key}={value}"]:
+                raise ValueError(f"official IPC template drift: {key}")
+        if watchdog_sec is not None:
+            if watchdog_sec != "2s":
+                raise ValueError("only the accelerated watchdog scenario may override WatchdogSec")
+            rendered = rendered.replace("WatchdogSec=30s", "WatchdogSec=2s")
     elif template_name == "n3w-t1-updater-activate.service":
         rendered = rendered.replace("TimeoutStartSec=90s", "TimeoutStartSec=30s")
         rendered = rendered.replace("TimeoutStopSec=15s", "TimeoutStopSec=3s")
@@ -336,7 +328,7 @@ def _render_official_unit(
     return rendered
 
 
-def _write_units(*, ipc_type: str = "exec", watchdog_sec: str | None = None) -> dict[str, str]:
+def _write_units(*, watchdog_sec: str | None = None) -> dict[str, str]:
     """Write isolated runtime units derived from official infra/n3w-t1/systemd templates."""
     mapping = {
         IPC_SOCKET_UNIT: "n3w-t1-ha-ota-ipc.socket",
@@ -347,7 +339,7 @@ def _write_units(*, ipc_type: str = "exec", watchdog_sec: str | None = None) -> 
     }
     units: dict[str, str] = {}
     for target_name, template_name in mapping.items():
-        body = _render_official_unit(template_name, ipc_type=ipc_type, watchdog_sec=watchdog_sec)
+        body = _render_official_unit(template_name, watchdog_sec=watchdog_sec)
         (RUNTIME_SYSTEMD_DIR / target_name).write_text(body, encoding="utf-8")
         units[target_name] = body
     reload_res = _sys("daemon-reload")
@@ -550,9 +542,8 @@ def run_all_scenarios() -> dict[str, Any]:
         "1.1.0": _make_product_slot_pyz("1.1.0"),
         "1.2.0": _make_product_slot_pyz("1.2.0"),
         "1.3.0": _make_product_slot_pyz("1.3.0"),
-        "0.9.0": _make_product_slot_pyz("0.9.0", legacy_no_notify=True),
     }
-    units_text = _write_units(ipc_type="exec")
+    units_text = _write_units()
     results: dict[str, dict[str, Any]] = {}
     runner_path = Path(__file__).resolve()
 
@@ -991,8 +982,8 @@ def run_all_scenarios() -> dict[str, Any]:
         "ha_tx_file_created": ha_tx_exists,
     }
 
-    # PROD-SYS-10: Real systemd Type=notify + WatchdogSec + hung-loop watchdog kill + trial-timeout exit 75 + Type=exec compat.
-    _write_units(ipc_type="notify", watchdog_sec="2s")
+    # PROD-SYS-10: Real systemd Type=notify + WatchdogSec + hung-loop watchdog kill + trial-timeout exit 75 + fresh predecessor readiness.
+    _write_units(watchdog_sec="2s")
     _reset_state(slots, "1.0.0")
     notify_props = _wait_active(IPC_SERVICE_UNIT, timeout=5.0)
     time.sleep(2.8)
@@ -1030,6 +1021,7 @@ def run_all_scenarios() -> dict[str, Any]:
     _sys("restart", IPC_SERVICE_UNIT)
     _wait_active(IPC_SERVICE_UNIT, timeout=5.0)
     time.sleep(2.8)
+    _wait_active(IPC_SERVICE_UNIT, timeout=6.0)  # allow the official RestartSec=1s
     jres2 = subprocess.run(
         ["journalctl", "-u", IPC_SERVICE_UNIT, "-n", "40", "--no-pager"],
         capture_output=True, text=True, check=False,
@@ -1038,23 +1030,23 @@ def run_all_scenarios() -> dict[str, Any]:
     post_timeout_launches = [json.loads(l) for l in LAUNCH_LOG.read_text().splitlines() if l.strip()]
     recovered_to_10 = bool(post_timeout_launches) and post_timeout_launches[-1]["version"] == "1.0.0"
 
-    _write_units(ipc_type="exec")
-    _reset_state(slots, "0.9.0")
-    exec_props = _wait_active(IPC_SERVICE_UNIT, timeout=5.0)
-    exec_status = _ipc_request(IPC_SOCKET_PATH, {"schema": ha_ipc.REQUEST_SCHEMA, "operation": "status"})
-    exec_compat_ok = (
-        exec_props.get("ActiveState") == "active"
-        and exec_props.get("SubState") == "running"
-        and exec_status.get("accepted") is True
+    _write_units()
+    _reset_state(slots, "1.0.0")
+    fresh_props = _wait_active(IPC_SERVICE_UNIT, timeout=5.0)
+    fresh_status = _ipc_request(IPC_SOCKET_PATH, {"schema": ha_ipc.REQUEST_SCHEMA, "operation": "status"})
+    fresh_ok = (
+        fresh_props.get("ActiveState") == "active"
+        and fresh_props.get("SubState") == "running"
+        and fresh_status.get("accepted") is True
     )
 
     results["PROD-SYS-10"] = {
-        "ok": wd_alive_ok and watchdog_triggered and exited_75 and recovered_to_10 and exec_compat_ok,
+        "ok": wd_alive_ok and watchdog_triggered and exited_75 and recovered_to_10 and fresh_ok,
         "notify_ready_and_watchdog_alive_past_2s": wd_alive_ok,
         "hung_main_loop_killed_by_systemd_watchdog": watchdog_triggered,
         "trial_timeout_exited_nonzero_75": exited_75,
         "post_timeout_restarted_accepted_1_0_0": recovered_to_10,
-        "type_exec_prenotify_rollback_compat": exec_compat_ok,
+        "fresh_predecessor_notify_ready": fresh_ok,
     }
 
     # PROD-SYS-11 (NEW): Foreign controller cgroup / direct CLI rejected by official boot.main() with 0 restarts & 0 state mutation.

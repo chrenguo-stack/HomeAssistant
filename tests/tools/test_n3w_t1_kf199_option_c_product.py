@@ -23,7 +23,7 @@ Covers:
   maintenance_lock is held.
 - Legacy v1 9-phase explicit recognition & safe recovery (never converted to new ticket).
 - Main-loop sd_notify (READY=1, WATCHDOG=1), trial deadline non-zero exit (75), post-commit
-  continuity, and Type=exec backward compatibility.
+  continuity, and standalone operation without a notification socket.
 """
 
 from __future__ import annotations
@@ -641,7 +641,7 @@ def test_legacy_v1_unfinished_transaction_never_converts_and_recovers_safely(tmp
 
 
 # ---------------------------------------------------------------------------
-# Main-loop sd_notify, watchdog, trial timeout non-zero exit & Type=exec compat
+# Main-loop sd_notify, watchdog, trial timeout non-zero exit & standalone operation
 # ---------------------------------------------------------------------------
 
 def test_ipc_main_loop_sd_notify_watchdog_and_trial_timeout_nonzero_exit(tmp_path, monkeypatch):
@@ -689,7 +689,7 @@ def test_ipc_main_loop_sd_notify_watchdog_and_trial_timeout_nonzero_exit(tmp_pat
     assert any(ev.startswith("STATUS=") for ev in notify_events)
 
 
-def test_ipc_type_exec_compat_without_notify_socket_and_post_commit_continuity(tmp_path, monkeypatch):
+def test_ipc_standalone_without_notify_socket_and_post_commit_continuity(tmp_path, monkeypatch):
     sb = _init_sandbox(tmp_path)
     monkeypatch.delenv("NOTIFY_SOCKET", raising=False)
     monkeypatch.delenv("WATCHDOG_USEC", raising=False)
@@ -2069,3 +2069,20 @@ def test_p1_r2_01_post_replace_dir_fsync_failure_preserves_existing_persistence_
     snap = boot.readonly_inspect_state(sb.state_root)
     assert snap["accepted"]["version"] == "1.1.0"
     assert snap["trial"] is None
+
+
+def test_systemd_verifier_uses_shipped_notify_template(monkeypatch, tmp_path):
+    import verify_kf199_option_c_systemd as verifier
+
+    name = "n3w-t1-ha-ota-ipc.service"
+    raw = (verifier.SYSTEMD_TEMPLATES_DIR / name).read_text()
+    normal = verifier._render_official_unit(name)
+    assert "Type=notify" in normal.splitlines()
+    assert "WatchdogSec=30s" in normal.splitlines()
+    fast = verifier._render_official_unit(name, watchdog_sec="2s")
+    assert fast == normal.replace("WatchdogSec=30s", "WatchdogSec=2s")
+    monkeypatch.setattr(verifier, "SYSTEMD_TEMPLATES_DIR", tmp_path)
+    for drift in (raw.replace("Type=notify", "Type=exec"), raw.replace("WatchdogSec=30s", "")):
+        (tmp_path / name).write_text(drift)
+        with pytest.raises(ValueError, match="template drift"):
+            verifier._render_official_unit(name, watchdog_sec="2s")
