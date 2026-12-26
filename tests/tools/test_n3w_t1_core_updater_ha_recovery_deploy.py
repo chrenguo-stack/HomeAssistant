@@ -1086,3 +1086,123 @@ def test_factory_ipc_unit_includes_notify_and_protection_contract(package):
     assert unit["Service"]["TimeoutStartSec"] == "30s"
     assert unit["Service"]["Restart"] == "on-failure"
     assert unit["Service"]["RestartSec"] == "1s"
+
+
+# Exercise the standalone spare CLI in the same exact-source suite as build_factory.
+@pytest.fixture
+def spare_args(tmp_path):
+    import time
+
+    return SimpleNamespace(
+        command="kit", output=tmp_path / "kit", manager_image_id="sha256:" + "a" * 64,
+        predecessor_version="1.0.0", predecessor_sha256=None, target_version="1.0.1",
+        artifact_id=23, expires_at_unix=int(time.time()) + 3600,
+    )
+
+
+def test_spare_release_cli_reproducible_and_verified_by_product(spare_args, tmp_path):
+    import zipfile
+
+    import n3w_t1_spare_release as spare
+
+    args = spare_args
+    seed = os.urandom(32)
+    factory = args.output
+    tool = (sys.executable, str(REPO / "tools/n3w_t1_spare_release.py"))
+    common = ("--predecessor-version", args.predecessor_version, "--test-seed-pipe")
+    candidate = ("--target-version", args.target_version, "--expires-at-unix", str(args.expires_at_unix),
+                 "--artifact-id", str(args.artifact_id))
+    raw = subprocess.check_output((*tool, "kit", *common, *candidate, "--output", factory,
+                                   "--manager-image-id", args.manager_image_id), input=seed)
+    receipt = json.loads(raw)
+    assert receipt["scope"] == "SPARE_TEST_ONLY" and receipt["production_authority"] is False
+    assert receipt["candidate"]["status"] == "PASS"
+    assert json.loads((factory / "SPARE_TEST_ONLY.json").read_bytes()) == receipt
+    policy = json.loads((factory / "factory-public-policy.json").read_bytes())
+    assert policy["business_trust"]["public_key_der_base64"] != policy["updater_trust"]["public_key_der_base64"]
+    assert policy["business_trust"]["base_url"] == spare.ORIGIN
+    offer = factory / "candidate"
+    assert {p.name for p in offer.iterdir()} == {"manifest.json", "manifest.sig", "recovery.zip"}
+    assert (offer / "manifest.sig").stat().st_size == 64
+    with zipfile.ZipFile(offer / "recovery.zip") as archive:
+        assert len(archive.infolist()) == 14
+        for name in set(deploy.DESTINATIONS) - {deploy.ARCHIVE}:
+            assert archive.read(name) == (factory / "ota-factory/recovery" / name).read_bytes()
+
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    _, _, _, _, slot, _ = deploy._factory_inputs(
+        factory / "ota-factory", factory / "ota-factory-policy.json", state, "aarch64",
+    )
+    installed = {"schema": spare.update.INSTALLED_SCHEMA, **receipt["predecessor"],
+                 "highest_accepted_version": slot.version}
+    record = state / "updater-installed.json"
+    record.write_text(json.dumps(installed))
+    record.chmod(0o600)
+    check = (sys.executable, str(REPO / "tools/n3w_t1_core_updater.py"), "check-updater-release",
+             "--package", offer, "--state-root", state, "--installed-pyz", state / "recovery/ha-recovery.pyz")
+    assert json.loads(subprocess.check_output(check)) == receipt["candidate"]
+
+    replay = tmp_path / "replay"
+    rebuild = (*tool, "candidate", *common, *candidate, "--output", replay, "--factory", factory,
+               "--predecessor-sha256", slot.pyz_sha256)
+    subprocess.run(rebuild, input=seed, check=True, capture_output=True)
+    for path in offer.iterdir():
+        assert (replay / "candidate" / path.name).read_bytes() == path.read_bytes()
+    forbidden = [seed, *(spare._test_key(seed, role).private_bytes_raw() for role in (b"business", b"updater"))]
+    for data in [raw, *(p.read_bytes() for p in tmp_path.rglob("*") if p.is_file())]:
+        assert all(secret not in data for secret in forbidden)
+    (offer / "manifest.sig").write_bytes(bytes(64))
+    rejected = subprocess.run(check, capture_output=True)
+    assert rejected.returncode != 0 and json.loads(rejected.stdout)["status"] == "REJECTED"
+
+
+def test_spare_rejects_shared_key_and_invalid_seed():
+    import n3w_t1_spare_release as spare
+
+    key = spare.Ed25519PrivateKey.generate().public_key()
+    with pytest.raises(UpdaterV2Error, match="updater_release_shared_business_key"):
+        spare.public_policy("1.0.0", key, key)
+    with pytest.raises(ValueError, match="expected_32"):
+        spare._test_key(b"", b"updater")
+
+
+@pytest.mark.parametrize("version", ["1.0.0", "0.9.0", "not-semver"])
+def test_spare_rejects_non_increasing_version(spare_args, version):
+    import n3w_t1_spare_release as spare
+
+    spare_args.target_version = version
+    with pytest.raises((ValueError, UpdaterV2Error), match="version_invalid|replay_or_downgrade"):
+        spare.build(spare_args, spare.Ed25519PrivateKey.generate(), None)
+    assert not spare_args.output.exists()
+
+
+def test_spare_checks_predecessor_signer_and_all_companions(spare_args, tmp_path, monkeypatch):
+    import n3w_t1_spare_release as spare
+
+    signer = spare.Ed25519PrivateKey.generate()
+    spare_args.command = "factory"
+    receipt = spare.build(spare_args, signer, spare.Ed25519PrivateKey.generate().public_key())
+    with pytest.raises(FileExistsError):
+        spare.build(spare_args, signer, None)
+    spare_args.command = "candidate"
+    spare_args.factory = spare_args.output
+    spare_args.output = tmp_path / "rejected"
+    spare_args.predecessor_sha256 = "b" * 64
+    with pytest.raises(ValueError, match="predecessor_mismatch"):
+        spare.build(spare_args, signer, None)
+    spare_args.predecessor_sha256 = receipt["predecessor"]["updater_pyz_sha256"]
+    with pytest.raises(ValueError, match="signer_mismatch"):
+        spare.build(spare_args, spare.Ed25519PrivateKey.generate(), None)
+    original = deploy.build
+
+    def changed_source(repo, head, destination):
+        digest = original(repo, head, destination)
+        (destination / changed).write_bytes(b"drift")
+        return digest
+
+    monkeypatch.setattr(deploy, "build", changed_source)
+    for changed in sorted(set(deploy.DESTINATIONS) - {deploy.ARCHIVE}):
+        with pytest.raises(ValueError, match="updater_trial_non_pyz_payload_drift"):
+            spare.build(spare_args, signer, None)
+        assert not spare_args.output.exists()
