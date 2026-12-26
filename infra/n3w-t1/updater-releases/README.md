@@ -157,7 +157,15 @@ UOTA-02 establishes offline verification and append-only metadata publication.
 Host enrollment, actual switching and recovery behavior use their respective
 authorization and acceptance stages.
 
-## Separate bootstrap and trial arming
+## Fresh Install and Option C
+
+PR #856 targets fresh installations only. The [offline spare kit](SPARE_TEST_ONLY.md)
+uses temporary test trust and grants no trial or production authority. Both slots
+must support the shipped IPC unit's `Type=notify` and `WatchdogSec=30s`.
+Verify the four Updater records (`updater-bootstrap.json`, `updater-trust.json`,
+`updater-installed.json` and `updater-activation.json`) and separate business trust.
+Factory enrollment binds the initial accepted slot and sets its version as the
+initial high-water mark.
 
 Build the root-managed launcher and its independent service/timer using the
 recovery builder's `--updater-bootstrap` option. This separate source-bound
@@ -174,13 +182,30 @@ invalid registered business policy prevents admission.
 `arm-updater-trial --package <directory>` uses the protected
 `updater-trial-authorization.json` policy with schema
 `gh.n3w-t1-core-updater-trial-authorization/1`, exact `manifest_sha256`,
-`predecessor_pyz_sha256`, and `expires_at_unix`. Under the shared lock the
-executor durably writes `ARMING`, advances the installed version watermark,
-and only then writes `TRIAL`. The independent `--check-updater-trial` query
-requires the exact candidate and persisted watermark. Independent recovery
-repairs the watermark and records `RESTORING` if interrupted during
-`ARMING`. Trial arming stages and records the candidate. Candidate execution,
-IPC takeover and verified terminal recovery are later steps of UOTA-03.
+`predecessor_pyz_sha256`, and `expires_at_unix`. The [issuing core](../../../tools/n3w_t1_core_updater_bootstrap.py)
+checks the grant and both slots under the maintenance and state directory locks.
+It persists the higher watermark before publishing the ticket and appends the
+authorization digest to `consumed_authorizations` in the same activation update
+as the ticket. A raised watermark alone grants no execution.
+
+For `gh.n3w-t1-core-updater-activation/2`, derive the logical state on read.
+There is no persisted phase or state field.
+
+| Logical state | Record | Admission |
+| --- | --- | --- |
+| `NORMAL` | `trial == null` | Select the verified `accepted` slot. |
+| `PENDING_TRIAL` | `trial.remaining_attempts == 1` | Only the official IPC launch may consume a valid same-boot ticket. Persist 1 → 0 before execution. |
+| `TRIAL_AWAITING_DECISION` | `trial.remaining_attempts == 0` | No further candidate launch. This includes revocation or interruption before execution. |
+
+The trial permits only approved read-only operations. Recheck the transaction,
+deadline, running identity and IPC health before accepting the same process.
+The controller result `COMMITTED` selects the candidate. On failed trial,
+independent recovery can revoke the ticket without waiting for the maintenance
+lock, restart and verify the predecessor, then clear the trial (`ROLLED_BACK`).
+Both terminal outcomes return to `NORMAL` and preserve the high-water mark and
+consumption history. Neither outcome is a v2 state field. Reboot never renews
+a ticket. Later startup failures after commit cannot authorize a downgrade.
+Legacy records remain subject to their own recovery checks.
 
 ## HA recovery installation candidate
 
