@@ -2,9 +2,17 @@
 Description=N3-W Home Assistant OTA host request service
 After=docker.service
 Requires=docker.service
+StartLimitIntervalSec=60s
+StartLimitBurst=5
 
 [Service]
-Type=exec
+# Fresh Install: both slots signal readiness and progress from the main loop.
+Type=notify
+WatchdogSec=30s
 ExecStart=/usr/bin/python3 -I /opt/n3w-t1-core-updater/ha-recovery.pyz --serve-ipc
 NoNewPrivileges=yes
 Restart=on-failure
+RestartSec=1s
+TimeoutStartSec=30s
+TimeoutStopSec=15s
+KillMode=control-group

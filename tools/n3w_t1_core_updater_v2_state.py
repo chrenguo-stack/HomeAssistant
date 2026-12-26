@@ -143,8 +143,9 @@ def _read_archive(directory: int, name: str, schema: str, digest: str) -> dict[s
 
 
 class V2StateStore:
-    def __init__(self, root: Path = STATE_ROOT_V2) -> None:
+    def __init__(self, root: Path = STATE_ROOT_V2, *, releases_root: Path | None = None) -> None:
         self.root = root
+        self.releases_root = releases_root
         self.path = root / "upgrade.json"
         self.legacy_path = root / "manager-upgrade.json"
         self.ha_usb_path = root / HA_USB_ACTIVE_FILE_GUARD
@@ -175,6 +176,8 @@ class V2StateStore:
 
     @contextmanager
     def lock(self) -> Iterator[None]:
+        from n3w_t1_core_updater_bootstrap import state_dir_lock_guard
+
         self._ensure_root()
         descriptor = os.open(
             self.root,
@@ -187,8 +190,9 @@ class V2StateStore:
                 raise UpdaterV2Error("upgrade_transaction_busy") from error
             if not os.path.samestat(os.fstat(descriptor), self.root.lstat()):
                 raise UpdaterV2Error("transaction_root_changed")
-            self._ledger_snapshot()
-            yield
+            with state_dir_lock_guard():
+                self._ledger_snapshot()
+                yield
         finally:
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_UN)
@@ -303,7 +307,7 @@ class V2StateStore:
         from n3w_t1_core_updater_bootstrap import BootstrapError, require_updater_idle
 
         try:
-            require_updater_idle(self.root)
+            require_updater_idle(self.root, releases=self.releases_root)
         except BootstrapError as error:
             raise UpdaterV2Error(str(error)) from error
         except OSError as error:

@@ -1,0 +1,75 @@
+{
+  "sha256": {
+    "option_c_prototype.py": "50c4af1b1e11f8a41acdcf4b75ea03ea11458b12d7a7bfcdc7d94b3662c5c46e",
+    "run_feasibility.py": "647ccf268025a9c4f19b006af1b8c8d0215c7de01e2ed36a10d5b9eb8985700e",
+    "systemd_control.py": "d649674cf9ceafda48d741c7138792afc8ecc595103cffb119ebc48d6e05ee81"
+  },
+  "cases": [
+    {
+      "case": "normal",
+      "outcome": "issued",
+      "remaining": 1,
+      "ok": true
+    },
+    {
+      "case": "busy",
+      "outcome": "updater_service_switch_in_progress",
+      "remaining": null,
+      "ok": true
+    },
+    {
+      "case": "list_rc1",
+      "outcome": "updater_systemd_query_failed",
+      "remaining": null,
+      "ok": true
+    },
+    {
+      "case": "bad_pid",
+      "outcome": "issued",
+      "remaining": 1,
+      "ok": false
+    },
+    {
+      "case": "mismatched_state",
+      "outcome": "issued",
+      "remaining": 1,
+      "ok": false
+    },
+    {
+      "case": "unknown_recovery",
+      "outcome": "issued",
+      "remaining": 1,
+      "ok": false
+    },
+    {
+      "case": "frozen_ttl301",
+      "outcome": "updater_ttl_invalid",
+      "remaining": null,
+      "ok": true
+    },
+    {
+      "case": "guarded_ttl301",
+      "outcome": "issued",
+      "remaining": 1,
+      "ok": false
+    },
+    {
+      "case": "frozen_eio",
+      "outcome": "updater_persist_failed_dir_fsync",
+      "remaining": 0,
+      "fault_count": 1,
+      "next_role": "accepted",
+      "spawned": true,
+      "ok": true
+    },
+    {
+      "case": "guarded_eio",
+      "outcome": "updater_persist_failed_dir_fsync",
+      "remaining": 1,
+      "fault_count": 1,
+      "next_role": "candidate",
+      "spawned": true,
+      "ok": false
+    }
+  ]
+}

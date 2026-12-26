@@ -458,6 +458,8 @@ def _provision_verify() -> dict[str, object]:
     for key in ("host_instance_id", "system_id"):
         if not isinstance(document.get(key), str) or not document.get(key):
             raise F4Error(f"provision_verify_{key}_invalid")
+    if "ota_factory" in release:
+        document["ota_factory"] = release["ota_factory"]
     return document
 
 
@@ -888,6 +890,21 @@ def _validate_runtime_acceptance_binding(
     return report
 
 
+def _verify_ota_transition(transaction: dict[str, object], verified: dict[str, object]) -> None:
+    # During restart the service guard can see the original or the release-bound
+    # Compose. Keep the original owner/mode and every other installed binding.
+    factory = verified.get("ota_factory")
+    if (transaction.get("stage") == "PERSISTENCE_ENABLED" and transaction.get("ota_authorizations")
+            and transaction.get("pre_reboot_ready") is False and isinstance(factory, dict)):
+        observed = _file_binding(COMPOSE_TARGET)
+        if observed["sha256"] == factory.get("recovery/ha-ota-candidate.compose.yml"):
+            installed = dict(transaction["installed_files"])
+            installed[str(COMPOSE_TARGET)] = {**installed[str(COMPOSE_TARGET)],
+                                               "sha256": observed["sha256"], "size": observed["size"]}
+            transaction = {**transaction, "installed_files": installed}
+    _verify_installed_material(transaction)
+
+
 def _activation_eligibility(phase: str) -> dict[str, object]:
     verified = _provision_verify()
     marker = _validate_factory_binding(verified)
@@ -934,7 +951,10 @@ def _activation_eligibility(phase: str) -> dict[str, object]:
             or _sha256_file(CERT_STATUS_FILE) != status_sha256
         ):
             raise F4Error("certificate_runtime_not_authorized")
-    _verify_installed_material(transaction)
+    if phase == "services":
+        _verify_ota_transition(transaction, verified)
+    else:
+        _verify_installed_material(transaction)
     runtime = _runtime_activity()
     return {
         "status": "PASS",
@@ -3318,7 +3338,9 @@ def _mount_contract(
         source = item.get("Source")
         if not isinstance(source, str):
             raise F4Error(f"{label}_mount_source_invalid")
-        observed[target] = (source, item.get("RW") is True)
+        if target in observed or not isinstance(item.get("RW"), bool):
+            raise F4Error(f"{label}_mount_contract_invalid")
+        observed[target] = (source, item["RW"])
     if observed != expected:
         raise F4Error(f"{label}_mount_contract_invalid")
 
@@ -3367,7 +3389,9 @@ def _manager_tmpfs_contract(host: dict[str, object]) -> None:
         raise F4Error("manager_tmpfs_contract_invalid")
 
 
-def _manager_runtime_contract(document: dict[str, object]) -> None:
+def _manager_runtime_contract(
+    document: dict[str, object], *, ota: bool = False, factory: bool = False,
+) -> None:
     config = document.get("Config")
     host = document.get("HostConfig")
     if not isinstance(config, dict) or not isinstance(host, dict):
@@ -3412,9 +3436,23 @@ def _manager_runtime_contract(document: dict[str, object]) -> None:
         == values["GH_N3W_PROVISIONING_CLIENT_ID"]
     ):
         raise F4Error("manager_service_identity_not_distinct")
+    if ota:
+        required_ota = {
+            "GH_N3W_T1_OTA_ENABLED": "true",
+            "GH_N3W_T1_OTA_MANIFEST_PATH": "/run/n3w/t1-ota/approved-homeassistant.json",
+            "GH_N3W_T1_OTA_SOCKET_PATH": "/run/n3w/t1-ota/ha-ota.sock",
+        }
+        if any(values.get(k) != v for k, v in required_ota.items()):
+            raise F4Error("manager_ota_environment_invalid")
     _mount_contract(
         document,
         {
+            **({
+                "/var/lib/greenhouse-manager/n3l": ("/var/lib/greenhouse-manager/n3l", True),
+                "/run/n3w/trusted-product-lan": ("/run/n3wfc4-trusted-lan", False),
+                "/run/n3w/registration-tls": ("/etc/n3wfc4/registration-tls", False),
+            } if factory or ota else {}),
+            **({"/run/n3w/t1-ota": ("/run/n3w/t1-ota", False)} if ota else {}),
             "/var/lib/greenhouse-manager/manager": (
                 "/var/lib/greenhouse-manager/manager",
                 True,
@@ -3441,7 +3479,7 @@ def _manager_runtime_contract(document: dict[str, object]) -> None:
     _manager_tmpfs_contract(host)
 
 
-def _homeassistant_runtime_contract(document: dict[str, object]) -> None:
+def _homeassistant_runtime_contract(document: dict[str, object], *, ota: bool = False) -> None:
     host = document.get("HostConfig")
     if not isinstance(host, dict) or host.get("NetworkMode") != "host":
         raise F4Error("homeassistant_network_contract_invalid")
@@ -3453,12 +3491,12 @@ def _homeassistant_runtime_contract(document: dict[str, object]) -> None:
                 True,
             ),
             "/config/configuration.yaml": (
-                (
-                    "/opt/HomeAssistant/infra/n3w-t1/production/"
-                    "homeassistant-configuration.yaml"
-                ),
+                "/opt/n3w-t1-core-updater/ha-ota-monitoring.configuration.yaml" if ota else
+                "/opt/HomeAssistant/infra/n3w-t1/production/homeassistant-configuration.yaml",
                 False,
             ),
+            **({"/config/custom_components/n3w_ota_monitoring":
+                ("/opt/n3w-t1-core-updater/n3w_ota_monitoring", False)} if ota else {}),
             "/config/custom_components/n3w_mqtt_bootstrap": (
                 (
                     "/opt/HomeAssistant/infra/n3w-t1/homeassistant/"
@@ -4165,7 +4203,10 @@ def _runtime_acceptance_report() -> dict[str, object]:
     image_bindings = _runtime_image_acceptance(release, inspects)
     product_containers = _product_container_guard(release, inspects)
     _broker_runtime_contract(inspects["broker"])
-    _manager_runtime_contract(inspects["manager"])
+    if "ota_factory" in release:
+        _manager_runtime_contract(inspects["manager"], factory=True)
+    else:
+        _manager_runtime_contract(inspects["manager"])
     _homeassistant_runtime_contract(inspects["homeassistant"])
     identity_binding = _service_identity_runtime_binding(
         inspects["manager"],
@@ -4778,18 +4819,19 @@ def _enable_certificate_timer(authorization_id: str) -> dict[str, object]:
             ):
                 raise F4Error("certificate_timer_runtime_changed")
             _validate_runtime_acceptance_binding(transaction)
+            pending = "ota_factory" in verified
             _advance_transaction(
                 "PERSISTENCE_ENABLED",
                 certificate_timer_enabled=True,
                 certificate_timer_active_before_reboot=False,
-                pre_reboot_ready=True,
+                pre_reboot_ready=not pending,
                 production_service_start=True,
                 persistence_enabled=True,
             )
             return {
                 "status": "PASS",
-                "state": "PRE_REBOOT_READY",
-                "pre_reboot_ready": True,
+                "state": "OTA_ASSEMBLY_REQUIRED" if pending else "PRE_REBOOT_READY",
+                "pre_reboot_ready": not pending,
                 "certificate_timer_enabled": True,
                 "certificate_timer_active_before_reboot": False,
                 "production_service_start": True,
@@ -4804,6 +4846,56 @@ def _enable_certificate_timer(authorization_id: str) -> dict[str, object]:
                     + type(rollback_error).__name__
                 ) from error
             raise
+
+
+def _assemble_ota(authorization_id: str) -> dict[str, object]:
+    """Separate service-changing operation after enable-only and certificate gates."""
+    with _exclusive_f4():
+        verified = _provision_verify()
+        tx = _validate_transaction_binding(verified)
+        _validate_factory_binding(verified)
+        _validate_runtime_acceptance_binding(tx)
+        if (tx.get("stage") != "PERSISTENCE_ENABLED" or tx.get("certificate_timer_enabled") is not True
+                or tx.get("persistence_enabled") is not True or tx.get("pre_reboot_ready") is not False
+                or not isinstance(verified.get("ota_factory"), dict)):
+            raise F4Error("factory_ota_stage_invalid")
+        _verify_ota_transition(tx, verified)
+        installed = dict(tx["installed_files"])
+        _validate_successor_authorization(
+            tx, authorization_id, claimed_field="ota_assembly_complete",
+            invalid_code="factory_ota_authorization_invalid", replay_code="factory_ota_replay",
+        )
+        history = tx.get("ota_authorizations", [])
+        if not isinstance(history, list) or authorization_id in history:
+            raise F4Error("factory_ota_authorization_replay")
+        package = PRODUCT_ROOT / "ota-factory"
+        release = _read_release()
+        policy = PRODUCT_ROOT / "ota-factory-policy.json"
+        if (not policy.is_file() or release.get("ota_policy_sha256") != _sha256_file(policy)
+                or _read_json_file(policy, mode=0o600).get("source_head") != verified["release_id"]):
+            raise F4Error("factory_ota_policy_invalid")
+        for name in ("manifest.json", "recovery/recovery.pyz"):
+            path = _safe_package_file(package, name)
+            if (path.resolve() != path or path.stat().st_uid != 0 or path.stat().st_mode & 0o022
+                    or _sha256_file(path) != verified["ota_factory"].get(name)):
+                raise F4Error("factory_ota_payload_drift")
+        _advance_transaction("PERSISTENCE_ENABLED", ota_authorizations=[*history, authorization_id])
+        raw = _run(("/usr/bin/python3", "-I", str(package / "recovery/recovery.pyz"),
+                    "factory-install"), timeout=1800)
+        result = json.loads(raw)
+        if (result.get("source_head") != verified["release_id"]
+                or result.get("status") not in {"CANDIDATE_RUNTIME_ACTIVATED", "REGISTERED_RUNTIME_VERIFIED"}):
+            raise F4Error("factory_ota_readback_failed")
+        updated = _file_binding(COMPOSE_TARGET)
+        if updated["sha256"] != verified["ota_factory"].get("recovery/ha-ota-candidate.compose.yml"):
+            raise F4Error("factory_ota_compose_drift")
+        installed[str(COMPOSE_TARGET)] = {**installed[str(COMPOSE_TARGET)],
+                                          "sha256": updated["sha256"], "size": updated["size"]}
+        _verify_installed_material({**tx, "installed_files": installed})
+        _advance_transaction("PERSISTENCE_ENABLED", installed_files=installed,
+                             ota_assembly_complete=True, pre_reboot_ready=True)
+        return {"status": "PASS", "state": "PRE_REBOOT_READY", "pre_reboot_ready": True,
+                "ota_assembly_complete": True, "board_access": False}
 
 
 def _status() -> dict[str, object]:
@@ -4978,6 +5070,7 @@ def _parser() -> argparse.ArgumentParser:
         "enable-persistence",
         "certificate-audit",
         "enable-certificate-timer",
+        "assemble-ota",
     ):
         item = subparsers.add_parser(command)
         item.add_argument("--authorization-id", required=True)
@@ -5063,6 +5156,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             report = _enable_persistence(args.authorization_id)
         elif args.command == "certificate-audit":
             report = _certificate_first_audit(args.authorization_id)
+        elif args.command == "assemble-ota":
+            report = _assemble_ota(args.authorization_id)
         else:
             report = _enable_certificate_timer(args.authorization_id)
         _emit({**report, "schema": SCHEMA})

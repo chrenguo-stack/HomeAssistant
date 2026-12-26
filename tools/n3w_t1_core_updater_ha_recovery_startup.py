@@ -1679,6 +1679,46 @@ def maintenance_submit_approved_release(
     )
 
 
+_GUARD_STOPPED_SERVICES_MARKER = Path("/run/n3wfc4-guard-stopped-services")
+
+
+def _resume_guard_stopped_services(
+    marker: Path = _GUARD_STOPPED_SERVICES_MARKER,
+    *,
+    systemctl: Callable[..., subprocess.CompletedProcess[bytes]] = subprocess.run,
+) -> str:
+    """Resume application services stopped by the network guard once Broker is active."""
+    if not marker.exists():
+        return "NO_MARKER"
+    services = systemctl(
+        ("/usr/bin/systemctl", "--quiet", "is-active", SERVICES_UNIT),
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=15,
+    )
+    if services.returncode == 0:
+        marker.unlink(missing_ok=True)
+        return "CLEARED_ACTIVE"
+    broker = systemctl(
+        ("/usr/bin/systemctl", "--quiet", "is-active", "n3wfc4-broker-activation.service"),
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=15,
+    )
+    if broker.returncode == 0:
+        systemctl(
+            ("/usr/bin/systemctl", "start", "--no-block", SERVICES_UNIT),
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+        )
+        return "START_REQUESTED"
+    return "WAITING_BROKER"
+
+
 def main(
     *, application_condition: bool = False, pending_only: bool = False,
     install_requested: bool = False, serve_ipc: bool = False,
@@ -1774,6 +1814,8 @@ def main(
         if pending_only and status == "NO_PENDING_RECOVERY":
             from n3w_t1_core_updater_product_intent import ProductIntents
             status = ProductIntents(manager_store).dispatch(LocalHost())
+            if status == "NO_PENDING_RECOVERY":
+                _resume_guard_stopped_services()
     except HaRecoveryMediaRequired:
         print(json.dumps({"status": "RECOVERY_MEDIA_REQUIRED"}))
         return 0
@@ -1815,6 +1857,7 @@ def cli(argv: Sequence[str] | None = None) -> int:
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--check-application-start", action="store_true")
     action.add_argument("--manager-recovery-capability", action="store_true")
+    action.add_argument("--manager-n3l-capability", action="store_true")
     action.add_argument("--manager-target-acceptance-capability", action="store_true")
     action.add_argument("--check-broker-start", action="store_true")
     action.add_argument("--check-broker-cert-lifecycle", action="store_true")
@@ -1843,6 +1886,11 @@ def cli(argv: Sequence[str] | None = None) -> int:
             print(MANAGER_RECOVERY_GUARD)
             return 0
         return 1
+    if args.manager_n3l_capability:
+        from n3w_t1_core_updater_manager_data import N3L_CAPABILITY
+
+        print(N3L_CAPABILITY)
+        return 0
     if args.manager_target_acceptance_capability:
         from n3w_t1_core_updater_manager_data import MANAGER_TARGET_ACCEPTANCE_CAPABILITY
         from n3w_t1_core_updater_v2 import MultiComponentCoreUpdater

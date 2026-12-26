@@ -1,3 +1,41 @@
+### 2026-12-26 — KF-199 方案 C 最小产品实现 Round 2.1 极小外科补丁 `P1-R2-01`（OPEN：唯一终审 P1 阻塞收敛，双轮 627/628 全量回归与真实 systemd 255 13/13 复验通过，待终审放行与备用 T1 实机授权）
+
+- **承接与补丁提交**：严格基于 `feat/n3w-t1-v3-1-kf199-option-c`（前序 HEAD `539137a6`）追加极小外科补丁提交 `7018878a2177b0a78b6cf610ba7961c39f166601`（Tree `554cd19820bf4b7ca94001fbee244d31a2e11f83`），硬冻结改动范围仅 2 个文件（`tools/n3w_t1_core_updater_bootstrap.py` 与 `tests/tools/test_n3w_t1_kf199_option_c_product.py`），未触碰 5 项冻结 P2 及其余 7 个核心文件/单元模板；为 `_write_record_staged()` 扩展 `pre_replace_check` 并在 `activate_trial()` 终态发布前接入亚毫秒纯内存/内核复核（复用已校验 `candidate_path`，不重做 `.pyz` 哈希），阻断终态临时文件 `fsync` 跨期或候选退出 `75` 后的迟到 `os.replace()` 发布，并保留替换后 `dir_fsync` 失败语义。
+- **证据与门禁**：[产品验证报告（含 §7 Round 2.1 外科补丁）](../test-evidence/n3w-t1-v3-1-kf199-product/REPORT.md) · 证据 ID：`EV-20261226-004`（`539137a6` 2/2 红灯基线复现）、`EV-20261226-005`（独立复核脚本 20/20 + 4 项 `P1-R2-01` 专项 + 完整 `.venv` 10 套连续两轮 627 passed / 1 skipped / 0 failed）、`EV-20261226-006`（真实 `systemd 255` 正式入口 13/13 PASS、全轮累计锁内 `systemctl=0/151`、`cleanup_ok=true`、8/8 SHA-256 一致且 7 个未改文件与 `f2b7c474` 相同）。继续保持 `KF_199=OPEN`、`PHYSICAL_USE_READY=false`、`MERGE_ALLOWED=false`、`PRODUCTION_AUTHORITY=false`。
+
+### 2026-12-26 — KF-199 方案 C 最小产品实现第二轮定向收口 `R2-01～06`（OPEN：0 P0 / 3 P1 / 3 P2 及格式告警全部收敛，全量 10 套双轮回归与真实 systemd 255 13/13 累计审计通过，仍待终审与备用 T1 实机授权）
+
+- **承接与收口提交**：严格基于 `feat/n3w-t1-v3-1-kf199-option-c`（前序 HEAD `ed910ac5`）追加可独立回退的产品收口提交 `f2b7c4745e2b4733dd5eb129c3b340cfd355039e`（Tree `7bce8d1dc19c6c66a26b67da08283a5fa04c3338`），维持极简架构（3 派生状态、2 类锁、唯一 `_issue_trial_locked`），未改 `install()`、`install_factory()`、`arm_local_updater_trial()`、`.github/workflows/` 或 V3.1 历史原文与 §6 A2；完成 `R2-01`（`systemctl` 控制超时统一转 `BootstrapError` 触发短锁撤权与委托恢复 + Step 2 锁外检测迟到作业/过渡态不跳过同步重启）、`R2-02`（正式 socket 路径存在/非符号链接/`S_ISSOCK`/权限与 `/proc/net/unix` 唯一绑定校验）、`R2-03`（区分预置 4 字段严格校验与程序化 `auto_generated: true` 孤儿安全清理，保护外部预置与已替换 A2 记录）、`R2-04`（`main()` 最终单调复核紧邻 `os.execve()` + `ha_ipc.py` 入口在 `READY=1`/`WATCHDOG=1` 前拦截超期并返退出码 `75`）、`R2-05`（真实 `systemd 255` 全轮累计锁内 `systemctl` 审计、`PROD-SYS-11` 精确错误码、`PROD-SYS-06` 自然 `['dir','file']` 双故障及 `PROD-SYS-13` 主动委托 + `OnFailure` 幂等实测）及 `R2-06`（`git diff --check 8969e599..HEAD` 零告警）。
+- **证据与门禁**：[产品验证报告（含 §6 第二轮定向收口）](../test-evidence/n3w-t1-v3-1-kf199-product/REPORT.md) · 证据 ID：`EV-20261226-001`（`ed910ac5` 红灯基线复现）、`EV-20261226-002`（完整 `.venv` 10 套回归连续两轮 623 passed / 1 skipped / 0 failed + 7 项独立复核两轮 7/7 + `R2-01`～`R2-04` 13/13 PASS）、`EV-20261226-003`（真实 `systemd 255` 正式入口 13/13 PASS、全轮累计锁内 `systemctl=0/151`、`PROD-SYS-13` `recovery_executions=2`/`recovery_ipc_restarts=1`/终态 SHA-256 幂等、`cleanup_ok=true`）。继续保持 `KF_199=OPEN`、`PHYSICAL_USE_READY=false`、`MERGE_ALLOWED=false`、`PRODUCTION_AUTHORITY=false`。
+
+### 2026-12-25 — KF-199 方案 C 最小产品实现第一轮定向修复 `PROD-FIX-01～06`（OPEN：4 P0 + 2 P1 全部收敛，完整依赖 10 套回归与真实 systemd 255 正式入口 13/13 复验通过，仍待独立复核与备用 T1 实机授权）
+
+- **承接与修复提交**：严格基于 `feat/n3w-t1-v3-1-kf199-option-c`（前序 HEAD `37f3af96`）追加独立产品修复提交 `694d60a2cafb6dfc5fa6c5985b49e9b724eea5ec`（Tree `1caa03b4bbf14ce02c7be199371cb4039fb5d65f`），保留极简架构（3 派生状态、2 类锁、唯一 `_issue_trial_locked`），完成 `PROD-FIX-01`（控制器 cgroup 强制校验 + 激活失败委托独立 `recovery.service` + `OnFailure`）、`PROD-FIX-02`（消费前强制 socket activation 校验）、`PROD-FIX-03`（原授权持久化绑定与 A2 恢复端到端重核，升级 `test_fix02`）、`PROD-FIX-04`（绝对单调截止锚定与写前/落盘后/`execve` 前复核）、`PROD-FIX-05`（缺维护锁目录 fail-closed）、`PROD-FIX-06`（OpenSSL 验签与暂存移出 `state_dir_lock` 短锁）及 `shutil.which("docker")` 兼容修复。
+- **证据与门禁**：[产品验证报告（含 §5 第一轮定向修复）](../test-evidence/n3w-t1-v3-1-kf199-product/REPORT.md) · 证据 ID：`EV-20261225-013`（`37f3af96` 7/7 红灯基线复现）、`EV-20261225-014`（完整 `.venv` 含 `paho-mqtt`/`jsonschema` 10 套回归 610 passed / 1 skipped / 0 failed + 7 项独立复核连续两轮 7/7 PASS）、`EV-20261225-015`（真实 `systemd 255` 正式 CLI 入口 `PROD-SYS-01～13` 13/13 PASS、锁内 `systemctl=0`、`cleanup_ok=true`）。继续保持 `KF_199=OPEN`、`PHYSICAL_USE_READY=false`、`MERGE_ALLOWED=false`、`PRODUCTION_AUTHORITY=false`。
+
+### 2026-12-25 — KF-199 方案 C 最小产品实现（OPEN：云端产品回归与真实 systemd 255 隔离验证通过，待独立复核与备用 T1 `T1-C01～T1-C05` 实机授权）
+
+- **路线与范围**：用户正式批准路线 1 与 A2 授权语义；从干净 FIX-D 基线（`8969e599`）另开分支 `feat/n3w-t1-v3-1-kf199-option-c`，可独立回退产品提交 `120afd6a556f2a3e741809f4d6e6b8a650fd531c` 仅实施 KF-199 最小产品改动（3 派生状态、2 类锁、唯一签票核心 `_issue_trial_locked`、FIX-01～FIX-05、A2 双故障语义、主循环 `sd_notify`/看门狗与 `Type=exec` 回退兼容），未触碰其余 12 项整改。
+- **证据与门禁**：[V3.1 方案与 A2 增补](../test-evidence/n3w-t1-review/REMEDIATION_V3_1.md) · [产品验证报告](../test-evidence/n3w-t1-v3-1-kf199-product/REPORT.md) · 证据 ID：`EV-20261225-010`（保留 `3fdde495` 历史独立复核 5/10 失败反例）、`EV-20261225-011`（10 套产品回归 586 passed / 0 failed）、`EV-20261225-012`（真实 `systemd 255` 隔离 `PROD-SYS-01～10` 10/10 PASS 与零残留清理）。保持 `KF_199=OPEN`、`PHYSICAL_USE_READY=false`、`MERGE_ALLOWED=false`、`PRODUCTION_AUTHORITY=false`。
+
+### 2026-12-23 — N3-W T1 整改方案 V2.0（13 项：云端整改与联合回归完成，待备用 T1 实机签收）
+
+[方案定稿与历史编号映射](../test-evidence/n3w-t1-review/REMEDIATION.md) · [云端联合验收与备用 T1 交接报告](../test-evidence/n3w-t1-fix-d/ACCEPTANCE_AND_LIVE_HANDOFF.md)。云端证据：`EV-20261223-002`（`#850`）、`003`（`#851`）、`004`（`#852`）、`005`（`#853`）、`006`（`T1-FIX-D`）；以下原始复核证据后缀统一省略 `EV-20261222-`，均保留追溯且不作为整改通过证据。未过备用 T1 实机的 P1 项不提前关闭。
+
+- KF-201（P1 · 隔离通过待实机 · `#850`/`#851`）[出厂装配](../test-evidence/n3w-t1-review/20261222-t1-software-ota-review.md) · 051、052、053、054
+- KF-190（P1 · 隔离通过待实机 · `#851`）[默认角色最小授权](../test-evidence/n3w-t1-review/20261222-t1-03-broker.md) · 021、022
+- KF-199（P1 · 隔离通过待实机 · `#852`）[激活期间专用锁](../test-evidence/n3w-t1-review/20261222-t1-08-updater.md) · 043、044
+- KF-200（P3 · 云端边界回归通过待实机合拢 · `#852`）[终态与程序可用性分离](../test-evidence/n3w-t1-review/20261222-t1-08-updater.md) · 043、044、047、048
+- KF-189（P1 · 隔离通过待实机 · `#852`）[网络保护后的按需恢复](../test-evidence/n3w-t1-review/20261222-t1-02-startup-recovery.md) · 017
+- KF-191（P1 · 隔离通过待实机 · `#852`）[证书续签与回退](../test-evidence/n3w-t1-review/20261222-t1-03-broker.md) · 021、022
+- KF-192（P1 · 隔离通过待实机 · `#853`）[节点退役与并发发布](../test-evidence/n3w-t1-review/20261222-t1-04-manager.md) · 025、026、029、030
+- KF-193（P2 · 评审接受限制 · `#853`）[周期遥测尽力交付](../test-evidence/n3w-t1-review/20261222-t1-04-manager.md) · 025、026
+- KF-194（P2 · 隔离通过待实机 · `#853`）[自动限制去重明细](../test-evidence/n3w-t1-review/20261222-t1-04-manager.md) · 025、026
+- KF-195（P2 · 评审接受限制 · `#853`）[HA 离线退役](../test-evidence/n3w-t1-review/20261222-t1-05-home-assistant.md) · 029、030
+- KF-196（P3 · 云端边界回归通过待实机合拢 · `#853`）[升级按钮](../test-evidence/n3w-t1-review/20261222-t1-06-ota.md) · 033、034
+- KF-197（P2 · 隔离通过待实机 · `#853`）[历史数据保护](../test-evidence/n3w-t1-review/20261222-t1-07-ha-usb.md) · 039、040
+- KF-198（P3 · 云端边界回归通过待实机合拢 · `#853`）[USB 容量记录](../test-evidence/n3w-t1-review/20261222-t1-07-ha-usb.md) · 039、040
+
 ### 2026-12-14 — KF-178 N3-W 远端 ESP-NOW 子节点无无线授时导致 LCD 右下角常显 `--:--` 及午夜 DLI 不清零（OPEN / DEFERRED：登记留档，待 N3-L 完成后补充开发）
 
 - 源码核实：出货板无带纽扣电池独立外置 RTC，现行 N3-W 远端 ESP-NOW 子节点仅单向上报 `uptime_ms`（由 T1 Manager 打 `received_at`），未实现经中继下发无线授时。

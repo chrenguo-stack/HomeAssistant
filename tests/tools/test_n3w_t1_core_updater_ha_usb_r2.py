@@ -3622,3 +3622,41 @@ def test_install_lookup_rejects_request_replaced_before_lock(monkeypatch, change
 
     with pytest.raises(UpdaterV2Error, match="ha_usb_install_worker_not_admitted"):
         runtime.install_requested(store)
+
+
+@pytest.mark.parametrize("content,should_reject,in_extra", [
+    ("homeassistant:\n  name: Greenhouse\n# db_url: sqlite:////outside.db\n", False, False),
+    ("recorder:\n  db_url: sqlite:////outside.db\n", True, False),
+    ('recorder:\n  "db_url": sqlite:////outside.db\n', True, False),
+    ("recorder:\n  'db_url': sqlite:////outside.db\n", True, False),
+    ("recorder: {db_url: sqlite:////outside.db}\n", True, False),
+    ("recorder: !include recorder.yaml\n", True, False),
+    ("homeassistant:\n  packages: !include_dir_named packages\n", True, False),
+    ('recorder:\n  "db_url": sqlite:////outside.db\n', True, True),
+])
+def test_kf197_backup_validate_source_tree_blocks_quoted_inline_and_include(
+    tmp_path: Path,
+    content: str,
+    should_reject: bool,
+    in_extra: bool,
+) -> None:
+    ha_root = tmp_path / "ha-data"
+    ha_root.mkdir()
+    product_cfg = tmp_path / "configuration.yaml"
+    extra_cfg = tmp_path / "ha-ota-monitoring.configuration.yaml"
+    product_cfg.write_text("default_config:\n", encoding="utf-8")
+    target = extra_cfg if in_extra else (ha_root / "configuration.yaml")
+    target.write_text(content, encoding="utf-8")
+
+    backup = ProtectedHaDataBackup(
+        work_root=tmp_path / "work",
+        ha_data_root=ha_root,
+        system_root_key=tmp_path / "root.key",
+        product_config=product_cfg,
+        extra_configs=(extra_cfg,),
+    )
+    if should_reject:
+        with pytest.raises(UpdaterV2Error, match="ha_data_backup_external_state_unsupported"):
+            backup._validate_source_tree()
+    else:
+        backup._validate_source_tree()

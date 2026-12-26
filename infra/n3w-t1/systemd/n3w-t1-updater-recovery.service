@@ -6,6 +6,8 @@ ConditionPathExists=/var/lib/n3w-t1-core-updater/updater-activation.json
 [Service]
 Type=oneshot
 TimeoutStartSec=90s
+TimeoutStopSec=15s
+KillMode=control-group
 ExecStart=/usr/bin/python3 -I /opt/n3w-t1-core-updater/ha-recovery.pyz --resume-updater-recovery
 
 [Install]

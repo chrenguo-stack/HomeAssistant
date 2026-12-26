@@ -1,0 +1,12 @@
+[Unit]
+Description=Single-instance T1 Updater trial activation controller
+After=local-fs.target n3w-t1-ha-ota-ipc.socket
+ConditionPathExists=/var/lib/n3w-t1-core-updater/updater-activation.json
+OnFailure=n3w-t1-updater-recovery.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=90s
+TimeoutStopSec=15s
+KillMode=control-group
+ExecStart=/usr/bin/python3 -I /opt/n3w-t1-core-updater/ha-recovery.pyz --activate-updater-trial

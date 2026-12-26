@@ -120,7 +120,14 @@ DEFAULT_PRODUCT_HA_CONFIG = Path(
     "/opt/HomeAssistant/infra/n3w-t1/production/"
     "homeassistant-configuration.yaml"
 )
-EXTERNAL_DB_RE = re.compile(rb"(?m)^[ \t]*db_url[ \t]*:")
+DEFAULT_MONITORING_HA_CONFIG = Path(
+    "/opt/n3w-t1-core-updater/ha-ota-monitoring.configuration.yaml"
+)
+EXTERNAL_DB_RE = re.compile(rb"(?m)(?:^|[{,\s])['\"]?db_url['\"]?[ \t]*:")
+EXTERNAL_INCLUDE_RE = re.compile(
+    rb"(?:^|[\s:{\[])!include(?:_dir_(?:list|named|merge_list|merge_named))?\b"
+)
+YAML_COMMENT_LINE_RE = re.compile(rb"(?m)^[ \t]*#[^\n]*")
 ARCHIVE_BLOCK_BYTES = 1024 * 1024
 
 
@@ -131,11 +138,13 @@ class ProtectedHaDataBackup:
         self, *, work_root: Path, ha_data_root: Path = DEFAULT_HA_DATA_ROOT,
         system_root_key: Path = DEFAULT_SYSTEM_ROOT_KEY,
         product_config: Path = DEFAULT_PRODUCT_HA_CONFIG,
+        extra_configs: tuple[Path, ...] = (DEFAULT_MONITORING_HA_CONFIG,),
     ) -> None:
         self.work_root = work_root
         self.ha_data_root = ha_data_root
         self.system_root_key = system_root_key
         self.product_config = product_config
+        self.extra_configs = extra_configs
         self.openssl_binary = "/usr/bin/openssl"
         self.tar_binary = "/usr/bin/tar"
 
@@ -192,6 +201,9 @@ class ProtectedHaDataBackup:
         yaml_paths: list[Path] = []
         if self.product_config.exists():
             yaml_paths.append(self.product_config)
+        for extra in self.extra_configs:
+            if extra.exists():
+                yaml_paths.append(extra)
         for directory, names, files in os.walk(root, followlinks=False):
             base = Path(directory)
             for name in names + files:
@@ -238,7 +250,8 @@ class ProtectedHaDataBackup:
                 raise UpdaterV2Error(
                     "ha_data_backup_external_state_probe_failed"
                 ) from error
-            if EXTERNAL_DB_RE.search(payload):
+            uncommented = YAML_COMMENT_LINE_RE.sub(b"", payload)
+            if EXTERNAL_DB_RE.search(uncommented) or EXTERNAL_INCLUDE_RE.search(uncommented):
                 raise UpdaterV2Error(
                     "ha_data_backup_external_state_unsupported"
                 )

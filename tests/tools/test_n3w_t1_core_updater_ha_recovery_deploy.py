@@ -20,7 +20,12 @@ sys.path.insert(0, str(REPO / "tools"))
 import n3w_t1_core_updater_ha_recovery_deploy as deploy
 from n3w_t1_core_updater_common import UpdaterError, sha256_bytes
 from n3w_t1_core_updater_ha_ipc import (
-    APPROVED_MANIFEST, APPROVED_MANIFEST_SCHEMA, IPC_SOCKET, RELEASE_PIN, HaUsbIpcExecutor, LocalApprovedHaRelease,
+    APPROVED_MANIFEST,
+    APPROVED_MANIFEST_SCHEMA,
+    IPC_SOCKET,
+    RELEASE_PIN,
+    HaUsbIpcExecutor,
+    LocalApprovedHaRelease,
 )
 from n3w_t1_core_updater_ha_usb_state import HaUsbStateStore
 from n3w_t1_core_updater_v2_common import UpdaterV2Error
@@ -145,7 +150,7 @@ def test_bundle_product_entry_delegates_a_single_component(component, action, tm
     monkeypatch.setattr(entry, "MultiComponentCoreUpdater", manager)
     monkeypatch.setattr(entry.ComponentTarget, "load", load_target)
     monkeypatch.setattr(entry.UpgradeBaseline, "load", load_baseline)
-    monkeypatch.setattr(host, "inspect_v2", lambda: {}, raising=False)
+    monkeypatch.setattr(host, "inspect_v2", dict, raising=False)
     monkeypatch.setattr(entry.LocalComponentInstall, "read", lambda *_: SimpleNamespace(verify_prepare=verify_candidate))
     monkeypatch.setattr(entry, "LocalApprovedHaRelease", resolver)
     monkeypatch.setattr(entry, "HaUsbIpcExecutor", ha_executor)
@@ -323,7 +328,8 @@ def test_live_candidate_renderer_reports_missing_required_variable(monkeypatch):
 
 
 def test_runtime_candidate_preserves_production_hybrid_binding_contract(tmp_path, monkeypatch):
-    if shutil.which("docker") is None:
+    docker_bin = shutil.which("docker")
+    if docker_bin is None:
         pytest.skip("Docker Compose CLI unavailable")
 
     active = tmp_path / "docker-compose.yml"
@@ -364,6 +370,7 @@ def test_runtime_candidate_preserves_production_hybrid_binding_contract(tmp_path
     )
     assert "GH_BROKER_IMAGE=" not in env_file.read_text()
 
+    monkeypatch.setattr(deploy, "DOCKER_BIN", docker_bin)
     monkeypatch.setattr(deploy, "COMPOSE", active)
     monkeypatch.setattr(deploy, "COMPOSE_ENV", env_file)
 
@@ -798,3 +805,404 @@ def test_recovery_install_can_retry_after_reload_failure(package, tmp_path):
     assert not manager.enabled
     assert all(not (root / dest).exists() for dest in deploy.DESTINATIONS.values())
     assert deploy.install(staged, digest, root=root, systemctl=manager)["installed"]
+
+
+@pytest.fixture
+def factory(tmp_path):
+    import base64
+
+    import n3w_t1_core_updater_self_update as updater
+    import n3w_t1_core_updater_signed_release as business
+    from test_n3w_t1_core_updater_release_contract import make_signer
+
+    head = subprocess.check_output(("git", "rev-parse", "HEAD"), cwd=REPO, text=True).strip()
+    folder = tmp_path / "factory"
+    image = "sha256:" + "a" * 64
+    digest = deploy.build_factory(REPO, head, folder, image)
+    policy = tmp_path / "authority.json"
+
+    def key():
+        return base64.b64encode(make_signer(tmp_path)[0]).decode()
+
+    policy.write_text(json.dumps({
+        "schema": deploy.FACTORY_SCHEMA, "source_head": head, "manifest_sha256": digest,
+        "updater_version": "0.2.0",
+        "updater_trust": {"schema": updater.TRUST_SCHEMA, "public_key_der_base64": key()},
+        "business_trust": {"schema": business.TRUST_SCHEMA, "public_key_der_base64": key(),
+                           "base_url": "https://example.org/releases", "minimum_index_sequence": 7},
+    }))
+    policy.chmod(0o600)
+    root = tmp_path / "host"
+    root.mkdir()
+    return folder, policy, root, image
+
+
+@pytest.mark.parametrize("fault", ["swap", "missing", "source", "architecture", "version", "trust", "unsafe"])
+def test_factory_rejects_unbound_material_before_write(factory, tmp_path, fault):
+    folder, policy, root, _ = factory
+    raw = json.loads(policy.read_bytes())
+    machine = "aarch64"
+    recovery = folder / "recovery/recovery.pyz"
+    launcher = folder / "launcher/launcher.pyz"
+    if fault == "swap":
+        a, b = recovery.read_bytes(), launcher.read_bytes()
+        recovery.write_bytes(b)
+        launcher.write_bytes(a)
+    elif fault == "missing":
+        launcher.unlink()
+    elif fault == "source":
+        raw["source_head"] = "f" * 40
+    elif fault == "architecture":
+        machine = "x86_64"
+    elif fault == "version":
+        raw["updater_version"] = "../1"
+    elif fault == "trust":
+        raw["updater_trust"]["public_key_der_base64"] = raw["business_trust"]["public_key_der_base64"]
+    else:
+        launcher.chmod(0o666)
+    policy.write_text(json.dumps(raw))
+    from n3w_t1_core_updater_bootstrap import BootstrapError
+    with pytest.raises((UpdaterError, UpdaterV2Error, BootstrapError)):
+        deploy.install_factory(folder, policy, root=root, machine=machine)
+    assert not list(root.iterdir())
+
+
+@pytest.mark.parametrize("interrupted", [None, "updater-installed.json", "updater-activation.json", "updater-bootstrap.json"])
+def test_factory_enrollment_retry_and_watermark(factory, tmp_path, monkeypatch, interrupted):
+    import n3w_t1_core_updater_bootstrap as boot
+
+    folder, policy, root, _ = factory
+    work = tmp_path / "work"
+    work.mkdir()
+    binding, *inputs = deploy._factory_inputs(folder, policy, work, "aarch64")
+    state = root / boot.STATE_ROOT.relative_to("/")
+    systemd = Systemd(root)
+    if interrupted:
+        write = boot._write_record
+
+        def fail(path, fd, name, value):
+            if name == interrupted:
+                raise OSError("interrupted")
+            write(path, fd, name, value)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(boot, "_write_record", fail)
+            with pytest.raises(OSError, match="interrupted"):
+                deploy._enroll_factory(root, *inputs)
+        assert not systemd.enabled
+    accepted = deploy._enroll_factory(root, *inputs)
+    assert accepted.read_bytes() == (folder / "recovery/recovery.pyz").read_bytes()
+    launcher = root / deploy.DESTINATIONS[deploy.ARCHIVE]
+    assert launcher.read_bytes() == (folder / "launcher/launcher.pyz").read_bytes()
+    deploy.install(work / "recovery", binding["recovery"], root=root, systemctl=systemd)
+    record = state / boot.INSTALLED_RECORD
+    installed = json.loads(record.read_bytes())
+    installed["highest_accepted_version"] = "1.0.0"
+    record.write_text(json.dumps(installed))
+    before = {p: p.read_bytes() for p in state.rglob("*") if p.is_file()}
+    assert deploy._enroll_factory(root, *inputs) == accepted
+    deploy.install(work / "recovery", binding["recovery"], root=root, systemctl=systemd)
+    assert all(p.read_bytes() == raw for p, raw in before.items())
+    assert launcher.read_bytes() == (folder / "launcher/launcher.pyz").read_bytes()
+    accepted.unlink()
+    with pytest.raises(FileNotFoundError):
+        deploy._enroll_factory(root, *inputs)
+    assert not accepted.exists()
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_empty_factory_composes_and_retries_with_real_manager(factory, monkeypatch, failure):
+    if not shutil.which("docker"):
+        pytest.skip("Docker Compose unavailable")
+    import n3w_t1_core_updater_bootstrap as boot
+    from greenhouse_manager.runtime import config
+    from greenhouse_manager.runtime.n3w_manager_runtime_wiring import (
+        build_t1_ota_manager,
+    )
+
+    folder, policy, root, image = factory
+    active = root / deploy.COMPOSE.relative_to("/")
+    active.parent.mkdir(parents=True)
+    base = (REPO / deploy.BASE_COMPOSE).read_bytes()
+    active.write_bytes(base)
+    config_path = root / deploy.ACTIVE_HA_CONFIG.removeprefix("/")
+    config_path.parent.mkdir(parents=True)
+    config_path.write_bytes((REPO / deploy.BASE_HA_CONFIG).read_bytes())
+    config_path.chmod(0o644)
+    ref = "local/n3w-homeassistant:2026.10.0-01234567"
+    env_path = root / deploy.COMPOSE_ENV.relative_to("/")
+    env_path.write_text(
+        f"GH_HOMEASSISTANT_IMAGE={ref}\nGH_MANAGER_IMAGE=local/greenhouse-manager:fixture\n"
+        "GH_SYSTEM_ID=fixture\nGH_BROKER_IMAGE=local/n3w-mosquitto:fixture\n"
+        "GH_MQTT_USERNAME=fixture\nGH_MQTT_CLIENT_ID=fixture\nGH_N3W_PAIRING_MANAGER_ID=fixture\n"
+        "GH_N3W_PROVISIONING_USERNAME=provision\nGH_N3W_PROVISIONING_CLIENT_ID=provision\n"
+    )
+    original_env = env_path.read_bytes()
+
+    def render(path, *, predecessor_version=None):
+        env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"]}
+        if predecessor_version:
+            env["GH_N3W_T1_OTA_INSTALLED_VERSION"] = predecessor_version
+        return json.loads(subprocess.check_output((
+            "docker", "compose", "--env-file", str(env_path), "--profile", "*", "-f", str(path),
+            "config", "--format", "json",
+        ), env=env))
+
+    def check_runtime(ota):
+        import n3w_t1_core_updater_host as updater_host
+        import n3w_t1_f4_activation_host as host
+
+        services = render(active)["services"]
+        assert updater_host.N3L_ROOT in updater_host._compose_data_binds(services["manager"])
+        updater_host._validate_manager_data_paths(services["manager"]["environment"])
+        for name in ("homeassistant", "manager"):
+            spec = services[name]
+            doc = {
+                "Config": {"User": spec.get("user"), "Env": [
+                    f"{k}={v}" for k, v in spec.get("environment", {}).items()
+                ]},
+                "HostConfig": {
+                    "NetworkMode": spec["network_mode"], "ReadonlyRootfs": spec.get("read_only"),
+                    "Tmpfs": dict(x.split(":", 1) for x in spec.get("tmpfs", [])),
+                },
+                "Mounts": [
+                    {"Type": v["type"], "Destination": v["target"], "Source": v["source"],
+                     "RW": not v.get("read_only", False)} for v in spec["volumes"]
+                ],
+            }
+            if name == "homeassistant":
+                host._homeassistant_runtime_contract(doc, ota=ota)
+                continue
+            host._manager_runtime_contract(doc, ota=ota, factory=not ota)
+            for mount in doc["Mounts"]:
+                mount["RW"] = not mount["RW"]
+                with pytest.raises(host.F4Error, match="manager_mount_contract_invalid"):
+                    host._manager_runtime_contract(doc, ota=ota, factory=not ota)
+                mount["RW"] = not mount["RW"]
+
+    check_runtime(False)
+    units = Systemd(root)
+    sock = root / IPC_SOCKET.relative_to("/")
+    sock.parent.mkdir(parents=True)
+    sock.parent.chmod(0o755)
+    sock.touch()
+    lstat = Path.lstat
+    monkeypatch.setattr(Path, "lstat", lambda p: SimpleNamespace(
+        st_mode=stat.S_IFSOCK | 0o660, st_uid=os.geteuid(), st_gid=deploy.MANAGER_PEER_UID,
+    ) if p == sock else lstat(p))
+    events = []
+
+    def systemctl(*args, **kwargs):
+        if args[0] == "enable":
+            units.enabled.add(args[1])
+        elif args[0] == "show":
+            return "listening"
+        elif args[0] != "start":
+            return units(*args, **kwargs)
+
+    def probe(argv, **kwargs):
+        assert argv[-1] == "--probe-updater-ipc" and kwargs["user"] == kwargs["group"] == 999
+        assert kwargs["extra_groups"] == ()
+        events.append("probe")
+
+    def sync(expected, system_id):
+        assert expected == image and system_id == "fixture" and events[-1] == "probe"
+        events.append("sync")
+
+    monkeypatch.setattr(boot.HostRuntime, "_run", staticmethod(probe))
+    monkeypatch.setattr(config, "_read_private_secret", lambda *args, **kwargs: "fixture")
+    binding = {"images": {name: {"reference": spec["image"]}
+                          for name, spec in render(active)["services"].items()}}
+    proof = SimpleNamespace(verdict="FAIL" if failure else "PASS", sha256="a" * 64)
+    runtime = SimpleNamespace(
+        _runtime=lambda name: {"image_ref": ref, "image_id": image},
+        image_binding_modes_v2=lambda: {"homeassistant": "dynamic"},
+        capture_start_binding=lambda doc: binding,
+        candidate_manager_monitoring_self_test_available=lambda: True,
+        stop_services=lambda: events.append("stop"),
+        start_services=lambda **opts: events.append("start"),
+        _replace_product_file=lambda path, data, **opts: path.write_bytes(data),
+        acceptance_observer=lambda: SimpleNamespace(run_monitoring_self_test=lambda: proof),
+    )
+
+    def install():
+        return deploy.install_factory(folder, policy, root=root, machine="arm64", runtime=runtime,
+                                      systemctl=systemctl, render=render, sync_roles=sync)
+
+    if failure:
+        with pytest.raises(UpdaterError, match="monitoring_self_test_failed"):
+            install()
+        assert active.read_bytes() == base and env_path.read_bytes() == original_env
+        proof.verdict = "PASS"
+    assert install()["status"] == "CANDIDATE_RUNTIME_ACTIVATED"
+    assert install()["status"] == "REGISTERED_RUNTIME_VERIFIED"
+    check_runtime(True)
+    assert events[-2:] == ["probe", "sync"]
+    with monkeypatch.context() as patch:
+        for key, value in render(active)["services"]["manager"]["environment"].items():
+            patch.setenv(key, value)
+        assert build_t1_ota_manager(config.Settings.from_env()) is not None
+
+
+@pytest.mark.parametrize("fault", [None, "review_only", "substitution"])
+def test_f5_checks_nested_factory_inputs_before_ssh(factory, tmp_path, fault):
+    import n3w_t1_production_v2_executor as executor
+
+    folder, policy, _, _ = factory
+    base = "runtime-source/opt/HomeAssistant/"
+    if fault == "substitution":
+        (folder / "launcher/launcher.pyz").write_bytes((folder / "recovery/recovery.pyz").read_bytes())
+    runtime = tmp_path / "runtime-payload.tar.gz"
+    with tarfile.open(runtime, "w:gz") as archive:
+        archive.add(folder, arcname=base + "ota-factory")
+        if fault != "review_only":
+            archive.add(policy, arcname=base + "ota-factory-policy.json")
+    sidecar = tmp_path / "runtime-payload.sha256"
+    sidecar.write_text(sha256_bytes(runtime.read_bytes()))
+    payload = tmp_path / "f3"
+    with tarfile.open(payload, "w") as archive:
+        archive.add(runtime, arcname=runtime.name)
+        archive.add(sidecar, arcname=sidecar.name)
+    head = json.loads(policy.read_bytes())["source_head"]
+    if fault:
+        with pytest.raises(executor.ProductionExecutorError):
+            executor._check_factory_payload(payload, head)
+    else:
+        executor._check_factory_payload(payload, head)
+
+
+def test_factory_ipc_unit_includes_notify_and_protection_contract(package):
+    import configparser
+
+    staged, _, _ = package
+    unit = configparser.ConfigParser()
+    name = "n3w-t1-ha-ota-ipc.service"
+    assert (staged / name).read_bytes() == (REPO / "infra/n3w-t1/systemd" / name).read_bytes()
+    unit.read_string((staged / name).read_text())
+    assert unit["Unit"]["StartLimitIntervalSec"] == "60s"
+    assert unit["Unit"]["StartLimitBurst"] == "5"
+    assert unit["Service"]["Type"] == "notify"
+    assert unit["Service"]["WatchdogSec"] == "30s"
+    assert unit["Service"]["TimeoutStartSec"] == "30s"
+    assert unit["Service"]["Restart"] == "on-failure"
+    assert unit["Service"]["RestartSec"] == "1s"
+
+
+# Exercise the standalone spare CLI in the same exact-source suite as build_factory.
+@pytest.fixture
+def spare_args(tmp_path):
+    import time
+
+    return SimpleNamespace(
+        command="kit", output=tmp_path / "kit", manager_image_id="sha256:" + "a" * 64,
+        predecessor_version="1.0.0", predecessor_sha256=None, target_version="1.0.1",
+        artifact_id=23, expires_at_unix=int(time.time()) + 3600,
+    )
+
+
+def test_spare_release_cli_reproducible_and_verified_by_product(spare_args, tmp_path):
+    import zipfile
+
+    import n3w_t1_spare_release as spare
+
+    args = spare_args
+    seed = os.urandom(32)
+    factory = args.output
+    tool = (sys.executable, str(REPO / "tools/n3w_t1_spare_release.py"))
+    common = ("--predecessor-version", args.predecessor_version, "--test-seed-pipe")
+    candidate = ("--target-version", args.target_version, "--expires-at-unix", str(args.expires_at_unix),
+                 "--artifact-id", str(args.artifact_id))
+    raw = subprocess.check_output((*tool, "kit", *common, *candidate, "--output", factory,
+                                   "--manager-image-id", args.manager_image_id), input=seed)
+    receipt = json.loads(raw)
+    assert receipt["scope"] == "SPARE_TEST_ONLY" and receipt["production_authority"] is False
+    assert receipt["candidate"]["status"] == "PASS"
+    assert json.loads((factory / "SPARE_TEST_ONLY.json").read_bytes()) == receipt
+    policy = json.loads((factory / "factory-public-policy.json").read_bytes())
+    assert policy["business_trust"]["public_key_der_base64"] != policy["updater_trust"]["public_key_der_base64"]
+    assert policy["business_trust"]["base_url"] == spare.ORIGIN
+    offer = factory / "candidate"
+    assert {p.name for p in offer.iterdir()} == {"manifest.json", "manifest.sig", "recovery.zip"}
+    assert (offer / "manifest.sig").stat().st_size == 64
+    with zipfile.ZipFile(offer / "recovery.zip") as archive:
+        assert len(archive.infolist()) == 14
+        for name in set(deploy.DESTINATIONS) - {deploy.ARCHIVE}:
+            assert archive.read(name) == (factory / "ota-factory/recovery" / name).read_bytes()
+
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    _, _, _, _, slot, _ = deploy._factory_inputs(
+        factory / "ota-factory", factory / "ota-factory-policy.json", state, "aarch64",
+    )
+    installed = {"schema": spare.update.INSTALLED_SCHEMA, **receipt["predecessor"],
+                 "highest_accepted_version": slot.version}
+    record = state / "updater-installed.json"
+    record.write_text(json.dumps(installed))
+    record.chmod(0o600)
+    check = (sys.executable, str(REPO / "tools/n3w_t1_core_updater.py"), "check-updater-release",
+             "--package", offer, "--state-root", state, "--installed-pyz", state / "recovery/ha-recovery.pyz")
+    assert json.loads(subprocess.check_output(check)) == receipt["candidate"]
+
+    replay = tmp_path / "replay"
+    rebuild = (*tool, "candidate", *common, *candidate, "--output", replay, "--factory", factory,
+               "--predecessor-sha256", slot.pyz_sha256)
+    subprocess.run(rebuild, input=seed, check=True, capture_output=True)
+    for path in offer.iterdir():
+        assert (replay / "candidate" / path.name).read_bytes() == path.read_bytes()
+    forbidden = [seed, *(spare._test_key(seed, role).private_bytes_raw() for role in (b"business", b"updater"))]
+    for data in [raw, *(p.read_bytes() for p in tmp_path.rglob("*") if p.is_file())]:
+        assert all(secret not in data for secret in forbidden)
+    (offer / "manifest.sig").write_bytes(bytes(64))
+    rejected = subprocess.run(check, capture_output=True)
+    assert rejected.returncode != 0 and json.loads(rejected.stdout)["status"] == "REJECTED"
+
+
+def test_spare_rejects_shared_key_and_invalid_seed():
+    import n3w_t1_spare_release as spare
+
+    key = spare.Ed25519PrivateKey.generate().public_key()
+    with pytest.raises(UpdaterV2Error, match="updater_release_shared_business_key"):
+        spare.public_policy("1.0.0", key, key)
+    with pytest.raises(ValueError, match="expected_32"):
+        spare._test_key(b"", b"updater")
+
+
+@pytest.mark.parametrize("version", ["1.0.0", "0.9.0", "not-semver"])
+def test_spare_rejects_non_increasing_version(spare_args, version):
+    import n3w_t1_spare_release as spare
+
+    spare_args.target_version = version
+    with pytest.raises((ValueError, UpdaterV2Error), match="version_invalid|replay_or_downgrade"):
+        spare.build(spare_args, spare.Ed25519PrivateKey.generate(), None)
+    assert not spare_args.output.exists()
+
+
+def test_spare_checks_predecessor_signer_and_all_companions(spare_args, tmp_path, monkeypatch):
+    import n3w_t1_spare_release as spare
+
+    signer = spare.Ed25519PrivateKey.generate()
+    spare_args.command = "factory"
+    receipt = spare.build(spare_args, signer, spare.Ed25519PrivateKey.generate().public_key())
+    with pytest.raises(FileExistsError):
+        spare.build(spare_args, signer, None)
+    spare_args.command = "candidate"
+    spare_args.factory = spare_args.output
+    spare_args.output = tmp_path / "rejected"
+    spare_args.predecessor_sha256 = "b" * 64
+    with pytest.raises(ValueError, match="predecessor_mismatch"):
+        spare.build(spare_args, signer, None)
+    spare_args.predecessor_sha256 = receipt["predecessor"]["updater_pyz_sha256"]
+    with pytest.raises(ValueError, match="signer_mismatch"):
+        spare.build(spare_args, spare.Ed25519PrivateKey.generate(), None)
+    original = deploy.build
+
+    def changed_source(repo, head, destination):
+        digest = original(repo, head, destination)
+        (destination / changed).write_bytes(b"drift")
+        return digest
+
+    monkeypatch.setattr(deploy, "build", changed_source)
+    for changed in sorted(set(deploy.DESTINATIONS) - {deploy.ARCHIVE}):
+        with pytest.raises(ValueError, match="updater_trial_non_pyz_payload_drift"):
+            spare.build(spare_args, signer, None)
+        assert not spare_args.output.exists()

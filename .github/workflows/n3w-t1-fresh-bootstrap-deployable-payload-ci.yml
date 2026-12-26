@@ -8,6 +8,9 @@ on:
       - ".github/workflows/n3w-t1-fresh-bootstrap-deployable-payload-ci.yml"
       - "host/greenhouse-manager/**"
       - "tools/n3w_t1_fresh_product_bootstrap.py"
+      - "tools/n3w_t1_core_updater*.py"
+      - "infra/n3w-t1/systemd/**"
+      - "infra/n3w-t1/homeassistant/custom_components/n3w_ota_monitoring/**"
       - "tools/n3w_t1_fresh_product_staging_host.py"
       - "tools/n3w_t1_fresh_host_baseline.py"
       - "tools/n3w_t1_device_provisioning_host.py"
@@ -35,6 +38,9 @@ on:
       - ".github/workflows/n3w-t1-fresh-bootstrap-deployable-payload-ci.yml"
       - "host/greenhouse-manager/**"
       - "tools/n3w_t1_fresh_product_bootstrap.py"
+      - "tools/n3w_t1_core_updater*.py"
+      - "infra/n3w-t1/systemd/**"
+      - "infra/n3w-t1/homeassistant/custom_components/n3w_ota_monitoring/**"
       - "tools/n3w_t1_fresh_product_staging_host.py"
       - "tools/n3w_t1_fresh_host_baseline.py"
       - "tools/n3w_t1_device_provisioning_host.py"
@@ -143,6 +149,8 @@ jobs:
           docker save -o "$WORK/payload/artifact/broker-arm64.tar" local/n3w-mosquitto:2.1.2-3184566d
 
       - name: Build exact fresh bootstrap payload
+        env:
+          N3W_T1_FACTORY_PUBLIC_POLICY: ${{ vars.N3W_T1_FACTORY_PUBLIC_POLICY }}
         run: |
           set -euo pipefail
           WORK="$RUNNER_TEMP/fresh-deployable"
@@ -153,6 +161,9 @@ jobs:
           cp tools/n3w_t1_fresh_product_bootstrap.py "$PAYLOAD/runtime-source/opt/HomeAssistant/tools/"
           cp tools/n3w_t1_device_provisioning_host.py "$PAYLOAD/runtime-source/opt/HomeAssistant/tools/"
           cp host/greenhouse-manager/src/greenhouse_manager/bootstrap/device_firstboot.py "$PAYLOAD/runtime-source/opt/HomeAssistant/tools/n3w_t1_device_firstboot.py"
+          python tools/n3w_t1_core_updater_ha_recovery_deploy.py \
+            --source-head "$SOURCE_HEAD" --factory-manager-image-id "$MANAGER_IMAGE_ID" \
+            --destination "$PAYLOAD/runtime-source/opt/HomeAssistant/ota-factory"
           cp infra/n3w-t1/production/docker-compose.fresh.yml "$PAYLOAD/runtime-source/opt/HomeAssistant/infra/n3w-t1/production/"
           cp infra/n3w-t1/production/homeassistant-configuration.yaml "$PAYLOAD/runtime-source/opt/HomeAssistant/infra/n3w-t1/production/"
           cp infra/n3w-t1/broker/mosquitto.conf "$PAYLOAD/runtime-source/opt/HomeAssistant/infra/n3w-t1/broker/"
@@ -581,6 +592,19 @@ jobs:
               text=True,
               env=env,
           )
+          sys.path.insert(0, "tools")
+          import n3w_t1_core_updater_ha_recovery_deploy as ota
+          version = ota.ha_image_version(env["GH_HOMEASSISTANT_IMAGE"])
+          if not version:
+              raise RuntimeError("factory_ha_version_unknown")
+          factory = payload / "runtime-source/opt/HomeAssistant/ota-factory"
+          candidate = subprocess.check_output(
+              ["docker", "compose", "--profile", "*", "-f", str(factory / "recovery" / ota.CANDIDATE_COMPOSE),
+               "config", "--format", "json"],
+              env={**env, "GH_N3W_T1_OTA_INSTALLED_VERSION": version},
+          )
+          ota._verify_candidate_delta(json.loads(rendered), json.loads(candidate), version)
+          print("FRESH_OTA_COMPOSE_DELTA=PASS")
           compose_json = payload / "fresh-compose.json"
           compose_json.write_text(rendered, encoding="utf-8")
           subprocess.run(

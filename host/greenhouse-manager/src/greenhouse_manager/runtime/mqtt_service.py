@@ -208,6 +208,7 @@ class ManagerMqttService:
             else None
         )
         self._last_node_ota_sync_mono: float = 0.0
+        self._node_publish_locks: dict[str, threading.Lock] = {}
         self.registration_registry: RegistrationRegistry | None = None
         self.pairing_processor: PairingHelloProcessor | None = None
         registration_path = Path(settings.pairing_db_path)
@@ -298,8 +299,21 @@ class ManagerMqttService:
                 return False
         return True
 
+    def _node_lock(self, node_id: str) -> threading.Lock:
+        with self._lifecycle_lock:
+            lock = self._node_publish_locks.get(node_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._node_publish_locks[node_id] = lock
+            return lock
+
     def _publish_discovery(self, document: dict[str, Any]) -> None:
         node_id = str(document["node_id"])
+        if (
+            self.registration_registry is not None
+            and not self.registration_registry.is_node_id_ingress_allowed(node_id)
+        ):
+            return
         with self._lifecycle_lock:
             messages = self.discovery.messages_for_telemetry(document)
 
@@ -435,70 +449,71 @@ class ManagerMqttService:
         for job in self.registration_registry.list_retirement_jobs(
             ready_for_runtime_cleanup_only=True
         ):
-            reg_record = None
-            with suppress(KeyError):
-                reg_record = self.registration_registry.get(job.hardware_id)
-            lora_gateway_id = (
-                reg_record.lora_gateway_id if reg_record is not None else None
-            )
-            with self._lifecycle_lock:
-                node_ota_retire = (
-                    self.ha_node_ota.retirement_messages(job.node_id)
-                    if self.ha_node_ota is not None
-                    else ()
+            with self._node_lock(job.node_id):
+                reg_record = None
+                with suppress(KeyError):
+                    reg_record = self.registration_registry.get(job.hardware_id)
+                lora_gateway_id = (
+                    reg_record.lora_gateway_id if reg_record is not None else None
                 )
-                n3l_retire: list[PublishMessage] = []
-                if self.ha_n3l is not None:
-                    n3l_retire.extend(
-                        self.ha_n3l.retirement_messages_for_node(job.node_id)
+                with self._lifecycle_lock:
+                    node_ota_retire = (
+                        self.ha_node_ota.retirement_messages(job.node_id)
+                        if self.ha_node_ota is not None
+                        else ()
                     )
-                    if lora_gateway_id is not None:
+                    n3l_retire: list[PublishMessage] = []
+                    if self.ha_n3l is not None:
                         n3l_retire.extend(
-                            self.ha_n3l.retirement_messages_for_gateway(lora_gateway_id)
+                            self.ha_n3l.retirement_messages_for_node(job.node_id)
                         )
-                messages = (
-                    *self.discovery.retirement_messages(job.node_id),
-                    *node_ota_retire,
-                    *n3l_retire,
-                    *self.processor.retirement_messages(job.node_id),
+                        if lora_gateway_id is not None:
+                            n3l_retire.extend(
+                                self.ha_n3l.retirement_messages_for_gateway(lora_gateway_id)
+                            )
+                    messages = (
+                        *self.discovery.retirement_messages(job.node_id),
+                        *node_ota_retire,
+                        *n3l_retire,
+                        *self.processor.retirement_messages(job.node_id),
+                    )
+                if not all(
+                    self._publish(message, wait_for_ack=True) for message in messages
+                ):
+                    self.registration_registry.record_retirement_failure(
+                        job.retirement_id,
+                        "mqtt_tombstone_publish_failed",
+                    )
+                    _LOGGER.warning(
+                        "Deferred node retirement cleanup retirement_id=%d node=%s",
+                        job.retirement_id,
+                        job.node_id,
+                    )
+                    continue
+                with self._lifecycle_lock:
+                    self.processor.clear_node_state(job.node_id)
+                    self.discovery.clear_node_cache(job.node_id)
+                    if self.ha_node_ota is not None:
+                        self.ha_node_ota.clear_node_cache(job.node_id)
+                    if self.node_ota_manager is not None:
+                        self.node_ota_manager.clear_node_state(job.node_id)
+                    if self.ha_n3l is not None:
+                        self.ha_n3l.clear_node_cache(job.node_id)
+                        if lora_gateway_id is not None:
+                            self.ha_n3l.clear_gateway_cache(lora_gateway_id)
+                    if self.n3l_ingress is not None:
+                        self.n3l_ingress.router.retire_node(job.node_id)
+                        if lora_gateway_id is not None:
+                            self.n3l_ingress.router.retire_gateway(lora_gateway_id)
+                completed = self.registration_registry.mark_runtime_cleanup_complete(
+                    job.retirement_id
                 )
-            if not all(
-                self._publish(message, wait_for_ack=True) for message in messages
-            ):
-                self.registration_registry.record_retirement_failure(
-                    job.retirement_id,
-                    "mqtt_tombstone_publish_failed",
+                _LOGGER.info(
+                    "Completed runtime retirement cleanup retirement_id=%d node=%s state=%s",
+                    completed.retirement_id,
+                    completed.node_id,
+                    completed.state,
                 )
-                _LOGGER.warning(
-                    "Deferred node retirement cleanup retirement_id=%d node=%s",
-                    job.retirement_id,
-                    job.node_id,
-                )
-                continue
-            with self._lifecycle_lock:
-                self.processor.clear_node_state(job.node_id)
-                self.discovery.clear_node_cache(job.node_id)
-                if self.ha_node_ota is not None:
-                    self.ha_node_ota.clear_node_cache(job.node_id)
-                if self.node_ota_manager is not None:
-                    self.node_ota_manager.clear_node_state(job.node_id)
-                if self.ha_n3l is not None:
-                    self.ha_n3l.clear_node_cache(job.node_id)
-                    if lora_gateway_id is not None:
-                        self.ha_n3l.clear_gateway_cache(lora_gateway_id)
-                if self.n3l_ingress is not None:
-                    self.n3l_ingress.router.retire_node(job.node_id)
-                    if lora_gateway_id is not None:
-                        self.n3l_ingress.router.retire_gateway(lora_gateway_id)
-            completed = self.registration_registry.mark_runtime_cleanup_complete(
-                job.retirement_id
-            )
-            _LOGGER.info(
-                "Completed runtime retirement cleanup retirement_id=%d node=%s state=%s",
-                completed.retirement_id,
-                completed.node_id,
-                completed.state,
-            )
 
     def _publish_diagnostic(self, node_id: str, reason: str) -> None:
         self._publish(
@@ -547,7 +562,13 @@ class ManagerMqttService:
             if self.settings.n3l_ha_control_enabled:
                 topics.append(n3l_ha_control_subscription(self.settings.system_id))
         for topic in topics:
-            result, _mid = client.subscribe(topic, qos=1)
+            if topic == t1_homeassistant_ota_control_topic(self.settings.system_id):
+                # Preserve RETAIN even for live deliveries so the intent guard sees it.
+                result, _mid = client.subscribe(
+                    topic, options=mqtt.SubscribeOptions(qos=1, retainAsPublished=True)
+                )
+            else:
+                result, _mid = client.subscribe(topic, qos=1)
             if result != mqtt.MQTT_ERR_SUCCESS:
                 _LOGGER.error("MQTT subscribe failed topic=%s rc=%s", topic, result)
                 continue

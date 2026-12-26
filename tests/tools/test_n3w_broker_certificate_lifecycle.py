@@ -726,3 +726,152 @@ def test_directory_fsync_failure_after_replace_enters_rollback(
     assert document["rollback_attempted"] is True
     assert material["server_cert"].read_bytes() == old_bytes
     assert restarts == [tool.EXPECTED_ACTIVATION_UNIT]
+
+
+def _fast_config(tool, base_config):
+    from dataclasses import replace
+
+    return replace(
+        base_config,
+        total_budget_seconds=5.0,
+        rollback_reserve_seconds=2.0,
+        probe_wait_seconds=1.5,
+        probe_interval_seconds=0.05,
+    )
+
+
+def _transient_error(tool):
+    err = tool.LifecycleError("tls_verified_probe_failed")
+    err.__cause__ = ConnectionRefusedError("listener not up yet")
+    return err
+
+
+def _ssl_error(tool):
+    import ssl
+
+    err = tool.LifecycleError("tls_verified_probe_failed")
+    err.__cause__ = ssl.SSLCertVerificationError("hostname mismatch")
+    return err
+
+
+def test_kf191_delayed_tls_listener_renews_without_false_rollback(tmp_path: Path, monkeypatch) -> None:
+    tool = load_tool()
+    material = make_material(tmp_path, server_days=20)
+    config = _fast_config(tool, config_for(tool, tmp_path, material))
+    old_fp = tool._certificate_info(config.server_cert).fingerprint
+    restarts: list[str] = []
+    attempts = 0
+
+    monkeypatch.setattr(tool, "_unit_is_active", lambda _unit: True)
+    monkeypatch.setattr(tool, "_restart_activation", lambda unit: restarts.append(unit))
+    monkeypatch.setattr(tool, "_probe_unverified", lambda *_a, **_kw: old_fp)
+
+    def delayed_verified(*_a, **_kw):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return old_fp  # pre-change check
+        if attempts <= 3:
+            raise _transient_error(tool)
+        return tool._certificate_info(config.server_cert).fingerprint
+
+    monkeypatch.setattr(tool, "_probe_verified", delayed_verified)
+    document, code = tool.auto_renew(config)
+    assert code == 0
+    assert document["result"] == "renewed"
+    assert len(restarts) == 1
+    assert attempts == 4
+
+
+def test_kf191_ssl_error_fails_fast_and_rolls_back_with_slow_listener(tmp_path: Path, monkeypatch) -> None:
+    tool = load_tool()
+    material = make_material(tmp_path, server_days=20)
+    config = _fast_config(tool, config_for(tool, tmp_path, material))
+    old_bytes = material["server_cert"].read_bytes()
+    old_fp = tool._certificate_info(config.server_cert).fingerprint
+    restarts: list[str] = []
+    post_renew_attempts = 0
+    rollback_unverified_attempts = 0
+
+    monkeypatch.setattr(tool, "_unit_is_active", lambda _unit: True)
+    monkeypatch.setattr(tool, "_restart_activation", lambda unit: restarts.append(unit))
+
+    def fake_unverified(*_a, **_kw):
+        nonlocal rollback_unverified_attempts
+        if len(restarts) == 0:
+            return old_fp
+        rollback_unverified_attempts += 1
+        if rollback_unverified_attempts < 3:
+            raise _transient_error(tool)
+        return old_fp
+
+    def fake_verified(*_a, **_kw):
+        nonlocal post_renew_attempts
+        if len(restarts) == 0:
+            return old_fp
+        if len(restarts) == 1:
+            post_renew_attempts += 1
+            raise _ssl_error(tool)
+        return old_fp
+
+    monkeypatch.setattr(tool, "_probe_unverified", fake_unverified)
+    monkeypatch.setattr(tool, "_probe_verified", fake_verified)
+    document, code = tool.auto_renew(config)
+    assert code == 2
+    assert document["result"] == "renewal_failed_rolled_back"
+    assert post_renew_attempts == 1  # No retry on SSL verification failure.
+    assert rollback_unverified_attempts == 3
+    assert len(restarts) == 2
+    assert material["server_cert"].read_bytes() == old_bytes
+
+
+def test_kf191_persistent_refused_rolls_back_within_budget(tmp_path: Path, monkeypatch) -> None:
+    from dataclasses import replace
+
+    tool = load_tool()
+    material = make_material(tmp_path, server_days=20)
+    config = replace(
+        _fast_config(tool, config_for(tool, tmp_path, material)),
+        probe_wait_seconds=0.25,
+    )
+    old_fp = tool._certificate_info(config.server_cert).fingerprint
+    restarts: list[str] = []
+
+    monkeypatch.setattr(tool, "_unit_is_active", lambda _unit: True)
+    monkeypatch.setattr(tool, "_restart_activation", lambda unit: restarts.append(unit))
+    monkeypatch.setattr(tool, "_probe_unverified", lambda *_a, **_kw: old_fp)
+
+    def fake_verified(*_a, **_kw):
+        if len(restarts) == 1:
+            raise _transient_error(tool)
+        return old_fp
+
+    monkeypatch.setattr(tool, "_probe_verified", fake_verified)
+    document, code = tool.auto_renew(config)
+    assert code == 2
+    assert document["result"] == "renewal_failed_rolled_back"
+    assert len(restarts) == 2
+
+
+def test_kf191_expired_predecessor_rollback_reports_expired(tmp_path: Path, monkeypatch) -> None:
+    tool = load_tool()
+    material = make_material(tmp_path, server_days=20)
+    config = _fast_config(tool, config_for(tool, tmp_path, material))
+    old_info = tool._certificate_info(config.server_cert)
+    future = old_info.not_after + timedelta(hours=1)
+    restarts: list[str] = []
+
+    monkeypatch.setattr(tool, "_unit_is_active", lambda _unit: True)
+    monkeypatch.setattr(tool, "_restart_activation", lambda unit: restarts.append(unit))
+    monkeypatch.setattr(tool, "_probe_unverified", lambda *_a, **_kw: old_info.fingerprint)
+
+    def fake_verified(*_a, **_kw):
+        if len(restarts) == 1:
+            raise _ssl_error(tool)
+        return old_info.fingerprint
+
+    monkeypatch.setattr(tool, "_probe_verified", fake_verified)
+    document, code = tool.auto_renew(config, now=future)
+    assert code == 2
+    assert document["result"] == "renewal_failed_rolled_back_expired"
+    assert document["rollback_attempted"] is True

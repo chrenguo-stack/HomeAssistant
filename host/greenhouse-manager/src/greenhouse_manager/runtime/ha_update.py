@@ -126,7 +126,7 @@ class HomeAssistantUpdateSurface:
             "qos": 1,
             "retain": False,
         }
-        if manifest is not None and status.ready_to_install:
+        if manifest is not None and status.ready_to_install and status.update_available:
             payload["command_topic"] = t1_homeassistant_ota_control_topic(
                 self.system_id
             )

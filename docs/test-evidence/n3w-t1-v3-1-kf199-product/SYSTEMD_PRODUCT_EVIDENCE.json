@@ -1,0 +1,322 @@
+{
+  "cleanup": {
+    "cleanup_ok": true,
+    "daemon_reload_rc": 0,
+    "post_cleanup": {
+      "loaded_units_remaining": [],
+      "unit_files_remaining": [],
+      "work_root_exists": false
+    },
+    "pre_cleanup": {
+      "loaded_units_remaining": [
+        "\u25cf n3w-kf199-prodtest-activate.service loaded failed   failed  Single-instance T1 Updater trial activation controller",
+        "n3w-kf199-prodtest-ipc.service      loaded active   running N3-W Home Assistant OTA host request service",
+        "n3w-kf199-prodtest-recovery.service loaded inactive dead    Reconcile the independent T1 Updater activation record",
+        "n3w-kf199-prodtest-ipc.socket       loaded active   running N3-W Home Assistant OTA local control socket"
+      ],
+      "unit_files_remaining": [
+        "n3w-kf199-prodtest-activate.service",
+        "n3w-kf199-prodtest-ipc.service",
+        "n3w-kf199-prodtest-ipc.socket",
+        "n3w-kf199-prodtest-recovery.service",
+        "n3w-kf199-prodtest-recovery.timer"
+      ],
+      "work_root_exists": true
+    }
+  },
+  "cumulative_audit": {
+    "forbidden_systemctl_events": 0,
+    "systemctl_calls_inside_state_dir_lock": 0,
+    "total_systemctl_calls": 151
+  },
+  "host": {
+    "platform": "Linux-6.18.65-x86_64-with-glibc2.39",
+    "python": "3.12.3",
+    "systemd_version": "systemd 255 (255.4-1ubuntu8.18)"
+  },
+  "isolated_units_template_keys": [
+    "n3w-kf199-prodtest-activate.service",
+    "n3w-kf199-prodtest-ipc.service",
+    "n3w-kf199-prodtest-ipc.socket",
+    "n3w-kf199-prodtest-recovery.service",
+    "n3w-kf199-prodtest-recovery.timer"
+  ],
+  "official_entry_used": true,
+  "overall_pass": true,
+  "pass_count": 13,
+  "product_sha256": {
+    "infra/n3w-t1/systemd/n3w-t1-ha-ota-ipc.service": "1ec7d30a6faedc3a16ae92215e1d376fad59d205fdb060885f8440358c7ac9da",
+    "infra/n3w-t1/systemd/n3w-t1-updater-activate.service": "9e4643af3f320041409f709352704804bd158c8c1b308bbedb5b250dc2ab4803",
+    "infra/n3w-t1/systemd/n3w-t1-updater-recovery.service": "b2a21ce9a4234ad5319062b8f277fc4dfb15929ce554f2a5a8dc02cc495ab725",
+    "tools/n3w_t1_core_updater_bootstrap.py": "35f89a9a65220c966f646ca302a44a662a0404a07b8b87b13c79fc0df716933c",
+    "tools/n3w_t1_core_updater_ha_ipc.py": "8a6847a37b4bcc74130d66bd135ba93cc34deeb374e6e08d829b590f3c28c94b",
+    "tools/n3w_t1_core_updater_ha_recovery_deploy.py": "d6154fc97b8db69856c48335636e1821d58bd7ca88ee8b88238f3a38262226a1",
+    "tools/n3w_t1_core_updater_self_update.py": "28e1d76585d758c9ce3167495a9f900f37fb20b91f84269096af608e8defb08a",
+    "tools/n3w_t1_core_updater_v2_state.py": "f920a2ec8451d517871e3ea28e36e4c3abea80311ff6084290ca969b67a6242a"
+  },
+  "run_error": null,
+  "scenarios": {
+    "PROD-SYS-01": {
+      "accepted_version": "1.2.0",
+      "frozen_pid_alive_after_stop": false,
+      "grant_cleaned_after_commit": true,
+      "ipc_main_pid": "147855",
+      "official_activate_rc": 0,
+      "ok": true,
+      "stopped_unit_result": "signal"
+    },
+    "PROD-SYS-02": {
+      "after_drain_tx_id": "tx-prodsys02-drain",
+      "busy_rejection_code": "updater_service_switch_in_progress",
+      "ok": true
+    },
+    "PROD-SYS-03": {
+      "abnormal_exit_result": "exit-code",
+      "ok": true,
+      "tx3_accepted_version": "1.3.0"
+    },
+    "PROD-SYS-04": {
+      "grant_cleaned_after_recovery": true,
+      "ok": true,
+      "pre_expiry_kept_trial": true,
+      "recovery_elapsed_s": 2.58,
+      "timer_recovered_while_maint_locked": true,
+      "wedge_activate_state_during_recovery": "activating"
+    },
+    "PROD-SYS-05": {
+      "lock_trace": [
+        "acquire:maintenance_lock",
+        "systemd_check:start",
+        "systemd_check:ok",
+        "acquire:state_dir_lock",
+        "write_ticket:ok",
+        "release:state_dir_lock",
+        "release:maintenance_lock"
+      ],
+      "maint_lock_acquisitions": 1,
+      "ok": true
+    },
+    "PROD-SYS-06": {
+      "cases": [
+        {
+          "case": "normal",
+          "faults": [],
+          "ok": true,
+          "outcome": "issued",
+          "remaining": 1
+        },
+        {
+          "case": "busy",
+          "faults": [],
+          "ok": true,
+          "outcome": "updater_service_switch_in_progress",
+          "remaining": null
+        },
+        {
+          "case": "list_rc1",
+          "faults": [],
+          "ok": true,
+          "outcome": "updater_systemd_query_failed",
+          "remaining": null
+        },
+        {
+          "case": "bad_pid",
+          "faults": [],
+          "ok": true,
+          "outcome": "updater_systemd_query_malformed",
+          "remaining": null
+        },
+        {
+          "case": "mismatched_state",
+          "faults": [],
+          "ok": true,
+          "outcome": "updater_systemd_state_invalid",
+          "remaining": null
+        },
+        {
+          "case": "unknown_recovery",
+          "faults": [],
+          "ok": true,
+          "outcome": "updater_systemd_state_invalid",
+          "remaining": null
+        },
+        {
+          "case": "frozen_ttl301",
+          "faults": [],
+          "ok": true,
+          "outcome": "updater_ttl_invalid",
+          "remaining": null
+        },
+        {
+          "case": "guarded_ttl301",
+          "faults": [],
+          "ok": true,
+          "outcome": "updater_ttl_invalid",
+          "remaining": null
+        },
+        {
+          "case": "frozen_eio",
+          "faults": [
+            "dir"
+          ],
+          "ok": true,
+          "outcome": "updater_persist_failed_dir_fsync",
+          "remaining": 0
+        },
+        {
+          "case": "guarded_eio",
+          "faults": [
+            "dir"
+          ],
+          "ok": true,
+          "outcome": "updater_persist_failed_dir_fsync",
+          "remaining": 0
+        },
+        {
+          "case": "a2_dual_fault",
+          "faults": [
+            "dir",
+            "file"
+          ],
+          "ok": true,
+          "outcome": "updater_persist_uncertain_dir_fsync_and_revoke_failed",
+          "remaining": 1
+        }
+      ],
+      "ok": true
+    },
+    "PROD-SYS-07": {
+      "audit_systemctl_calls_inside_state_dir_lock": 0,
+      "audit_total_systemctl_calls": 59,
+      "official_main_pid": "149339",
+      "official_write_accepted": true,
+      "ok": true,
+      "rogue_rejection_code": "updater_ipc_not_official_instance"
+    },
+    "PROD-SYS-08": {
+      "negative_rate_limited_state": {
+        "ActiveState": "failed",
+        "NRestarts": "5",
+        "Result": "exit-code",
+        "SubState": "failed"
+      },
+      "ok": true,
+      "positive_recovered_to_1_0_0": true,
+      "state_bytes_unchanged": true
+    },
+    "PROD-SYS-09": {
+      "accepted_writes": 0,
+      "ha_tx_file_created": false,
+      "ok": true,
+      "readonly_status_accepted": true,
+      "rejected_writes": 12,
+      "rejection_codes": {
+        "updater_maintenance_active": 12
+      }
+    },
+    "PROD-SYS-10": {
+      "hung_main_loop_killed_by_systemd_watchdog": true,
+      "notify_ready_and_watchdog_alive_past_2s": true,
+      "ok": true,
+      "post_timeout_restarted_accepted_1_0_0": true,
+      "trial_timeout_exited_nonzero_75": true,
+      "type_exec_prenotify_rollback_compat": true
+    },
+    "PROD-SYS-11": {
+      "cases": [
+        {
+          "cmd": "--activate-updater-trial",
+          "ok": true,
+          "rc": 1,
+          "stderr": "updater_controller_unit_mismatch",
+          "via": "direct_cli"
+        },
+        {
+          "cmd": "--activate-updater-trial",
+          "ok": true,
+          "rc": 1,
+          "stderr": "updater_controller_unit_mismatch",
+          "via": "foreign_systemd_unit"
+        },
+        {
+          "cmd": "--recover-updater",
+          "ok": true,
+          "rc": 1,
+          "stderr": "updater_controller_unit_mismatch",
+          "via": "direct_cli"
+        },
+        {
+          "cmd": "--recover-updater",
+          "ok": true,
+          "rc": 1,
+          "stderr": "updater_controller_unit_mismatch",
+          "via": "foreign_systemd_unit"
+        },
+        {
+          "cmd": "--resume-updater-recovery",
+          "ok": true,
+          "rc": 1,
+          "stderr": "updater_controller_unit_mismatch",
+          "via": "direct_cli"
+        },
+        {
+          "cmd": "--resume-updater-recovery",
+          "ok": true,
+          "rc": 1,
+          "stderr": "updater_controller_unit_mismatch",
+          "via": "foreign_systemd_unit"
+        }
+      ],
+      "ipc_restarts_zero": true,
+      "ok": true,
+      "state_unchanged": true
+    },
+    "PROD-SYS-12": {
+      "candidate_launches": 0,
+      "ok": true,
+      "rc": 1,
+      "remaining_attempts_after": 1,
+      "stderr": "updater_ipc_socket_activation_required"
+    },
+    "PROD-SYS-13": {
+      "activate_unit_rc": 1,
+      "final_accepted_version": "1.0.0",
+      "final_logical_state": "NORMAL",
+      "grant_cleaned": true,
+      "ipc_healthy": true,
+      "ok": true,
+      "original_transaction_id": "tx-prodsys13-deleg",
+      "recovery_executions": 2,
+      "recovery_ipc_restarts": 1,
+      "recovery_run_details": [
+        {
+          "act_sha_after": "97468d53f583f0e7e8965e227e235a2fa5ad1dbd67e4cc1988d3e19d6fffc3a4",
+          "act_sha_before": "6207607fe442815d2307cd67a8dd247ad3cbec4baa33c6329276b33aef1b9a7f",
+          "inst_sha_after": "abfcac74b5e044b8d98f468456519a7903163326b6d60540659637e256d2336a",
+          "inst_sha_before": "abfcac74b5e044b8d98f468456519a7903163326b6d60540659637e256d2336a",
+          "ipc_restarts": 1,
+          "pid": 149865,
+          "rc": 0,
+          "ts": 1798254246.3065
+        },
+        {
+          "act_sha_after": "97468d53f583f0e7e8965e227e235a2fa5ad1dbd67e4cc1988d3e19d6fffc3a4",
+          "act_sha_before": "97468d53f583f0e7e8965e227e235a2fa5ad1dbd67e4cc1988d3e19d6fffc3a4",
+          "inst_sha_after": "abfcac74b5e044b8d98f468456519a7903163326b6d60540659637e256d2336a",
+          "inst_sha_before": "abfcac74b5e044b8d98f468456519a7903163326b6d60540659637e256d2336a",
+          "ipc_restarts": 0,
+          "pid": 149882,
+          "rc": 0,
+          "ts": 1798254246.6037
+        }
+      ],
+      "recovery_unit_result": {
+        "ExecMainStatus": "0",
+        "Result": "success"
+      },
+      "terminal_state_sha256_idempotent_across_onfailure": true,
+      "watermark_preserved": "1.1.0"
+    }
+  },
+  "total_count": 13
+}

@@ -391,9 +391,43 @@ class HaUsbIpcExecutor:
     def submit(self, action: str, release_identity: str) -> dict[str, object]:
         if action not in {"PREPARE", "INSTALL"}:
             raise UpdaterV2Error("ha_ota_ipc_action_invalid")
+        from n3w_t1_core_updater_bootstrap import (
+            ACTIVATION_RECORD,
+            BootstrapError,
+            reverify_official_ipc_instance_local,
+            verify_official_ipc_instance_outside_lock,
+        )
         from n3w_t1_core_updater_product_intent import ProductIntents
 
+        socket_activated = (
+            os.environ.get("LISTEN_PID") == str(os.getpid())
+            and os.environ.get("LISTEN_FDS") == "1"
+            and (
+                bool(os.environ.get("INVOCATION_ID"))
+                or os.path.lexists(self.store.root / ACTIVATION_RECORD)
+            )
+        )
+        official_identity: tuple[int, bytes, str] | None = None
+        if socket_activated:
+            try:
+                official_identity = verify_official_ipc_instance_outside_lock(
+                    ipc_unit=IPC_SERVICE_UNIT,
+                    ipc_socket=IPC_SOCKET,
+                    require_cgroup=True,
+                )
+            except BootstrapError as error:
+                raise UpdaterV2Error(str(error)) from error
+
         with self.store.lock():
+            if official_identity is not None:
+                try:
+                    reverify_official_ipc_instance_local(
+                        *official_identity,
+                        ipc_unit=IPC_SERVICE_UNIT,
+                        require_cgroup=True,
+                    )
+                except BootstrapError as error:
+                    raise UpdaterV2Error(str(error)) from error
             shared_store = V2StateStore(self.store.root)
             shared_store.require_updater_idle()
             if ProductIntents(shared_store).pending():
@@ -527,6 +561,29 @@ class HaUsbIpcDispatcher:
             schema = document.get("schema")
             from n3w_t1_core_updater_product_intent import REQUEST_SCHEMA as PRODUCT_INTENT_REQUEST_SCHEMA, ProductIntents
             if schema == PRODUCT_INTENT_REQUEST_SCHEMA:
+                from n3w_t1_core_updater_bootstrap import (
+                    ACTIVATION_RECORD,
+                    BootstrapError,
+                    verify_official_ipc_instance_outside_lock,
+                )
+
+                if (
+                    document.get("operation") != "status"
+                    and os.environ.get("LISTEN_PID") == str(os.getpid())
+                    and os.environ.get("LISTEN_FDS") == "1"
+                    and (
+                        bool(os.environ.get("INVOCATION_ID"))
+                        or os.path.lexists(self.executor.store.root / ACTIVATION_RECORD)
+                    )
+                ):
+                    try:
+                        verify_official_ipc_instance_outside_lock(
+                            ipc_unit=IPC_SERVICE_UNIT,
+                            ipc_socket=IPC_SOCKET,
+                            require_cgroup=True,
+                        )
+                    except BootstrapError as error:
+                        raise UpdaterV2Error(str(error)) from error
                 result = ProductIntents(V2StateStore(self.executor.store.root)).handle(document)
                 return json.dumps(result, sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\n"
             if schema in (
@@ -590,8 +647,62 @@ class HaUsbIpcDispatcher:
             )
 
 
+TRIAL_TIMEOUT_EXIT_CODE = 75
+
+
+def _sd_notify(message: str, *, notify_socket: str | None = None) -> bool:
+    """Send a systemd sd_notify datagram (stdlib only; clean no-op when NOTIFY_SOCKET is unset)."""
+    target = os.environ.get("NOTIFY_SOCKET") if notify_socket is None else notify_socket
+    if not target:
+        return False
+    address: str | bytes = ("\0" + target[1:]).encode("utf-8") if target.startswith("@") else target
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.sendto(message.encode("utf-8"), address)
+        return True
+    except OSError:
+        return False
+
+
+def _watchdog_interval_seconds() -> float | None:
+    """Parse systemd WATCHDOG_USEC (honoring WATCHDOG_PID); returns half-interval in seconds."""
+    raw = os.environ.get("WATCHDOG_USEC")
+    if not raw or not raw.isdigit():
+        return None
+    watchdog_pid = os.environ.get("WATCHDOG_PID")
+    if watchdog_pid and watchdog_pid != str(os.getpid()):
+        return None
+    usec = int(raw)
+    if usec <= 0:
+        return None
+    return max(0.05, (usec / 1_000_000.0) / 2.0)
+
+
+def _trial_deadline_from_env() -> tuple[str | None, float | None, str | None]:
+    from n3w_t1_core_updater_bootstrap import (
+        ENV_SLOT_SHA256,
+        ENV_TRIAL_DEADLINE_MONOTONIC,
+        ENV_TRIAL_TX_ID,
+    )
+
+    tx_id = os.environ.get(ENV_TRIAL_TX_ID)
+    raw_deadline = os.environ.get(ENV_TRIAL_DEADLINE_MONOTONIC)
+    slot_sha = os.environ.get(ENV_SLOT_SHA256)
+    if not tx_id or not raw_deadline:
+        return None, None, slot_sha
+    try:
+        return tx_id, float(raw_deadline), slot_sha
+    except ValueError:
+        return tx_id, 0.0, slot_sha
+
+
 class UnixSocketHaOtaServer:
-    """Host-side local-only server with explicit Linux peer-UID admission."""
+    """Host-side local-only server with explicit Linux peer-UID admission.
+
+    Supports systemd Type=notify + WatchdogSec strictly from the main accept loop
+    (no independent heartbeat thread) while remaining 100% compatible with Type=exec
+    when NOTIFY_SOCKET is unset.
+    """
 
     def __init__(
         self,
@@ -600,11 +711,22 @@ class UnixSocketHaOtaServer:
         path: str | Path,
         expected_peer_uid: int,
         mode: int = DEFAULT_SOCKET_MODE,
+        state_root: Path | None = None,
+        trial_tx_id: str | None = None,
+        trial_deadline_monotonic: float | None = None,
+        self_slot_sha256: str | None = None,
+        notify_fn: Callable[[str], bool] | None = None,
     ) -> None:
         self.dispatcher = dispatcher
         self.path = Path(path).expanduser()
         self.expected_peer_uid = expected_peer_uid
         self.mode = mode
+        self.state_root = state_root if state_root is not None else dispatcher.executor.store.root
+        self.trial_tx_id = trial_tx_id
+        self.trial_deadline_monotonic = trial_deadline_monotonic
+        self.self_slot_sha256 = self_slot_sha256
+        self._notify = _sd_notify if notify_fn is None else notify_fn
+        self.exit_code = 0
         self._socket: socket.socket | None = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -665,19 +787,23 @@ class UnixSocketHaOtaServer:
         self._socket = None
         self.path.unlink(missing_ok=True)
 
-    def serve_activated(self, listener: socket.socket) -> None:
+    def serve_activated(self, listener: socket.socket) -> int:
         if (
             listener.family != socket.AF_UNIX or listener.type != socket.SOCK_STREAM
             or listener.getsockname() != str(self.path)
             or listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) != 1
         ):
             raise UpdaterV2Error("ha_ota_ipc_activated_socket_invalid")
-        listener.settimeout(0.25)
+        watchdog_interval = _watchdog_interval_seconds()
+        poll_timeout = 0.25 if watchdog_interval is None else min(0.25, max(0.05, watchdog_interval / 2.0))
+        listener.settimeout(poll_timeout)
         self._socket = listener
+        self.exit_code = 0
         try:
-            self._serve()
+            self._serve(watchdog_interval=watchdog_interval, send_ready=True)
         finally:
             self._socket = None
+        return self.exit_code
 
     def _peer_uid(self, connection: socket.socket) -> int:
         if not hasattr(socket, "SO_PEERCRED"):
@@ -690,8 +816,55 @@ class UnixSocketHaOtaServer:
         _pid, uid, _gid = struct.unpack("3i", raw)
         return uid
 
-    def _serve(self) -> None:
+    def _trial_expired_without_commit(self) -> bool:
+        """Check whether an active trial candidate exceeded its deadline without legal commit."""
+        if self.trial_deadline_monotonic is None:
+            return False
+        if time.monotonic() < self.trial_deadline_monotonic:
+            return False
+        # Re-read durable disk state: if legally committed as accepted, stay running!
+        try:
+            from n3w_t1_core_updater_bootstrap import readonly_inspect_state
+
+            snap = readonly_inspect_state(self.state_root)
+            if (
+                snap["trial"] is None
+                and self.self_slot_sha256 is not None
+                and snap["accepted"]["pyz_sha256"] == self.self_slot_sha256
+            ):
+                self.trial_tx_id = None
+                self.trial_deadline_monotonic = None
+                return False
+        except Exception:
+            pass
+        return True
+
+    def _serve(self, *, watchdog_interval: float | None = None, send_ready: bool = False) -> None:
+        # R2-04: Reject already-expired uncommitted trial BEFORE emitting READY=1 / WATCHDOG=1
+        # or accepting/dispatching any request.
+        if self._trial_expired_without_commit():
+            self.exit_code = TRIAL_TIMEOUT_EXIT_CODE
+            self._notify("STATUS=Updater trial deadline expired without commit")
+            return
+        # Send READY=1 strictly from the main business loop right before accepting requests.
+        last_watchdog = time.monotonic()
+        if send_ready:
+            self._notify("READY=1")
+            if watchdog_interval is not None:
+                self._notify("WATCHDOG=1")
+                last_watchdog = time.monotonic()
+
         while not self._stop.is_set():
+            if self._trial_expired_without_commit():
+                self.exit_code = TRIAL_TIMEOUT_EXIT_CODE
+                self._notify("STATUS=Updater trial deadline expired without commit")
+                return
+            if watchdog_interval is not None:
+                now = time.monotonic()
+                if now - last_watchdog >= watchdog_interval:
+                    # Heartbeat sent strictly by the main business loop (zero helper thread).
+                    self._notify("WATCHDOG=1")
+                    last_watchdog = now
             listener = self._socket
             if listener is None:
                 return
@@ -722,13 +895,22 @@ class UnixSocketHaOtaServer:
                 with suppress(OSError):
                     connection.sendall(response)
 
+
 def serve_activated_ha_ipc(store: HaUsbStateStore, read_current: Callable[[], dict[str, Any]]) -> None:
     if os.environ.get("LISTEN_PID") != str(os.getpid()) or os.environ.get("LISTEN_FDS") != "1":
         raise UpdaterV2Error("ha_ota_ipc_socket_activation_required")
+    trial_tx_id, trial_deadline, slot_sha = _trial_deadline_from_env()
     resolver = LocalApprovedHaRelease(store.root / RELEASE_PIN, IPC_SOCKET.with_name(APPROVED_MANIFEST), read_current)
     server = UnixSocketHaOtaServer(
         dispatcher=HaUsbIpcDispatcher(HaUsbIpcExecutor(store=store, admission_resolver=resolver)),
-        path=IPC_SOCKET, expected_peer_uid=MANAGER_PEER_UID,
+        path=IPC_SOCKET,
+        expected_peer_uid=MANAGER_PEER_UID,
+        state_root=store.root,
+        trial_tx_id=trial_tx_id,
+        trial_deadline_monotonic=trial_deadline,
+        self_slot_sha256=slot_sha,
     )
     with socket.socket(fileno=3) as listener:
-        server.serve_activated(listener)
+        exit_code = server.serve_activated(listener)
+    if exit_code != 0:
+        raise SystemExit(exit_code)
