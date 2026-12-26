@@ -156,3 +156,37 @@
   - **`PROD-SYS-11`**：6/6 PASS，直接 CLI 与异单元 `systemd-run` 均精确输出 `updater_controller_unit_mismatch`，0 次 IPC 重启，状态字节零变更。
   - **`PROD-SYS-13`（主动委托 + `OnFailure` 真实叠加幂等实测）**：`original_transaction_id="tx-prodsys13-deleg"`、`activate_unit_rc=1`、`recovery_executions=2`（第 1 次由主动委托触发、`ipc_restarts=1` 将版本回切 `1.0.0`；第 2 次由 `OnFailure=recovery.service` 触发、`ipc_restarts=0` 且 `activation.json`/`installed.json` 前后 SHA-256 完全一致）、`recovery_ipc_restarts=1`、`terminal_state_sha256_idempotent_across_onfailure=true`、`watermark_preserved="1.1.0"`、`grant_cleaned=true`、`ipc_healthy=true`。
   - **隔离清理与 SHA-256 绑定**：`cleanup_ok=true`（`unit_files_remaining=[]`、`loaded_units_remaining=[]`、`work_root_exists=false`、`daemon_reload_rc=0`）；`product_sha256` 全部 8 个产品模块与正式单元模板（含本轮修改的 `n3w_t1_core_updater_bootstrap.py` 与 `n3w_t1_core_updater_ha_ipc.py`）与 Commit A `f2b7c474` **8/8 100% 一致**。
+
+---
+
+## 7. Round 2.1 极小外科补丁与终审复验（唯一阻塞项 `P1-R2-01`，`[AGY]` 工程自检）
+
+- **承接复核结论**：针对 `539137a66c706e45845ceeec12393009c6ccadbd` 独立终审结论（`R2-01` ～ `R2-06` 全部 PASS，仅 1 项 P1 阻塞项 `P1-R2-01`：终态转正临时文件 `fsync` 期间跨过单调截止点或候选子进程已以退出码 `75` 退出后，控制器仍执行 `os.replace()` 发布 `COMMITTED`），严格在 `feat/n3w-t1-v3-1-kf199-option-c` 上追加可独立回退的极小外科补丁 Commit A `7018878a2177b0a78b6cf610ba7961c39f166601`（Tree SHA：`554cd19820bf4b7ca94001fbee244d31a2e11f83`）。
+- **硬冻结范围核证**：Commit A 仅修改 **2 个文件**（`tools/n3w_t1_core_updater_bootstrap.py` 与 `tests/tools/test_n3w_t1_kf199_option_c_product.py`），未触碰 5 项冻结 P2（`P2-R2-01` ～ `P2-R2-05`），零改动 `ha_ipc.py`、`self_update.py`、`ha_recovery_deploy.py`、`v2_state.py`、3 个 systemd 单元模板、`.github/workflows/`、`verify_kf199_option_c_systemd.py` 及 `REMEDIATION_V3_1.md`。
+- **新增证据 ID**：`EV-20261226-004`（`539137a6` 原始 2/2 红灯基线复现，`outcome=FAIL`）、`EV-20261226-005`（`7018878a` 独立复核脚本 `20 passed` + 4 项 `P1-R2-01` 专项全过 + 连续两轮完整 10 套 627 passed / 1 skipped / 0 failed）、`EV-20261226-006`（`7018878a` 真实 `systemd 255` 正式入口 13/13 PASS、全轮累计锁内 `systemctl=0/151`、`cleanup_ok=true`、8 文件 SHA-256 100% 绑定且其余 7 个未改文件与 `f2b7c474` 完全一致）。
+- **门禁状态保持不变**：`KF_199=OPEN` · `PHYSICAL_USE_READY=false` · `MERGE_ALLOWED=false` · `PRODUCTION_AUTHORITY=false`。
+
+### 7.1 `P1-R2-01` 精确改动点与先红后绿实测对照
+
+原始红灯复现留档：`red_repro_r2_1_539137a6.txt`；修复后绿灯全量回归留档：`green_regression_r2_1_7018878a.txt`。
+
+- **核心修补位置**（`tools/n3w_t1_core_updater_bootstrap.py`）：
+  1. `_write_record_staged`（L991–1043，哨兵 `_WRITE_RECORD_STAGED_IMPL` L1046）：新增默认 `None` 的可选参数 `pre_replace_check: Callable[[], None] | None = None`，在临时文件写入、`flush()`、`os.fsync(stream.fileno())` 并关闭 fd 之后、紧邻 `os.replace()` 之前（L1011–1012）调用；抛错时 `replaced=False`，`finally` 自动清理未发布临时文件且不触碰原 `ACTIVATION_RECORD`，其余写盘路径保持 `pre_replace_check=None`。
+  2. `activate_trial`（L2644–2815）内联纯内存/内核回调 `_pre_commit_replace_check`（L2767–2772）：仅在发布终态 `committed` 记录调用 `_write_record_staged(..., pre_replace_check=_pre_commit_replace_check)` 时依次核验 `runtime.require_same_process(candidate_path, identity)` 与 `_trial_live_v2(cur_trial, boot_sha256, now)`。**严禁且未重做 `_verified_pyz()` 全盘哈希**（复用已核验 `candidate_path`，并经 `test_p1_r2_01_normal_commit_before_deadline_succeeds_without_rehash` 断言 `rehash_during_staged == []`）；同时保留对既有测试 4 参数桩的兼容快路径与 `os.replace()` 后 `dir_fsync` 失败不回滚掩盖的既有语义。
+- **先红后绿对照**：
+  - **红灯基线（`539137a6`）**：`commit_boundary.py::test_no_late_publication[terminal]` FAIL（`deadline+0.151s` 仍执行终态 `os.replace()` 发布 `COMMITTED` `1.1.0`，`delegations=0`）；`process_boundary.py::test_expired_child_cannot_be_promoted` FAIL（真实候选子进程以 `75` 退出后 `deadline+0.070s` 仍发布 `COMMITTED` `1.1.0`，`recovery calls=0`）。
+  - **绿灯复验（`7018878a`）**：
+    - 独立复核脚本（`commit_boundary.py` + `process_boundary.py` + `guard_control.py` + `independent.py`）：**20 passed in 11.12s**（`stall=terminal` 与 `process_boundary.py` 均 `0` 次终态替换、保留 `accepted=1.0.0`、`remaining=0`、触发 `recovery` 委托 `1` 次、下次选 `1.0.0`）。
+    - 新增 4 组正式回归（`tests/tools/test_n3w_t1_kf199_option_c_product.py -k test_p1_r2_01_`）：**4 passed in 6.05s**（① 截止前正常转正且 0 次 `.pyz` 重哈希；② 终态临时文件 `fsync` 跨期阻断替换、清理临时文件、保水位 `1.1.0` 与消费历史并回退 `1.0.0`；③ 真实 `UnixSocketHaOtaServer` 候选子进程退出 `75` 期间阻断转正并触发恢复；④ 替换成功后父目录 `dir_fsync` 失败仍抛 `updater_persist_failed_dir_fsync` 且不误触发回滚掩盖）。
+
+### 7.2 双轮全量 10 套软件回归与真实 `systemd 255` 摘要刷新（Commit A `7018878a`）
+
+- **全量 10 套不重叠 updater 回归（完整依赖 `.venv`，`umask 022`，`0 deselected`）**：
+  - **Round 1**：**627 passed, 1 skipped（外部冻结 HA 归档）, 0 failed**（`106.00s`）
+  - **Round 2**：**627 passed, 1 skipped（外部冻结 HA 归档）, 0 failed**（`98.82s`）
+- **真实 `systemd 255` 正式入口复验（`SYSTEMD_PRODUCT_EVIDENCE.json`，`EV-20261226-006`）**：
+  - **13/13 PASS**（`official_entry_used=true`、`overall_pass=true`）；
+  - 全轮累计锁内审计：`total_systemctl_calls=151`、`systemctl_calls_inside_state_dir_lock=0`、`forbidden_systemctl_events=0`；
+  - `PROD-SYS-13`：`recovery_executions=2`、`recovery_ipc_restarts=1`、`terminal_state_sha256_idempotent_across_onfailure=true`；
+  - 隔离清理：`cleanup_ok=true`（0 残留单元、0 残留目录、`daemon_reload_rc=0`）；
+  - 8 文件 SHA-256 绑定：**8/8 与 Commit A `7018878a` 100% 一致**（仅 `tools/n3w_t1_core_updater_bootstrap.py` 刷新为 `35f89a9a65220c966f646ca302a44a662a0404a07b8b87b13c79fc0df716933c`，其余 7 个未改文件/模板 SHA-256 与 `f2b7c474` 完全相同）。

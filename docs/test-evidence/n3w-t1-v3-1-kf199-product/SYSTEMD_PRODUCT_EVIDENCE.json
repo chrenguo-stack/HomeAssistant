@@ -48,7 +48,7 @@
     "infra/n3w-t1/systemd/n3w-t1-ha-ota-ipc.service": "1ec7d30a6faedc3a16ae92215e1d376fad59d205fdb060885f8440358c7ac9da",
     "infra/n3w-t1/systemd/n3w-t1-updater-activate.service": "9e4643af3f320041409f709352704804bd158c8c1b308bbedb5b250dc2ab4803",
     "infra/n3w-t1/systemd/n3w-t1-updater-recovery.service": "b2a21ce9a4234ad5319062b8f277fc4dfb15929ce554f2a5a8dc02cc495ab725",
-    "tools/n3w_t1_core_updater_bootstrap.py": "5d6be8eaeb774cd720fd532ad2383477998d0194aceb587f11b8915ccd3b2036",
+    "tools/n3w_t1_core_updater_bootstrap.py": "35f89a9a65220c966f646ca302a44a662a0404a07b8b87b13c79fc0df716933c",
     "tools/n3w_t1_core_updater_ha_ipc.py": "8a6847a37b4bcc74130d66bd135ba93cc34deeb374e6e08d829b590f3c28c94b",
     "tools/n3w_t1_core_updater_ha_recovery_deploy.py": "d6154fc97b8db69856c48335636e1821d58bd7ca88ee8b88238f3a38262226a1",
     "tools/n3w_t1_core_updater_self_update.py": "28e1d76585d758c9ce3167495a9f900f37fb20b91f84269096af608e8defb08a",
@@ -60,7 +60,7 @@
       "accepted_version": "1.2.0",
       "frozen_pid_alive_after_stop": false,
       "grant_cleaned_after_commit": true,
-      "ipc_main_pid": "110842",
+      "ipc_main_pid": "147855",
       "official_activate_rc": 0,
       "ok": true,
       "stopped_unit_result": "signal"
@@ -79,7 +79,7 @@
       "grant_cleaned_after_recovery": true,
       "ok": true,
       "pre_expiry_kept_trial": true,
-      "recovery_elapsed_s": 2.425,
+      "recovery_elapsed_s": 2.58,
       "timer_recovered_while_maint_locked": true,
       "wedge_activate_state_during_recovery": "activating"
     },
@@ -187,8 +187,8 @@
     },
     "PROD-SYS-07": {
       "audit_systemctl_calls_inside_state_dir_lock": 0,
-      "audit_total_systemctl_calls": 58,
-      "official_main_pid": "111541",
+      "audit_total_systemctl_calls": 59,
+      "official_main_pid": "149339",
       "official_write_accepted": true,
       "ok": true,
       "rogue_rejection_code": "updater_ipc_not_official_instance"
@@ -290,24 +290,24 @@
       "recovery_ipc_restarts": 1,
       "recovery_run_details": [
         {
-          "act_sha_after": "427bf96a64126e851801f9bebd024abe3a274dffb3f80396e0361d02d3108658",
-          "act_sha_before": "ae8447d450600d618036029dce05b8d2ecfbe915397b951882b5d90d1f93c4b4",
-          "inst_sha_after": "8f33794744eb0dcacc33d4155f0f650ab24d41a4ef0c364a89d6ec458dff91a8",
-          "inst_sha_before": "8f33794744eb0dcacc33d4155f0f650ab24d41a4ef0c364a89d6ec458dff91a8",
+          "act_sha_after": "97468d53f583f0e7e8965e227e235a2fa5ad1dbd67e4cc1988d3e19d6fffc3a4",
+          "act_sha_before": "6207607fe442815d2307cd67a8dd247ad3cbec4baa33c6329276b33aef1b9a7f",
+          "inst_sha_after": "abfcac74b5e044b8d98f468456519a7903163326b6d60540659637e256d2336a",
+          "inst_sha_before": "abfcac74b5e044b8d98f468456519a7903163326b6d60540659637e256d2336a",
           "ipc_restarts": 1,
-          "pid": 112761,
+          "pid": 149865,
           "rc": 0,
-          "ts": 1798248166.4733
+          "ts": 1798254246.3065
         },
         {
-          "act_sha_after": "427bf96a64126e851801f9bebd024abe3a274dffb3f80396e0361d02d3108658",
-          "act_sha_before": "427bf96a64126e851801f9bebd024abe3a274dffb3f80396e0361d02d3108658",
-          "inst_sha_after": "8f33794744eb0dcacc33d4155f0f650ab24d41a4ef0c364a89d6ec458dff91a8",
-          "inst_sha_before": "8f33794744eb0dcacc33d4155f0f650ab24d41a4ef0c364a89d6ec458dff91a8",
+          "act_sha_after": "97468d53f583f0e7e8965e227e235a2fa5ad1dbd67e4cc1988d3e19d6fffc3a4",
+          "act_sha_before": "97468d53f583f0e7e8965e227e235a2fa5ad1dbd67e4cc1988d3e19d6fffc3a4",
+          "inst_sha_after": "abfcac74b5e044b8d98f468456519a7903163326b6d60540659637e256d2336a",
+          "inst_sha_before": "abfcac74b5e044b8d98f468456519a7903163326b6d60540659637e256d2336a",
           "ipc_restarts": 0,
-          "pid": 112778,
+          "pid": 149882,
           "rc": 0,
-          "ts": 1798248166.7793
+          "ts": 1798254246.6037
         }
       ],
       "recovery_unit_result": {
