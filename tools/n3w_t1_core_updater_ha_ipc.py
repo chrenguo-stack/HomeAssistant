@@ -840,6 +840,12 @@ class UnixSocketHaOtaServer:
         return True
 
     def _serve(self, *, watchdog_interval: float | None = None, send_ready: bool = False) -> None:
+        # R2-04: Reject already-expired uncommitted trial BEFORE emitting READY=1 / WATCHDOG=1
+        # or accepting/dispatching any request.
+        if self._trial_expired_without_commit():
+            self.exit_code = TRIAL_TIMEOUT_EXIT_CODE
+            self._notify("STATUS=Updater trial deadline expired without commit")
+            return
         # Send READY=1 strictly from the main business loop right before accepting requests.
         last_watchdog = time.monotonic()
         if send_ready:

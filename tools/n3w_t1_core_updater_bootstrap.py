@@ -677,8 +677,16 @@ def _validate_activation_v2(record: dict) -> dict:
     return record
 
 
-def _read_trial_authorization_locked(directory: int) -> tuple[bytes, dict, str]:
-    """Read and strictly validate persisted updater-trial-authorization.json under state_dir_lock."""
+def _read_trial_authorization_locked(
+    directory: int,
+    *,
+    allow_auto_generated: bool = False,
+) -> tuple[bytes, dict, str]:
+    """Read and strictly validate persisted updater-trial-authorization.json under state_dir_lock.
+
+    Formal pre-staged authorization paths (allow_auto_generated=False) strictly accept ONLY the
+    4-field schema and reject any record carrying an auto_generated marker.
+    """
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
         descriptor = os.open(TRIAL_AUTHORIZATION_RECORD, flags, dir_fd=directory)
@@ -703,12 +711,15 @@ def _read_trial_authorization_locked(directory: int) -> tuple[bytes, dict, str]:
         doc = json.loads(raw, object_pairs_hook=_unique_fields)
     except (ValueError, RecursionError) as error:
         raise BootstrapError("updater_trial_authorization_invalid") from error
+    base_keys = {"schema", "manifest_sha256", "predecessor_pyz_sha256", "expires_at_unix"}
+    allowed_keys = (base_keys, base_keys | {"auto_generated"}) if allow_auto_generated else (base_keys,)
     if (
         not isinstance(doc, dict)
-        or doc.keys() != {"schema", "manifest_sha256", "predecessor_pyz_sha256", "expires_at_unix"}
+        or doc.keys() not in allowed_keys
         or doc["schema"] != TRIAL_AUTHORIZATION_SCHEMA
         or type(doc["expires_at_unix"]) is not int
         or doc["expires_at_unix"] <= 0
+        or ("auto_generated" in doc and doc["auto_generated"] is not True)
     ):
         raise BootstrapError("updater_trial_authorization_invalid")
     _digest(doc["manifest_sha256"], "updater_trial_authorization_invalid")
@@ -726,27 +737,49 @@ def _ensure_trial_authorization_binding_locked(
     expires_at_unix: int | None,
     anchor_wall: float,
     effective_ttl: int,
-) -> tuple[str, int]:
-    """Ensure immutable persisted trial authorization binding exists and is fsynced before ticket write."""
-    try:
-        raw, doc, file_sha = _read_trial_authorization_locked(directory)
-    except BootstrapError as err:
-        if err.code != "updater_trial_authorization_missing":
-            raise
-        # Programmatic issue_trial() without a pre-staged grant file: persist a bound grant record
-        # durably so consumption & A2 storage recovery ALWAYS verify an authoritative on-disk file.
+    require_existing_authorization: bool = True,
+) -> tuple[str, int, bool]:
+    """Ensure immutable persisted trial authorization binding exists and is fsynced before ticket write.
+
+    Returns (grant_file_sha256, effective_expiry, created_auto_generated).
+    - Formal pre-staged callers (require_existing_authorization=True) fail closed if the 4-field
+      external grant is missing or contains auto_generated; never auto-creates or deletes it.
+    - Programmatic callers (require_existing_authorization=False) may auto-generate a marked
+      grant (`auto_generated: True`) when missing, or safely replace an unreferenced orphan
+      `auto_generated: True` file left behind by an interrupted prior issuance (when trial is None).
+      An unmarked external pre-staged file is NEVER overwritten or deleted.
+    """
+    def _write_auto_generated() -> tuple[str, int, bool]:
         bound_expiry = expires_at_unix if expires_at_unix is not None else int(anchor_wall) + effective_ttl + 3600
         grant_doc = {
             "schema": TRIAL_AUTHORIZATION_SCHEMA,
             "manifest_sha256": manifest_sha256,
             "predecessor_pyz_sha256": accepted.pyz_sha256,
             "expires_at_unix": bound_expiry,
+            "auto_generated": True,
         }
         _write_record_staged(root, directory, TRIAL_AUTHORIZATION_RECORD, grant_doc)
-        _, _, file_sha = _read_trial_authorization_locked(directory)
-        return file_sha, bound_expiry
+        _, _, new_sha = _read_trial_authorization_locked(directory, allow_auto_generated=True)
+        return new_sha, bound_expiry, True
 
-    # Pre-existing updater-trial-authorization.json (e.g., arm_local_updater_trial): enforce exact match!
+    try:
+        raw, doc, file_sha = _read_trial_authorization_locked(
+            directory, allow_auto_generated=not require_existing_authorization,
+        )
+    except BootstrapError as err:
+        if err.code != "updater_trial_authorization_missing" or require_existing_authorization:
+            raise
+        return _write_auto_generated()
+
+    # Caller already verified record["trial"] is None. In programmatic mode, an existing
+    # auto_generated=True file on disk is provably an unreferenced orphan from a prior
+    # aborted/SIGKILL'd issuance -> safely replace it while preserving watermark!
+    if doc.get("auto_generated") is True:
+        if require_existing_authorization:
+            raise BootstrapError("updater_trial_authorization_invalid")
+        return _write_auto_generated()
+
+    # External pre-staged 4-field authorization file: enforce exact match, NEVER overwrite or delete!
     if (
         file_sha != authorization_sha256
         or doc["manifest_sha256"] != manifest_sha256
@@ -769,7 +802,7 @@ def _ensure_trial_authorization_binding_locked(
             details={"file": TRIAL_AUTHORIZATION_RECORD, "stage": "auth_fsync", "errno": error.errno},
         ) from error
     effective_expiry = doc["expires_at_unix"] if expires_at_unix is None else min(expires_at_unix, doc["expires_at_unix"])
-    return file_sha, effective_expiry
+    return file_sha, effective_expiry, False
 
 
 def _verify_trial_authorization_binding_locked(
@@ -784,7 +817,7 @@ def _verify_trial_authorization_binding_locked(
     assert trial is not None
     if trial["authorization_sha256"] not in record["consumed_authorizations"]:
         raise BootstrapError("updater_activation_transaction_invalid")
-    _, doc, file_sha = _read_trial_authorization_locked(directory)
+    _, doc, file_sha = _read_trial_authorization_locked(directory, allow_auto_generated=True)
     expected_file_sha = trial.get("authorization_file_sha256", trial["authorization_sha256"])
     if (
         file_sha != expected_file_sha
@@ -799,7 +832,7 @@ def _verify_trial_authorization_binding_locked(
 
 
 def _cleanup_trial_authorization_locked(directory: int) -> None:
-    """Remove bound trial authorization file ONLY after terminal commit or rollback clears trial=None."""
+    """Remove bound trial authorization file ONLY after terminal commit/rollback or unreferenced auto-grant abort."""
     try:
         os.unlink(TRIAL_AUTHORIZATION_RECORD, dir_fd=directory)
     except FileNotFoundError:
@@ -1109,6 +1142,7 @@ def _issue_trial_locked(
     now_wall: float | None = None,
     check_business_idle: Callable[[], None] | None = None,
     trace: list[str] | None = None,
+    require_existing_authorization: bool = True,
 ) -> dict:
     """Single authoritative locked ticket-issuing core shared by ALL issuing entrypoints.
 
@@ -1118,7 +1152,8 @@ def _issue_trial_locked(
 
     Enforces FIX-01 (single core + dir_fsync EIO compensating revocation),
     FIX-02 (A2 dual persistence fault error preservation & restart_forbidden=True),
-    and FIX-03 (strict tx_id, TTL, expiry, identity, digest, version, watermark, auth replay).
+    FIX-03 (strict tx_id, TTL, expiry, identity, digest, version, watermark, auth replay),
+    and R2-03 (require_existing_authorization=True default fail-closed for prepared paths).
     """
     _validate_tx_id(transaction_id)
     validated_ttl = _validate_ttl(ttl_seconds)
@@ -1174,9 +1209,9 @@ def _issue_trial_locked(
     _verified_pyz(releases, accepted)
     _verified_pyz(releases, target)
 
-    # PROD-FIX-03: Ensure authoritative trial authorization binding is durably persisted
-    # before writing the ticket, and clamp effective expiry to the persisted grant.
-    grant_file_sha256, effective_expiry = _ensure_trial_authorization_binding_locked(
+    # PROD-FIX-03 / R2-03: Ensure authoritative trial authorization binding is durably persisted
+    # BEFORE watermark raise & ticket write. Formal paths enforce require_existing_authorization=True.
+    grant_file_sha256, effective_expiry, created_auto_grant = _ensure_trial_authorization_binding_locked(
         root,
         directory,
         accepted=accepted,
@@ -1185,87 +1220,102 @@ def _issue_trial_locked(
         expires_at_unix=expires_at_unix,
         anchor_wall=anchor_wall,
         effective_ttl=effective_ttl,
+        require_existing_authorization=require_existing_authorization,
     )
-    if expires_at_unix is not None or effective_expiry is not None:
-        grant_remaining = int(effective_expiry - anchor_wall)
-        if grant_remaining < 1:
-            raise BootstrapError("updater_trial_authorization_expired")
-        deadline_monotonic = min(deadline_monotonic, int(anchor_mono) + min(validated_ttl, grant_remaining))
-
-    # Watermark MUST be persisted before exposing a ticket.
-    _raise_watermark(root, directory, installed, target)
-
-    # PROD-FIX-04: Re-check anchored absolute deadline & wall expiry AFTER watermark & checks,
-    # immediately before publishing ACTIVATION_RECORD. Never shift deadline forward!
-    post_mono = time.monotonic() if now_monotonic is None else float(now_monotonic)
-    post_wall = time.time() if now_wall is None else float(now_wall)
-    if post_mono >= deadline_monotonic:
-        raise BootstrapError("updater_trial_authorization_expired")
-    if expires_at_unix is not None and post_wall >= expires_at_unix:
-        raise BootstrapError("updater_trial_authorization_expired")
-    if post_wall >= effective_expiry:
-        raise BootstrapError("updater_trial_authorization_expired")
-
-    boot = _boot_sha256() if boot_sha256 is None else _digest(boot_sha256)
-    new_record = {
-        "schema": ACTIVATION_SCHEMA_V2,
-        "accepted": asdict(accepted),
-        "consumed_authorizations": [*consumed, auth_digest],
-        "trial": {
-            "transaction_id": transaction_id,
-            "candidate": asdict(target),
-            "authorization_sha256": auth_digest,
-            "authorization_file_sha256": grant_file_sha256,
-            "manifest_sha256": manifest_digest,
-            "boot_sha256": boot,
-            "deadline_monotonic": deadline_monotonic,
-            "remaining_attempts": 1,
-        },
-    }
-    _validate_activation_v2(new_record)
 
     try:
-        _write_record_staged(root, directory, ACTIVATION_RECORD, new_record)
-    except BootstrapError as err:
-        if err.code == "updater_persist_failed_dir_fsync":
-            # FIX-01 & A2: atomic replace succeeded, parent dir_fsync failed -> attempt
-            # in-lock compensating revocation while keeping raised watermark & consumed auth.
-            revoked_now = int(time.monotonic()) if now_monotonic is None else int(now_monotonic)
-            revoked_record = {
-                **new_record,
-                "trial": {
-                    **new_record["trial"],
-                    "remaining_attempts": 0,
-                    "deadline_monotonic": max(1, revoked_now - 1),
-                },
-            }
-            _validate_activation_v2(revoked_record)
-            try:
-                _write_record_staged(root, directory, ACTIVATION_RECORD, revoked_record)
-            except BootstrapError as comp_err:
-                # Approved A2 dual persistence fault: preserve both error layers,
-                # explicitly report uncertain persistence, forbid active restart!
+        if expires_at_unix is not None or effective_expiry is not None:
+            grant_remaining = int(effective_expiry - anchor_wall)
+            if grant_remaining < 1:
+                raise BootstrapError("updater_trial_authorization_expired")
+            deadline_monotonic = min(deadline_monotonic, int(anchor_mono) + min(validated_ttl, grant_remaining))
+
+        # Watermark MUST be persisted before exposing a ticket.
+        _raise_watermark(root, directory, installed, target)
+
+        # PROD-FIX-04: Re-check anchored absolute deadline & wall expiry AFTER watermark & checks,
+        # immediately before publishing ACTIVATION_RECORD. Never shift deadline forward!
+        post_mono = time.monotonic() if now_monotonic is None else float(now_monotonic)
+        post_wall = time.time() if now_wall is None else float(now_wall)
+        if post_mono >= deadline_monotonic:
+            raise BootstrapError("updater_trial_authorization_expired")
+        if expires_at_unix is not None and post_wall >= expires_at_unix:
+            raise BootstrapError("updater_trial_authorization_expired")
+        if post_wall >= effective_expiry:
+            raise BootstrapError("updater_trial_authorization_expired")
+
+        boot = _boot_sha256() if boot_sha256 is None else _digest(boot_sha256)
+        new_record = {
+            "schema": ACTIVATION_SCHEMA_V2,
+            "accepted": asdict(accepted),
+            "consumed_authorizations": [*consumed, auth_digest],
+            "trial": {
+                "transaction_id": transaction_id,
+                "candidate": asdict(target),
+                "authorization_sha256": auth_digest,
+                "authorization_file_sha256": grant_file_sha256,
+                "manifest_sha256": manifest_digest,
+                "boot_sha256": boot,
+                "deadline_monotonic": deadline_monotonic,
+                "remaining_attempts": 1,
+            },
+        }
+        _validate_activation_v2(new_record)
+
+        try:
+            _write_record_staged(root, directory, ACTIVATION_RECORD, new_record)
+        except BootstrapError as err:
+            if err.code == "updater_persist_failed_dir_fsync":
+                # FIX-01 & A2: atomic replace succeeded, parent dir_fsync failed -> attempt
+                # in-lock compensating revocation while keeping raised watermark, consumed auth & grant.
+                revoked_now = int(time.monotonic()) if now_monotonic is None else int(now_monotonic)
+                revoked_record = {
+                    **new_record,
+                    "trial": {
+                        **new_record["trial"],
+                        "remaining_attempts": 0,
+                        "deadline_monotonic": max(1, revoked_now - 1),
+                    },
+                }
+                _validate_activation_v2(revoked_record)
+                try:
+                    _write_record_staged(root, directory, ACTIVATION_RECORD, revoked_record)
+                except BootstrapError as comp_err:
+                    # Approved A2 dual persistence fault: preserve both error layers,
+                    # explicitly report uncertain persistence, forbid active restart!
+                    raise BootstrapError(
+                        "updater_persist_uncertain_dir_fsync_and_revoke_failed",
+                        details={
+                            "primary_error": err.code,
+                            "primary_details": err.details,
+                            "compensating_error": comp_err.code,
+                            "compensating_details": comp_err.details,
+                            "persistence_uncertain": True,
+                            "restart_forbidden": True,
+                            "transaction_id": transaction_id,
+                        },
+                    ) from comp_err
                 raise BootstrapError(
-                    "updater_persist_uncertain_dir_fsync_and_revoke_failed",
+                    "updater_persist_failed_dir_fsync",
                     details={
-                        "primary_error": err.code,
-                        "primary_details": err.details,
-                        "compensating_error": comp_err.code,
-                        "compensating_details": comp_err.details,
-                        "persistence_uncertain": True,
-                        "restart_forbidden": True,
+                        **err.details,
+                        "compensated": True,
+                        "remaining_attempts": 0,
                         "transaction_id": transaction_id,
                     },
-                ) from comp_err
-            raise BootstrapError(
-                "updater_persist_failed_dir_fsync",
-                details={
-                    **err.details,
-                    "compensated": True,
-                    "remaining_attempts": 0,
-                    "transaction_id": transaction_id,
-                },
-            ) from err
+                ) from err
+            raise
+    except BaseException:
+        # R2-03 orphan cleanup: if this call auto-generated the grant AND ACTIVATION_RECORD was NOT
+        # replaced with an active trial (preserving A2 redline whenever trial is not None!), clean
+        # up the unreferenced auto-generated file in-lock while keeping any raised watermark.
+        if created_auto_grant:
+            try:
+                after_err = _read_activation(directory)
+                if after_err is None or not record_has_active_trial(after_err):
+                    _cleanup_trial_authorization_locked(directory)
+            except BaseException:
+                pass
         raise
 
     if trace is not None:
@@ -1290,7 +1340,8 @@ def arm_prepared_trial(
 ) -> dict:
     """Persist watermark & one-time trial ticket while caller holds maintenance -> state_dir_lock.
 
-    Delegates directly to the single locked core (_issue_trial_locked).
+    Delegates directly to the single locked core (_issue_trial_locked) with
+    require_existing_authorization=True (R2-03: formal prepared path NEVER auto-creates grants).
     """
     tx_id = transaction_id or f"tx-{authorization_sha256[:16]}"
     directory = _private_directory(root)
@@ -1310,6 +1361,7 @@ def arm_prepared_trial(
                 boot_sha256=boot_sha256,
                 now_monotonic=now_monotonic,
                 now_wall=now_wall,
+                require_existing_authorization=True,
             )
     finally:
         os.close(directory)
@@ -1341,8 +1393,9 @@ def issue_trial(
     lock_timeout_s: float = 2.0,
     hold_between_check_and_write_s: float = 0.0,
     lock_trace: list[str] | None = None,
+    require_existing_authorization: bool = False,
 ) -> dict:
-    """Unified product ticket-issuing entrypoint (FIX-01 / FIX-03 / FIX-04).
+    """Unified product ticket-issuing entrypoint (FIX-01 / FIX-03 / FIX-04 / R2-03).
 
     Acquires maintenance_lock ONCE continuously across optional systemd switch-state query
     and state_dir_lock ticket write (zero self-deadlock, zero check-to-write gap, zero
@@ -1393,6 +1446,7 @@ def issue_trial(
                 now_wall=now_wall,
                 check_business_idle=check_business_idle,
                 trace=lock_trace,
+                require_existing_authorization=require_existing_authorization,
             )
 
 
@@ -1421,6 +1475,7 @@ def issue_trial_systemd_guarded(
     lock_timeout_s: float = 2.0,
     hold_between_check_and_write_s: float = 0.0,
     lock_trace: list[str] | None = None,
+    require_existing_authorization: bool = False,
 ) -> dict:
     """Systemd-guarded ticket issuance sharing the exact single core (_issue_trial_locked)."""
     return issue_trial(
@@ -1448,6 +1503,7 @@ def issue_trial_systemd_guarded(
         lock_timeout_s=lock_timeout_s,
         hold_between_check_and_write_s=hold_between_check_and_write_s,
         lock_trace=lock_trace,
+        require_existing_authorization=require_existing_authorization,
     )
 
 
@@ -1942,16 +1998,41 @@ def _require_controller_unit(expected_unit: str | None) -> None:
         )
 
 
+def _run_systemctl_control(
+    args: list[str] | tuple[str, ...],
+    *,
+    timeout_s: float,
+    use_sudo: bool = False,
+    query_runner: Callable[[list[str], float], subprocess.CompletedProcess[str]] | None = None,
+    unit: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """R2-01: Execute a control/inspection systemctl call and convert subprocess timeouts/errors to BootstrapError."""
+    try:
+        return run_systemctl(args, timeout_s=timeout_s, use_sudo=use_sudo, query_runner=query_runner)
+    except subprocess.TimeoutExpired as error:
+        raise BootstrapError(
+            "updater_runtime_command_timeout",
+            details={"cmd": list(args), "unit": unit, "timeout_s": timeout_s},
+        ) from error
+    except (subprocess.SubprocessError, OSError) as error:
+        raise BootstrapError(
+            "updater_runtime_command_failed",
+            details={"cmd": list(args), "unit": unit},
+        ) from error
+
+
 def delegate_controlled_unit(
     unit: str,
     *,
     use_sudo: bool = False,
     query_runner: Callable[[list[str], float], subprocess.CompletedProcess[str]] | None = None,
 ) -> dict[str, Any]:
-    """PROD-FIX-01: Delegate manual CLI controller requests to the controlled systemd unit."""
+    """PROD-FIX-01 / R2-01: Delegate manual CLI controller requests to the controlled systemd unit."""
     if os.geteuid() != 0:
         raise BootstrapError("updater_controller_requires_root")
-    res = run_systemctl(["start", unit], timeout_s=90.0, use_sudo=use_sudo, query_runner=query_runner)
+    res = _run_systemctl_control(
+        ["start", unit], timeout_s=90.0, use_sudo=use_sudo, query_runner=query_runner, unit=unit,
+    )
     if res.returncode != 0:
         raise BootstrapError(
             "updater_controlled_unit_start_failed",
@@ -1965,12 +2046,13 @@ def _verify_formal_ipc_launch_context(
     ipc_unit: str = IPC_SERVICE,
     ipc_socket: Path = IPC_SOCKET,
 ) -> None:
-    """PROD-FIX-02: Verify formal systemd socket activation & IPC unit identity BEFORE ticket consumption.
+    """PROD-FIX-02 / R2-02: Verify formal systemd socket activation & IPC unit identity BEFORE consumption.
 
     Checks LISTEN_PID, LISTEN_FDS, IPC service cgroup ownership, local /proc/self/stat,
-    fd/3 real listening AF_UNIX/SOCK_STREAM socket attributes & bound path, and /proc/net/unix.
-    Fail-closed with zero debug/env bypasses so unauthorized invocations consume 0 attempts
-    and launch 0 candidates.
+    fd/3 real listening AF_UNIX/SOCK_STREAM socket attributes & bound path, live non-symlink
+    filesystem socket path & parent directory safety, and unique /proc/net/unix bound/listening
+    binding matching fd/3 inode (rejects unlinked, rebound, or ambiguous socket paths without
+    comparing sockfs/fs inodes or issuing connect() probes).
     """
     self_pid = os.getpid()
     listen_pid = os.environ.get("LISTEN_PID", "")
@@ -2034,13 +2116,71 @@ def _verify_formal_ipc_launch_context(
                     os.close(dup_fd)
                 except OSError:
                     pass
+
+        # R2-02: Validate live filesystem socket path & parent directory (no symlinks, S_ISSOCK,
+        # safe owner/mode compatible with SocketGroup=0 and SocketGroup=999, no connect() probe).
+        if not ipc_socket.is_absolute():
+            raise BootstrapError("updater_ipc_listener_mismatch", details={"reason": "socket_path_relative"})
+        try:
+            sock_stat = ipc_socket.lstat()
+        except OSError as error:
+            raise BootstrapError(
+                "updater_ipc_listener_mismatch",
+                details={"reason": "socket_path_missing", "expected": str(ipc_socket)},
+            ) from error
+        if (
+            stat.S_ISLNK(sock_stat.st_mode)
+            or not stat.S_ISSOCK(sock_stat.st_mode)
+            or sock_stat.st_uid != os.geteuid()
+            or (stat.S_IMODE(sock_stat.st_mode) & 0o002) != 0
+        ):
+            raise BootstrapError(
+                "updater_ipc_listener_mismatch",
+                details={"reason": "socket_path_invalid", "expected": str(ipc_socket)},
+            )
+        try:
+            canonical_socket = ipc_socket.resolve(strict=True)
+        except OSError as error:
+            raise BootstrapError(
+                "updater_ipc_listener_mismatch",
+                details={"reason": "socket_path_unresolvable", "expected": str(ipc_socket)},
+            ) from error
+        if canonical_socket != ipc_socket:
+            raise BootstrapError(
+                "updater_ipc_listener_mismatch",
+                details={"reason": "socket_path_symlink", "expected": str(ipc_socket)},
+            )
+        parent = ipc_socket.parent
+        parent_stat = parent.lstat()
+        if (
+            stat.S_ISLNK(parent_stat.st_mode)
+            or not stat.S_ISDIR(parent_stat.st_mode)
+            or parent_stat.st_uid not in {0, os.geteuid()}
+            or ((stat.S_IMODE(parent_stat.st_mode) & 0o002) != 0 and not (parent_stat.st_mode & stat.S_ISVTX))
+        ):
+            raise BootstrapError(
+                "updater_ipc_listener_mismatch",
+                details={"reason": "socket_parent_unsafe", "expected": str(ipc_socket)},
+            )
+
+        # R2-02: Require the canonical path's bound/listening endpoints (St=="01") in /proc/net/unix
+        # to uniquely match our fd/3 socket inode (rejects unlinked/rebound/ambiguous bindings while
+        # ignoring transiently accepted St=="03" peer connections).
+        bound_inodes: set[str] = set()
         with Path("/proc/net/unix").open(encoding="utf-8") as sockets:
             for line in sockets:
                 fields = line.split()
-                if len(fields) == 8 and fields[7] == str(ipc_socket) and inode == f"socket:[{fields[6]}]":
-                    break
-            else:
-                raise BootstrapError("updater_ipc_listener_mismatch")
+                if len(fields) == 8 and fields[7] == str(canonical_socket) and fields[5] == "01":
+                    bound_inodes.add(f"socket:[{fields[6]}]")
+        if bound_inodes != {inode}:
+            raise BootstrapError(
+                "updater_ipc_listener_mismatch",
+                details={
+                    "reason": "socket_binding_ambiguous_or_missing",
+                    "expected": str(canonical_socket),
+                    "bound_count": len(bound_inodes),
+                },
+            )
     except BootstrapError:
         raise
     except OSError as error:
@@ -2129,31 +2269,75 @@ class HostRuntime:
         )
 
     def restart_ipc(self) -> None:
-        """Restart official IPC service strictly OUTSIDE state_dir_lock."""
-        start_sock = run_systemctl(
-            ["start", self.socket_unit], timeout_s=12.0, use_sudo=self.use_sudo, query_runner=self.query_runner,
+        """Restart official IPC service strictly OUTSIDE state_dir_lock (R2-01 timeout-safe)."""
+        start_sock = _run_systemctl_control(
+            ["start", self.socket_unit],
+            timeout_s=12.0,
+            use_sudo=self.use_sudo,
+            query_runner=self.query_runner,
+            unit=self.socket_unit,
         )
         if start_sock.returncode != 0:
             raise BootstrapError("updater_runtime_command_failed", details={"unit": self.socket_unit, "rc": start_sock.returncode})
-        restart_svc = run_systemctl(
-            ["restart", self.ipc_unit], timeout_s=20.0, use_sudo=self.use_sudo, query_runner=self.query_runner,
+        restart_svc = _run_systemctl_control(
+            ["restart", self.ipc_unit],
+            timeout_s=20.0,
+            use_sudo=self.use_sudo,
+            query_runner=self.query_runner,
+            unit=self.ipc_unit,
         )
         if restart_svc.returncode != 0:
             raise BootstrapError("updater_runtime_command_failed", details={"unit": self.ipc_unit, "rc": restart_svc.returncode})
 
     def trigger_recovery_unit(self) -> None:
-        """PROD-FIX-01: Delegate recovery Steps 2-4 to the independent recovery systemd unit outside all locks."""
-        res = run_systemctl(
+        """PROD-FIX-01 / R2-01: Delegate recovery Steps 2-4 to independent recovery systemd unit outside locks."""
+        res = _run_systemctl_control(
             ["start", self.recovery_unit],
             timeout_s=60.0,
             use_sudo=self.use_sudo,
             query_runner=self.query_runner,
+            unit=self.recovery_unit,
         )
         if res.returncode != 0:
             raise BootstrapError(
                 "updater_recovery_unit_start_failed",
                 details={"unit": self.recovery_unit, "rc": res.returncode},
             )
+
+    def ipc_has_inflight_job_or_transition(self) -> bool:
+        """R2-01 (OUTSIDE locks): Return True if ipc_unit/socket_unit has pending systemd jobs or transitional state.
+
+        Fail-closed: returns True on any query timeout/error/malformed state so recovery NEVER skips
+        controlled_restart_ipc() while a late systemd job from a timed-out client could still be active.
+        """
+        try:
+            jobs_res = _run_systemctl_control(
+                ["list-jobs", "--no-legend", "--no-pager"],
+                timeout_s=5.0,
+                query_runner=self.query_runner,
+                unit=self.ipc_unit,
+            )
+            if jobs_res.returncode != 0:
+                return True
+            jobs = parse_list_jobs_strict(jobs_res.stdout)
+            if any(job["unit"] in {self.ipc_unit, self.socket_unit} for job in jobs):
+                return True
+
+            ipc_res = _run_systemctl_control(
+                ["show", "-p", "ActiveState", "-p", "SubState", "-p", "MainPID", self.ipc_unit],
+                timeout_s=5.0,
+                query_runner=self.query_runner,
+                unit=self.ipc_unit,
+            )
+            if ipc_res.returncode != 0:
+                return True
+            props = parse_systemctl_show_strict(ipc_res.stdout, ("ActiveState", "SubState", "MainPID"))
+            state = validate_unit_state_strict(self.ipc_unit, props, role="ipc")
+            if state != "quiescent" or (props["ActiveState"], props["SubState"]) != ("active", "running"):
+                return True
+            return False
+        except (BootstrapError, OSError):
+            return True
 
     def controlled_restart_ipc(
         self,
@@ -2198,10 +2382,11 @@ class HostRuntime:
 
     def _running_identity(self, path: Path) -> ProcessIdentity:
         """Obtain official MainPID via systemctl OUTSIDE state_dir_lock, then inspect /proc + cgroup."""
-        res = run_systemctl(
+        res = _run_systemctl_control(
             ["show", "-p", "MainPID", "--value", self.ipc_unit],
             timeout_s=6.0,
             query_runner=self.query_runner,
+            unit=self.ipc_unit,
         )
         if res.returncode != 0:
             raise BootstrapError("updater_ipc_process_missing")
@@ -2386,9 +2571,17 @@ def _finish_recovery(
         accepted = Slot.read(revoked_record["accepted"])
         accepted_path = _verified_pyz(releases, accepted)
 
-    # Step 2 (outside locks): ensure accepted is running without restarting already-healthy accepted.
+    # Step 2 (outside locks): check for any late/in-flight systemd jobs or transitional state on
+    # ipc_unit BEFORE considering is_ipc_already_healthy(). Whenever any pending job/transition is
+    # observed (or uncertain), NEVER skip restart — serialize recovery through controlled_restart_ipc().
+    inflight_fn = getattr(runtime, "ipc_has_inflight_job_or_transition", None)
+    has_inflight = inflight_fn() if callable(inflight_fn) else False
     already_healthy_fn = getattr(runtime, "is_ipc_already_healthy", None)
-    identity = already_healthy_fn(accepted_path) if callable(already_healthy_fn) else None
+    identity = (
+        already_healthy_fn(accepted_path)
+        if (not has_inflight and callable(already_healthy_fn))
+        else None
+    )
     if identity is None:
         controlled_fn = getattr(runtime, "controlled_restart_ipc", None)
         if callable(controlled_fn):
@@ -2670,10 +2863,6 @@ def main(
                 raise
             path = _select_guard_slot_while_locked(state_root, releases)
             decision = None
-        if decision is not None and decision["role"] == "candidate":
-            # PROD-FIX-04: Final monotonic clock check right before execve; never restore consumed attempt.
-            if time.monotonic() >= decision["deadline_monotonic"]:
-                raise BootstrapError("updater_trial_expired")
         env = os.environ.copy()
         if decision is not None:
             env[ENV_SLOT_PATH] = str(path)
@@ -2684,7 +2873,13 @@ def main(
             else:
                 env.pop(ENV_TRIAL_TX_ID, None)
                 env.pop(ENV_TRIAL_DEADLINE_MONOTONIC, None)
-        os.execve(sys.executable, (sys.executable, "-I", str(path), *args), env)
+        exec_argv = (sys.executable, "-I", str(path), *args)
+        if decision is not None and decision["role"] == "candidate":
+            # R2-04: Final monotonic clock check immediately adjacent to os.execve() (after env & argv prep);
+            # if expired, refuse to exec candidate and NEVER restore consumed attempts.
+            if time.monotonic() >= decision["deadline_monotonic"]:
+                raise BootstrapError("updater_trial_expired")
+        os.execve(sys.executable, exec_argv, env)
     except BootstrapError as error:
         print(str(error), file=sys.stderr)
         return 1

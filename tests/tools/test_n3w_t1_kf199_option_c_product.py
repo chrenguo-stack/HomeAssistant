@@ -756,6 +756,32 @@ def test_fix01_arm_prepared_trial_shares_same_core_for_ttl_and_eio(tmp_path):
             ttl_seconds=301,
         )
 
+    # R2-03: Missing pre-staged authorization MUST fail closed without raising watermark!
+    manifest_eio = _sha("manifest-arm-eio")
+    expiry_eio = int(time.time()) + 3600
+    with pytest.raises(boot.BootstrapError, match="updater_trial_authorization_missing"):
+        boot.arm_prepared_trial(
+            sb.state_root,
+            sb.releases,
+            accepted,
+            target,
+            authorization_sha256=_sha("auth-arm-missing"),
+            manifest_sha256=manifest_eio,
+            expires_at_unix=expiry_eio,
+            ttl_seconds=60,
+        )
+    assert json.loads((sb.state_root / boot.INSTALLED_RECORD).read_bytes())["highest_accepted_version"] == "1.0.0"
+
+    # Pre-stage external 4-field grant matching arm_local_updater_trial contract.
+    grant_path = sb.state_root / boot.TRIAL_AUTHORIZATION_RECORD
+    _write_json(grant_path, {
+        "schema": boot.TRIAL_AUTHORIZATION_SCHEMA,
+        "manifest_sha256": manifest_eio,
+        "predecessor_pyz_sha256": accepted.pyz_sha256,
+        "expires_at_unix": expiry_eio,
+    })
+    auth_eio_sha = hashlib.sha256(grant_path.read_bytes()).hexdigest()
+
     # Single dir_fsync EIO compensated in-lock -> remaining_attempts=0, next launch selects accepted.
     real_sync = os.fsync
     faults = 0
@@ -778,9 +804,9 @@ def test_fix01_arm_prepared_trial_shares_same_core_for_ttl_and_eio(tmp_path):
                 sb.releases,
                 accepted,
                 target,
-                authorization_sha256=_sha("auth-arm-eio"),
-                manifest_sha256=_sha("manifest-arm-eio"),
-                expires_at_unix=int(time.time()) + 3600,
+                authorization_sha256=auth_eio_sha,
+                manifest_sha256=manifest_eio,
+                expires_at_unix=expiry_eio,
                 ttl_seconds=60,
             )
 
@@ -1276,3 +1302,395 @@ def test_prod_fix06_preflight_openssl_outside_state_lock_and_concurrent_recovery
     assert armed["status"] == "TRIAL_ARMED"
     assert (offer.state / boot.TRIAL_AUTHORIZATION_RECORD).is_file()
 
+
+# ---------------------------------------------------------------------------
+# R2-01 ~ R2-04: Round 2 Targeted Remediation Regression Suite
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("timeout_stage", ["start_socket", "restart_ipc", "show_mainpid"])
+def test_r2_01_systemctl_timeouts_revoke_and_delegate_recovery(tmp_path, timeout_stage):
+    """R2-01: Control systemctl TimeoutExpired is converted to BootstrapError, revokes Step 1, and delegates recovery."""
+    sb = _init_sandbox(tmp_path)
+    _issue_review_ticket(sb)
+    delegated: list[str] = []
+
+    def timeout_runner(cmd: list[str], secs: float) -> subprocess.CompletedProcess[str]:
+        if timeout_stage == "start_socket" and cmd[1:3] == ["start", boot.IPC_SOCKET_UNIT]:
+            raise subprocess.TimeoutExpired(cmd, secs)
+        if timeout_stage == "restart_ipc" and cmd[1:3] == ["restart", boot.IPC_SERVICE]:
+            raise subprocess.TimeoutExpired(cmd, secs)
+        if timeout_stage == "show_mainpid" and cmd[1:4] == ["show", "-p", "MainPID"]:
+            raise subprocess.TimeoutExpired(cmd, secs)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    runtime = boot.HostRuntime(query_runner=timeout_runner, verify_ipc_timeout_s=0.1)
+
+    def fake_delegate() -> None:
+        assert not boot.is_state_dir_lock_held()
+        snap = boot.readonly_inspect_state(sb.state_root)
+        # Step 1 MUST have revoked ticket in-place before delegating to independent recovery.service!
+        assert snap["trial"] is not None
+        assert snap["trial"]["remaining_attempts"] == 0
+        delegated.append(runtime.recovery_unit)
+
+    with (
+        patch.object(boot, "_current_process_cgroup", return_value=f"0::/{boot.ACTIVATE_SERVICE}"),
+        patch.object(runtime, "verify_slot", return_value={}),
+        patch.object(runtime, "trigger_recovery_unit", side_effect=fake_delegate),
+    ):
+        res = boot.activate_trial(sb.state_root, sb.releases, runtime, expected_unit=boot.ACTIVATE_SERVICE)
+
+    assert delegated == [boot.RECOVERY_SERVICE]
+    assert res["delegated_recovery"] is True
+    assert boot.readonly_inspect_state(sb.state_root)["trial"]["remaining_attempts"] == 0
+    # Next IPC selection MUST choose accepted (never candidate).
+    nxt = boot.select_updater_with_context(sb.state_root, sb.releases, ipc=True)
+    assert nxt["role"] == "accepted"
+
+    # Also verify trigger_recovery_unit, delegate_controlled_unit, and query_systemd_switch_state timeouts.
+    def always_timeout(cmd: list[str], secs: float) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(cmd, secs)
+
+    with pytest.raises(boot.BootstrapError, match="updater_runtime_command_timeout"):
+        boot.HostRuntime(query_runner=always_timeout).trigger_recovery_unit()
+    with patch.object(os, "geteuid", return_value=0), pytest.raises(
+        boot.BootstrapError, match="updater_runtime_command_timeout",
+    ):
+        boot.delegate_controlled_unit(boot.ACTIVATE_SERVICE, query_runner=always_timeout)
+    # Preserve existing query_systemd_switch_state timeout error code!
+    with pytest.raises(boot.BootstrapError, match="updater_systemd_query_timeout"):
+        boot.query_systemd_switch_state(query_runner=always_timeout)
+
+
+@pytest.mark.parametrize("late_kind", ["pending_job", "transitional_state", "query_timeout"])
+def test_r2_01_late_systemd_job_prevents_recovery_from_skipping_restart(tmp_path, late_kind):
+    """R2-01: When ipc_unit has a late/pending systemd job or transitional state, Step 2 MUST NOT skip restart."""
+    sb = _init_sandbox(tmp_path)
+    _issue_review_ticket(sb)
+    events: list[str] = []
+
+    def query_runner(cmd: list[str], secs: float) -> subprocess.CompletedProcess[str]:
+        if "list-jobs" in cmd:
+            if late_kind == "query_timeout":
+                raise subprocess.TimeoutExpired(cmd, secs)
+            if late_kind == "pending_job":
+                return subprocess.CompletedProcess(cmd, 0, f"8812 {boot.IPC_SERVICE} restart running\n", "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if "show" in cmd:
+            if late_kind == "transitional_state":
+                return subprocess.CompletedProcess(
+                    cmd, 0, "ActiveState=deactivating\nSubState=stop-sigterm\nMainPID=1234\n", "",
+                )
+            return subprocess.CompletedProcess(
+                cmd, 0, "ActiveState=active\nSubState=running\nMainPID=1234\n", "",
+            )
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    class RecoveryRuntime(boot.HostRuntime):
+        def is_ipc_already_healthy(self, path: Path):
+            events.append("is_ipc_already_healthy_called")
+            return path  # Would have wrongly skipped restart if late-job check were absent!
+
+        def restart_ipc(self) -> None:
+            assert not boot.is_state_dir_lock_held()
+            events.append("controlled_restart_ipc")
+
+        def verify_slot(self, path: Path) -> dict:
+            return {}
+
+        def verify_ipc(self, path: Path):
+            return path
+
+        def require_same_process(self, path: Path, identity) -> None:
+            assert path == identity
+
+    runtime = RecoveryRuntime(query_runner=query_runner)
+    with patch.object(boot, "_current_process_cgroup", return_value=f"0::/{boot.RECOVERY_SERVICE}"):
+        out = boot.resume_recovery(
+            sb.state_root, sb.releases, runtime, force=True, expected_unit=boot.RECOVERY_SERVICE,
+        )
+
+    assert out["phase"] == "ROLLED_BACK"
+    assert out["logical_state"] == boot.STATE_NORMAL
+    assert events == ["controlled_restart_ipc"]
+    assert boot.readonly_inspect_state(sb.state_root)["trial"] is None
+
+
+@pytest.mark.parametrize("case", ["unlinked", "rebound_same_path"])
+def test_r2_02_unlinked_or_rebound_listening_socket_rejected_without_consuming(tmp_path, capsys, case):
+    """R2-02: Unlinked or unlink+rebound socket path on fd/3 is rejected BEFORE consuming ticket."""
+    sb = _init_sandbox(tmp_path)
+    _issue_review_ticket(sb)
+    sock_path = tmp_path / "ipc-r202.sock"
+    replacement: socket.socket | None = None
+
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as orig_sock:
+        orig_sock.bind(str(sock_path))
+        orig_sock.listen(4)
+        sock_path.unlink()
+        if case == "rebound_same_path":
+            replacement = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            replacement.bind(str(sock_path))
+            replacement.listen(4)
+        saved_fd3: int | None = None
+        try:
+            try:
+                saved_fd3 = os.dup(3)
+            except OSError:
+                saved_fd3 = None
+            os.dup2(orig_sock.fileno(), 3)
+            env = {"LISTEN_PID": str(os.getpid()), "LISTEN_FDS": "1"}
+            with (
+                patch.dict(os.environ, env, clear=True),
+                patch.object(boot, "_current_process_cgroup", return_value=f"0::/{boot.IPC_SERVICE}"),
+                patch.object(os, "execve") as mock_execve,
+            ):
+                rc = boot.main(
+                    ["--serve-ipc"],
+                    state_root=sb.state_root,
+                    releases=sb.releases,
+                    ipc_socket=sock_path,
+                )
+        finally:
+            if saved_fd3 is not None:
+                os.dup2(saved_fd3, 3)
+                os.close(saved_fd3)
+            elif orig_sock.fileno() != 3:
+                try:
+                    os.close(3)
+                except OSError:
+                    pass
+            if replacement is not None:
+                replacement.close()
+
+    assert rc == 1
+    assert capsys.readouterr().err.strip() == "updater_ipc_listener_mismatch"
+    assert not mock_execve.called
+    assert boot.readonly_inspect_state(sb.state_root)["trial"]["remaining_attempts"] == 1
+
+
+def test_r2_03_prepared_authorization_never_auto_rebuilt_and_rejects_auto_generated(offer, enrolled_host):
+    """R2-03: Formal arm_local_updater_trial/arm_prepared_trial never auto-rebuild missing grants or accept auto_generated."""
+    host, releases, _ = enrolled_host
+    grant = offer.state / boot.TRIAL_AUTHORIZATION_RECORD
+    orig_ensure = boot._ensure_trial_authorization_binding_locked
+
+    def disappear_under_lock(*args, **kwargs):
+        assert boot.is_state_dir_lock_held()
+        grant.unlink()
+        return orig_ensure(*args, **kwargs)
+
+    with (
+        patch.object(boot, "_ensure_trial_authorization_binding_locked", disappear_under_lock),
+        pytest.raises(UpdaterV2Error, match="updater_trial_authorization_missing"),
+    ):
+        update.arm_local_updater_trial(
+            offer.package,
+            state_root=offer.state,
+            releases=releases,
+            host_root=host,
+            check_systemd=True,
+            query_runner=_review_query("normal"),
+        )
+
+    assert not grant.exists()
+    assert boot.readonly_inspect_state(offer.state)["trial"] is None
+    assert json.loads((offer.state / boot.INSTALLED_RECORD).read_bytes())["highest_accepted_version"] == "0.1.0"
+
+    # Also verify formal arm_prepared_trial rejects an auto_generated=True file without deleting it!
+    manifest_sha = hashlib.sha256((offer.package / update.RELEASE_MANIFEST).read_bytes()).hexdigest()
+    auto_doc = {
+        "schema": boot.TRIAL_AUTHORIZATION_SCHEMA,
+        "manifest_sha256": manifest_sha,
+        "predecessor_pyz_sha256": offer.installed_record["updater_pyz_sha256"],
+        "expires_at_unix": int(time.time()) + 3600,
+        "auto_generated": True,
+    }
+    _write_json(grant, auto_doc)
+    auto_sha = hashlib.sha256(grant.read_bytes()).hexdigest()
+    accepted = boot.Slot("0.1.0", offer.installed_record["updater_pyz_sha256"])
+    cand_dir = releases / "0.2.0"
+    cand_dir.mkdir(parents=True, exist_ok=True)
+    cand_path = cand_dir / "ha-recovery.pyz"
+    cand_path.write_bytes(offer.members["ha-recovery.pyz"])
+    cand_path.chmod(0o644)
+    target = boot.Slot("0.2.0", offer.document["updater_pyz_sha256"])
+
+    with pytest.raises(boot.BootstrapError, match="updater_trial_authorization_invalid"):
+        boot.arm_prepared_trial(
+            offer.state,
+            releases,
+            accepted,
+            target,
+            authorization_sha256=auto_sha,
+            manifest_sha256=manifest_sha,
+            expires_at_unix=int(time.time()) + 3600,
+        )
+    assert grant.is_file()
+    assert json.loads((offer.state / boot.INSTALLED_RECORD).read_bytes())["highest_accepted_version"] == "0.1.0"
+
+
+def test_r2_03_programmatic_orphan_cleanup_on_abort_sigkill_and_external_preservation(tmp_path):
+    """R2-03: Programmatic issuance cleans up unreferenced auto-grants on abort/SIGKILL, never deletes external grants."""
+    # Case 1: Ordinary exception after watermark raise & before ACTIVATION_RECORD replace -> cleans up grant, keeps watermark!
+    sb1 = _init_sandbox(tmp_path / "abort")
+    orig_write = boot._write_record_staged
+
+    def abort_before_ticket(root, directory, name, doc):
+        if name == boot.ACTIVATION_RECORD:
+            raise InterruptedError("simulated abort before publishing ticket")
+        orig_write(root, directory, name, doc)
+
+    with patch.object(boot, "_write_record_staged", abort_before_ticket), pytest.raises(InterruptedError):
+        boot.issue_trial(
+            sb1.state_root, sb1.releases, host_root=sb1.host_root,
+            transaction_id="tx-r203-110", candidate_version="1.1.0",
+            candidate_expected_sha256=sb1.slots["1.1.0"][1],
+            manifest_sha256=_sha("m110"), authorization_sha256=_sha("a110"),
+        )
+    assert boot.readonly_inspect_state(sb1.state_root)["trial"] is None
+    assert not (sb1.state_root / boot.TRIAL_AUTHORIZATION_RECORD).exists()
+    assert json.loads((sb1.state_root / boot.INSTALLED_RECORD).read_bytes())["highest_accepted_version"] == "1.1.0"
+
+    # Retrying with 1.2.0 succeeds cleanly!
+    issued = boot.issue_trial(
+        sb1.state_root, sb1.releases, host_root=sb1.host_root,
+        transaction_id="tx-r203-120", candidate_version="1.2.0",
+        candidate_expected_sha256=sb1.slots["1.2.0"][1],
+        manifest_sha256=_sha("m120"), authorization_sha256=_sha("a120"),
+    )
+    assert issued["trial"]["remaining_attempts"] == 1
+    assert boot.select_updater_with_context(sb1.state_root, sb1.releases, ipc=True)["role"] == "candidate"
+
+    # Case 2: Simulated SIGKILL leaving orphan auto_generated=True file on disk with trial=None -> safely replaced on retry!
+    sb2 = _init_sandbox(tmp_path / "sigkill")
+    orphan_grant = sb2.state_root / boot.TRIAL_AUTHORIZATION_RECORD
+    _write_json(orphan_grant, {
+        "schema": boot.TRIAL_AUTHORIZATION_SCHEMA,
+        "manifest_sha256": _sha("m-old-sigkill"),
+        "predecessor_pyz_sha256": sb2.slots["1.0.0"][1],
+        "expires_at_unix": int(time.time()) + 3600,
+        "auto_generated": True,
+    })
+    _write_json(sb2.state_root / boot.INSTALLED_RECORD, {
+        "schema": boot.INSTALLED_SCHEMA,
+        "updater_version": "1.0.0",
+        "updater_pyz_sha256": sb2.slots["1.0.0"][1],
+        "highest_accepted_version": "1.1.0",
+    })
+    retried = boot.issue_trial(
+        sb2.state_root, sb2.releases, host_root=sb2.host_root,
+        transaction_id="tx-r203-sigkill-120", candidate_version="1.2.0",
+        candidate_expected_sha256=sb2.slots["1.2.0"][1],
+        manifest_sha256=_sha("m120-sk"), authorization_sha256=_sha("a120-sk"),
+    )
+    assert retried["trial"]["remaining_attempts"] == 1
+    assert json.loads((sb2.state_root / boot.INSTALLED_RECORD).read_bytes())["highest_accepted_version"] == "1.2.0"
+
+    # Case 3: Unmarked external 4-field pre-staged file that mismatches -> MUST reject and NEVER delete!
+    sb3 = _init_sandbox(tmp_path / "external")
+    ext_grant = sb3.state_root / boot.TRIAL_AUTHORIZATION_RECORD
+    _write_json(ext_grant, {
+        "schema": boot.TRIAL_AUTHORIZATION_SCHEMA,
+        "manifest_sha256": _sha("m-external-other"),
+        "predecessor_pyz_sha256": sb3.slots["1.0.0"][1],
+        "expires_at_unix": int(time.time()) + 3600,
+    })
+    ext_bytes = ext_grant.read_bytes()
+    with pytest.raises(boot.BootstrapError, match="updater_trial_authorization_mismatch"):
+        boot.issue_trial(
+            sb3.state_root, sb3.releases, host_root=sb3.host_root,
+            transaction_id="tx-r203-ext", candidate_version="1.1.0",
+            candidate_expected_sha256=sb3.slots["1.1.0"][1],
+            manifest_sha256=_sha("m-different"), authorization_sha256=_sha("a-different"),
+        )
+    assert ext_grant.read_bytes() == ext_bytes
+
+
+def test_r2_04_final_clock_adjacent_to_execve_blocks_expiry_during_env_copy(tmp_path, capsys):
+    """R2-04: Clock expiring during os.environ.copy() is caught immediately before os.execve(); attempts stay 0."""
+    sb = _init_sandbox(tmp_path)
+    _issue_review_ticket(sb, now_monotonic=100, ttl_seconds=2)
+    tick = [101.99]
+    orig_copy = os.environ.copy
+
+    def slow_copy():
+        env = orig_copy()
+        tick[0] = 102.01
+        return env
+
+    with (
+        patch.object(boot, "_verify_formal_ipc_launch_context", return_value=None),
+        patch.object(boot.time, "monotonic", side_effect=lambda: tick[0]),
+        patch.object(os.environ, "copy", side_effect=slow_copy),
+        patch.object(os, "execve") as mock_execve,
+    ):
+        rc = boot.main(["--serve-ipc"], state_root=sb.state_root, releases=sb.releases)
+
+    assert rc == 1
+    assert capsys.readouterr().err.strip() == "updater_trial_expired"
+    assert not mock_execve.called
+    assert boot.readonly_inspect_state(sb.state_root)["trial"]["remaining_attempts"] == 0
+
+
+@pytest.mark.parametrize("wd_enabled", [False, True])
+def test_r2_04_candidate_ipc_expired_at_entry_never_emits_ready_or_watchdog(tmp_path, monkeypatch, wd_enabled):
+    """R2-04: Candidate IPC already expired at entry exits 75 BEFORE READY=1, WATCHDOG=1, or any dispatch."""
+    sb = _init_sandbox(tmp_path)
+    boot.issue_trial(
+        sb.state_root,
+        sb.releases,
+        transaction_id="tx-r204-entry",
+        candidate_version="1.1.0",
+        candidate_expected_sha256=sb.slots["1.1.0"][1],
+        manifest_sha256=_sha("m-r204-entry"),
+        authorization_sha256=_sha("a-r204-entry"),
+        ttl_seconds=60,
+        host_root=sb.host_root,
+    )
+    boot.select_updater_with_context(sb.state_root, sb.releases, ipc=True)
+
+    if wd_enabled:
+        monkeypatch.setenv("WATCHDOG_USEC", "200000")
+        monkeypatch.setenv("WATCHDOG_PID", str(os.getpid()))
+    else:
+        monkeypatch.delenv("WATCHDOG_USEC", raising=False)
+        monkeypatch.delenv("WATCHDOG_PID", raising=False)
+
+    notify_events: list[str] = []
+    dispatched: list[bytes] = []
+    orig_handle = ha_ipc.HaUsbIpcDispatcher.handle
+
+    def track_handle(self, payload: bytes) -> bytes:
+        dispatched.append(payload)
+        return orig_handle(self, payload)
+
+    sock_path = tmp_path / "ipc-expired.sock"
+    dispatcher = ha_ipc.HaUsbIpcDispatcher(
+        ha_ipc.HaUsbIpcExecutor(store=HaUsbStateStore(sb.state_root), admission_resolver=None)
+    )
+    server = ha_ipc.UnixSocketHaOtaServer(
+        dispatcher=dispatcher,
+        path=sock_path,
+        expected_peer_uid=os.geteuid(),
+        state_root=sb.state_root,
+        trial_tx_id="tx-r204-entry",
+        trial_deadline_monotonic=time.monotonic() - 1.0,
+        self_slot_sha256=sb.slots["1.1.0"][1],
+        notify_fn=lambda msg: notify_events.append(msg) or True,
+    )
+    with patch.object(ha_ipc.HaUsbIpcDispatcher, "handle", track_handle):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(str(sock_path))
+            listener.listen(4)
+            exit_code = server.serve_activated(listener)
+
+    ready_count = sum(1 for ev in notify_events if ev == "READY=1")
+    watchdog_count = sum(1 for ev in notify_events if ev == "WATCHDOG=1")
+    remaining = boot.readonly_inspect_state(sb.state_root)["trial"]["remaining_attempts"]
+
+    assert ready_count == 0
+    assert watchdog_count == 0
+    assert len(dispatched) == 0
+    assert exit_code == ha_ipc.TRIAL_TIMEOUT_EXIT_CODE == 75
+    assert remaining == 0

@@ -79,6 +79,7 @@ RELEASES_ROOT = WORK_ROOT / "releases"
 IPC_SOCKET_PATH = WORK_ROOT / "ha-ota.sock"
 LAUNCH_LOG = WORK_ROOT / "launches.jsonl"
 AUDIT_LOG = WORK_ROOT / "lock-audit.jsonl"
+RECOVERY_LOG = WORK_ROOT / "recovery-runs.jsonl"
 FAULT_CFG = WORK_ROOT / "fault-cfg.json"
 
 
@@ -217,6 +218,8 @@ def _run_ipc() -> int:
 
     store = HaUsbStateStore(STATE_ROOT)
     executor = ha_ipc.HaUsbIpcExecutor(store=store, admission_resolver=_DummyResolver())
+    if (STATE_ROOT / f".bad-ipc-status-{{VERSION}}").exists():
+        executor.status = lambda **_kw: {{"phase": "ERROR", "progress_percent": None, "error_code": None}}
     dispatcher = ha_ipc.HaUsbIpcDispatcher(executor)
     trial_tx_id, trial_deadline, slot_sha = ha_ipc._trial_deadline_from_env()
     notify_fn = (lambda _m: False) if LEGACY_NO_NOTIFY else ha_ipc._sd_notify
@@ -322,10 +325,10 @@ def _render_official_unit(
         else:
             rendered = rendered.replace("TimeoutStartSec=30s", "TimeoutStartSec=10s")
     elif template_name == "n3w-t1-updater-activate.service":
-        rendered = rendered.replace("TimeoutStartSec=90s", "TimeoutStartSec=15s")
+        rendered = rendered.replace("TimeoutStartSec=90s", "TimeoutStartSec=30s")
         rendered = rendered.replace("TimeoutStopSec=15s", "TimeoutStopSec=3s")
     elif template_name == "n3w-t1-updater-recovery.service":
-        rendered = rendered.replace("TimeoutStartSec=90s", "TimeoutStartSec=15s")
+        rendered = rendered.replace("TimeoutStartSec=90s", "TimeoutStartSec=20s")
         rendered = rendered.replace("TimeoutStopSec=15s", "TimeoutStopSec=3s")
     elif template_name == "n3w-t1-updater-recovery.timer":
         rendered = rendered.replace("OnBootSec=30s", "OnActiveSec=1s")
@@ -388,7 +391,8 @@ def _reset_state(slots: dict[str, tuple[Path, str]], version: str = "1.0.0") -> 
     if (STATE_ROOT / "history").exists():
         shutil.rmtree(STATE_ROOT / "history")
     LAUNCH_LOG.write_text("", encoding="utf-8")
-    AUDIT_LOG.write_text("", encoding="utf-8")
+    RECOVERY_LOG.write_text("", encoding="utf-8")
+    # R2-05: Keep AUDIT_LOG cumulative across ALL scenarios (never truncate in _reset_state).
 
     _, sha = slots[version]
     slot = boot.Slot(version, sha)
@@ -464,10 +468,24 @@ def _cleanup_all() -> dict[str, Any]:
 # Official product CLI entry & isolated fault-simulation helper
 # ---------------------------------------------------------------------------
 
+def _file_sha_or_none(path: Path) -> str | None:
+    return _sha_file(path) if path.is_file() else None
+
+
+def _count_launches() -> int:
+    if not LAUNCH_LOG.is_file():
+        return 0
+    return sum(1 for line in LAUNCH_LOG.read_text(encoding="utf-8").splitlines() if line.strip())
+
+
 def _run_official_entry(cli_args: list[str]) -> int:
     """Invoke REAL product boot.main() directly with ZERO bypass flags or shortcuts."""
     boot.set_lock_audit_hook(_audit_to_file)
-    return boot.main(
+    is_recovery_unit = cli_args == [boot.RESUME_COMMAND] and boot._current_process_cgroup().endswith(f"/{RECOVERY_SERVICE_UNIT}")
+    act_before = _file_sha_or_none(STATE_ROOT / boot.ACTIVATION_RECORD) if is_recovery_unit else None
+    inst_before = _file_sha_or_none(STATE_ROOT / boot.INSTALLED_RECORD) if is_recovery_unit else None
+    launches_before = _count_launches() if is_recovery_unit else 0
+    rc = boot.main(
         cli_args,
         state_root=STATE_ROOT,
         releases=RELEASES_ROOT,
@@ -478,6 +496,23 @@ def _run_official_entry(cli_args: list[str]) -> int:
         ipc_socket=IPC_SOCKET_PATH,
         manager_uid=0,
     )
+    if is_recovery_unit and WORK_ROOT.exists():
+        entry = {
+            "pid": os.getpid(),
+            "rc": rc,
+            "act_sha_before": act_before,
+            "act_sha_after": _file_sha_or_none(STATE_ROOT / boot.ACTIVATION_RECORD),
+            "inst_sha_before": inst_before,
+            "inst_sha_after": _file_sha_or_none(STATE_ROOT / boot.INSTALLED_RECORD),
+            "ipc_restarts": max(0, _count_launches() - launches_before),
+            "ts": round(time.time(), 4),
+        }
+        fd = os.open(RECOVERY_LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+        try:
+            os.write(fd, (json.dumps(entry, sort_keys=True) + "\n").encode("utf-8"))
+        finally:
+            os.close(fd)
+    return rc
 
 
 def _run_fault_helper() -> int:
@@ -507,6 +542,8 @@ def run_all_scenarios() -> dict[str, Any]:
     STATE_ROOT.mkdir(parents=True, mode=0o700, exist_ok=True)
     MAINT_ROOT.mkdir(parents=True, mode=0o700, exist_ok=True)
     RELEASES_ROOT.mkdir(parents=True, mode=0o755, exist_ok=True)
+    AUDIT_LOG.write_text("", encoding="utf-8")
+    boot.set_lock_audit_hook(_audit_to_file)
 
     slots = {
         "1.0.0": _make_product_slot_pyz("1.0.0"),
@@ -733,18 +770,30 @@ def run_all_scenarios() -> dict[str, Any]:
     ):
         _reset_state(slots, "1.0.0")
         real_sync = os.fsync
-        faults = 0
+        faults: list[str] = []
 
-        def _make_eio(max_faults: int):
+        def _make_single_dir_eio():
             def _sync(fd: int) -> None:
-                nonlocal faults
                 if (
-                    faults < max_faults
+                    not faults
                     and stat.S_ISDIR(os.fstat(fd).st_mode)
                     and json.loads((STATE_ROOT / boot.ACTIVATION_RECORD).read_bytes()).get("trial") is not None
                 ):
-                    faults += 1
+                    faults.append("dir")
                     raise OSError(errno.EIO, "injected dir_fsync EIO")
+                real_sync(fd)
+            return _sync
+
+        def _make_dir_then_file_eio():
+            def _sync(fd: int) -> None:
+                if json.loads((STATE_ROOT / boot.ACTIVATION_RECORD).read_bytes()).get("trial") is not None:
+                    mode = os.fstat(fd).st_mode
+                    if not faults and stat.S_ISDIR(mode):
+                        faults.append("dir")
+                        raise OSError(errno.EIO, "injected primary dir_fsync EIO")
+                    if faults == ["dir"] and stat.S_ISREG(mode):
+                        faults.append("file")
+                        raise OSError(errno.EIO, "injected compensating revoke file_fsync EIO")
                 real_sync(fd)
             return _sync
 
@@ -779,7 +828,7 @@ def run_all_scenarios() -> dict[str, Any]:
             opts.update(query_runner=_q(case), allow_self_activate_unit=True)
         if case.endswith("_ttl301"):
             opts["ttl_seconds"] = 301
-        sync_patch = _make_eio(2) if case == "a2_dual_fault" else (_make_eio(1) if case.endswith("_eio") else real_sync)
+        sync_patch = _make_dir_then_file_eio() if case == "a2_dual_fault" else (_make_single_dir_eio() if case.endswith("_eio") else real_sync)
         outcome = "issued"
         restart_forbidden = False
         with patch.object(os, "fsync", sync_patch):
@@ -799,15 +848,20 @@ def run_all_scenarios() -> dict[str, Any]:
         snap = boot.readonly_inspect_state(STATE_ROOT)
         rem = snap["trial"]["remaining_attempts"] if snap["trial"] else None
         if case == "a2_dual_fault":
-            ok = (outcome == "updater_persist_uncertain_dir_fsync_and_revoke_failed" and restart_forbidden and faults == 2)
+            ok = (
+                outcome == "updater_persist_uncertain_dir_fsync_and_revoke_failed"
+                and restart_forbidden
+                and faults == ["dir", "file"]
+                and rem == 1
+            )
         elif case.endswith("_eio"):
             nxt = boot.select_updater_with_context(STATE_ROOT, RELEASES_ROOT, ipc=True)
-            ok = (faults == 1 and outcome == "updater_persist_failed_dir_fsync" and rem == 0 and nxt["role"] == "accepted")
+            ok = (faults == ["dir"] and outcome == "updater_persist_failed_dir_fsync" and rem == 0 and nxt["role"] == "accepted")
         elif case == "normal":
             ok = (outcome == "issued" and rem == 1)
         else:
             ok = (outcome != "issued" and snap["trial"] is None)
-        review_rows.append({"case": case, "outcome": outcome, "remaining": rem, "ok": ok})
+        review_rows.append({"case": case, "outcome": outcome, "remaining": rem, "faults": faults, "ok": ok})
     results["PROD-SYS-06"] = {
         "ok": all(r["ok"] for r in review_rows),
         "cases": review_rows,
@@ -1035,21 +1089,30 @@ def run_all_scenarios() -> dict[str, Any]:
             "stderr": direct.stderr.strip(),
             "ok": direct.returncode == 1 and direct.stderr.strip() == "updater_controller_unit_mismatch",
         })
-        # Foreign transient systemd service unit.
+        # Foreign transient systemd service unit (capture exact error code via --pipe + journalctl fallback).
         _sys("reset-failed", FOREIGN_SERVICE_UNIT)
         foreign = subprocess.run(
             [
-                "/usr/bin/systemd-run", "--wait", "--collect", "--quiet",
+                "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet",
                 f"--unit={FOREIGN_SERVICE_UNIT}",
                 sys.executable, "-I", str(runner_path), "--official-entry", "--", cli_cmd,
             ],
             capture_output=True, text=True, timeout=15.0, check=False,
         )
+        foreign_err = foreign.stderr.strip()
+        if "updater_controller_unit_mismatch" not in foreign_err:
+            j_for = subprocess.run(
+                ["journalctl", "-u", FOREIGN_SERVICE_UNIT, "-n", "10", "--no-pager"],
+                capture_output=True, text=True, check=False,
+            )
+            if "updater_controller_unit_mismatch" in j_for.stdout:
+                foreign_err = "updater_controller_unit_mismatch"
         neg11_rows.append({
             "via": "foreign_systemd_unit",
             "cmd": cli_cmd,
             "rc": foreign.returncode,
-            "ok": foreign.returncode != 0,
+            "stderr": foreign_err,
+            "ok": foreign.returncode != 0 and "updater_controller_unit_mismatch" in foreign_err,
         })
     after_act11 = (STATE_ROOT / boot.ACTIVATION_RECORD).read_bytes()
     after_pid11 = _wait_active(IPC_SERVICE_UNIT).get("MainPID")
@@ -1103,12 +1166,16 @@ def run_all_scenarios() -> dict[str, Any]:
         "candidate_launches": len(cand_launches12),
     }
 
-    # PROD-SYS-13 (NEW): Activation failure inside real activate.service revokes Step 1 & delegates Steps 2-4 to independent recovery.service!
+    # PROD-SYS-13 (R2-05 enhanced): Real activation failure (candidate 1.1.0 runs with bad IPC status) ->
+    # activate.service revokes Step 1 & actively delegates to recovery.service (run #1, 1 IPC restart back to 1.0.0),
+    # then activate.service exits 1 -> systemd OnFailure=recovery.service triggers run #2 (0 extra IPC restarts,
+    # identical terminal state file SHA-256).
     _reset_state(slots, "1.0.0")
-    (STATE_ROOT / ".fail-verify-1.1.0").write_text("1", encoding="utf-8")
+    tx13_id = "tx-prodsys13-deleg"
+    (STATE_ROOT / ".bad-ipc-status-1.1.0").write_text("1", encoding="utf-8")
     boot.issue_trial_systemd_guarded(
         STATE_ROOT, RELEASES_ROOT,
-        transaction_id="tx-prodsys13-deleg",
+        transaction_id=tx13_id,
         candidate_version="1.1.0",
         candidate_expected_sha256=slots["1.1.0"][1],
         manifest_sha256=_sha("m13"),
@@ -1118,17 +1185,39 @@ def run_all_scenarios() -> dict[str, Any]:
         recovery_unit=RECOVERY_SERVICE_UNIT,
         activate_unit=ACTIVATE_SERVICE_UNIT,
     )
-    act13_res = _sys("start", ACTIVATE_SERVICE_UNIT)
-    # Wait briefly if OnFailure also fires idempotently.
-    time.sleep(0.3)
+    act13_res = _sys("start", ACTIVATE_SERVICE_UNIT, timeout=30.0)
+    # Wait for OnFailure=recovery.service to complete its 2nd (idempotent) execution!
+    rec_wait_deadline = time.monotonic() + 6.0
+    rec_runs13: list[dict[str, Any]] = []
+    while time.monotonic() < rec_wait_deadline:
+        rec_runs13 = [json.loads(l) for l in RECOVERY_LOG.read_text(encoding="utf-8").splitlines() if l.strip()]
+        rec_state = _show_props(RECOVERY_SERVICE_UNIT, "ActiveState", "Result", "ExecMainStatus")
+        if len(rec_runs13) >= 2 and rec_state.get("ActiveState") == "inactive":
+            break
+        time.sleep(0.1)
     snap13 = boot.readonly_inspect_state(STATE_ROOT)
     installed13 = json.loads((STATE_ROOT / boot.INSTALLED_RECORD).read_bytes())
     ipc13 = _wait_active(IPC_SERVICE_UNIT)
     status13 = _ipc_request(IPC_SOCKET_PATH, {"schema": ha_ipc.REQUEST_SCHEMA, "operation": "status"})
     rec13_props = _show_props(RECOVERY_SERVICE_UNIT, "Result", "ExecMainStatus")
     grant_cleaned13 = not (STATE_ROOT / boot.TRIAL_AUTHORIZATION_RECORD).exists()
-    audit_final = [json.loads(line) for line in AUDIT_LOG.read_text().splitlines() if line.strip()]
-    inside_lock_final = [e for e in audit_final if e["event"] == "exec_systemctl" and e["state_dir_lock_held"]]
+    total_recovery_restarts13 = sum(int(r.get("ipc_restarts", 0)) for r in rec_runs13)
+    idempotent_sha_ok = (
+        len(rec_runs13) >= 2
+        and rec_runs13[0]["act_sha_after"] is not None
+        and rec_runs13[0]["act_sha_after"] == rec_runs13[1]["act_sha_before"] == rec_runs13[1]["act_sha_after"]
+        and rec_runs13[0]["inst_sha_after"] is not None
+        and rec_runs13[0]["inst_sha_after"] == rec_runs13[1]["inst_sha_before"] == rec_runs13[1]["inst_sha_after"]
+        and rec_runs13[0]["ipc_restarts"] == 1
+        and rec_runs13[1]["ipc_restarts"] == 0
+    )
+
+    # R2-05: Compute FULL-RUN cumulative systemctl lock audit across ALL 13 scenarios!
+    audit_cumulative = [json.loads(line) for line in AUDIT_LOG.read_text(encoding="utf-8").splitlines() if line.strip()]
+    cumulative_total_sys = [e for e in audit_cumulative if e["event"] == "exec_systemctl"]
+    cumulative_inside_lock_sys = [e for e in cumulative_total_sys if e["state_dir_lock_held"]]
+    cumulative_forbidden_sys = [e for e in audit_cumulative if e["event"] == "forbidden_systemctl_inside_state_dir_lock"]
+
     results["PROD-SYS-13"] = {
         "ok": (
             act13_res.returncode != 0
@@ -1142,16 +1231,23 @@ def run_all_scenarios() -> dict[str, Any]:
             and ipc13.get("ActiveState") == "active"
             and status13.get("accepted") is True
             and grant_cleaned13
-            and len(inside_lock_final) == 0
+            and len(rec_runs13) == 2
+            and total_recovery_restarts13 == 1
+            and idempotent_sha_ok
+            and len(cumulative_inside_lock_sys) == 0
         ),
+        "original_transaction_id": tx13_id,
         "activate_unit_rc": act13_res.returncode,
         "recovery_unit_result": rec13_props,
+        "recovery_executions": len(rec_runs13),
+        "recovery_ipc_restarts": total_recovery_restarts13,
+        "recovery_run_details": rec_runs13,
+        "terminal_state_sha256_idempotent_across_onfailure": idempotent_sha_ok,
         "final_accepted_version": snap13["accepted"]["version"],
         "final_logical_state": snap13["logical_state"],
         "watermark_preserved": installed13["highest_accepted_version"],
         "grant_cleaned": grant_cleaned13,
         "ipc_healthy": status13.get("accepted") is True,
-        "audit_systemctl_calls_inside_state_dir_lock": len(inside_lock_final),
     }
 
     return {
@@ -1161,6 +1257,11 @@ def run_all_scenarios() -> dict[str, Any]:
             "systemd_version": _sys("--version").stdout.splitlines()[0] if _sys("--version").stdout else "unknown",
         },
         "official_entry_used": True,
+        "cumulative_audit": {
+            "total_systemctl_calls": len(cumulative_total_sys),
+            "systemctl_calls_inside_state_dir_lock": len(cumulative_inside_lock_sys),
+            "forbidden_systemctl_events": len(cumulative_forbidden_sys),
+        },
         "product_sha256": {
             "tools/n3w_t1_core_updater_bootstrap.py": _sha_file(TOOLS_DIR / "n3w_t1_core_updater_bootstrap.py"),
             "tools/n3w_t1_core_updater_self_update.py": _sha_file(TOOLS_DIR / "n3w_t1_core_updater_self_update.py"),
@@ -1213,9 +1314,13 @@ def main() -> int:
 
     report["run_error"] = run_error
     report["cleanup"] = cleanup
+    cum = report.get("cumulative_audit", {})
     all_ok = (
         run_error is None
         and report.get("pass_count") == report.get("total_count") == 13
+        and cum.get("systemctl_calls_inside_state_dir_lock") == 0
+        and cum.get("forbidden_systemctl_events") == 0
+        and cum.get("total_systemctl_calls", 0) >= 1
         and cleanup.get("cleanup_ok") is True
     )
     report["overall_pass"] = all_ok
