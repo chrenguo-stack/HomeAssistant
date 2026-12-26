@@ -306,7 +306,7 @@ jobs:
           name: ${{ env.PACKAGE_NAME }}
           path: ${{ runner.temp }}/package/
           if-no-files-found: error
-          retention-days: 30
+          retention-days: ${{ github.event_name == 'pull_request' && 3 || github.event_name == 'push' && 7 || 30 }}
           compression-level: 0
 
       - name: Re-download and verify Manager-only V2 package
@@ -663,7 +663,7 @@ jobs:
           name: ${{ env.PACKAGE_NAME }}
           path: ${{ runner.temp }}/kf144-package/
           if-no-files-found: error
-          retention-days: 30
+          retention-days: ${{ github.event_name == 'pull_request' && 3 || github.event_name == 'push' && 7 || 30 }}
           compression-level: 0
 
       - name: Re-download and close KF-144 package binding

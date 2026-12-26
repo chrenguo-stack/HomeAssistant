@@ -789,7 +789,7 @@ jobs:
             ${{ runner.temp }}/host-baseline.py
             ${{ runner.temp }}/host-baseline.sha256
           if-no-files-found: error
-          retention-days: 30
+          retention-days: ${{ github.event_name == 'pull_request' && 3 || github.event_name == 'push' && 7 || 30 }}
           compression-level: 0
 
       - name: Download uploaded artifact

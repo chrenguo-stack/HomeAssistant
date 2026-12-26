@@ -175,7 +175,7 @@ jobs:
           name: n3w-t1-ha-recovery-install-${{ env.SOURCE_HEAD }}
           path: ${{ runner.temp }}/ha-recovery-install/
           if-no-files-found: error
-          retention-days: 30
+          retention-days: ${{ github.event_name == 'pull_request' && 3 || github.event_name == 'push' && 7 || 30 }}
 
   exact-binding:
     needs: source
