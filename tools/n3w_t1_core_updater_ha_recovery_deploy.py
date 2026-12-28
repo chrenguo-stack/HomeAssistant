@@ -196,10 +196,25 @@ def build(repo: Path, source_head: str, destination: Path) -> str:
         return subprocess.check_output(("git", "show", f"{source_head}:{path}"), cwd=repo)
 
     modules = {f"{name}.py": source(f"tools/{name}.py") for name in MODULES}
-    modules["__main__.py"] = (
-        b"from n3w_t1_core_updater_ha_recovery_deploy import bundle_main\n"
-        b"raise SystemExit(bundle_main())\n"
-    )
+    modules["__main__.py"] = b"""import sys
+
+# Only exact slot probes can skip the factory/install and IPC import graph.
+if sys.argv[1:] == ["--manager-recovery-capability"]:
+    from n3w_t1_core_updater_manager_data import report_recovery_capability
+    raise SystemExit(report_recovery_capability())
+if sys.argv[1:] == ["--manager-target-acceptance-capability"]:
+    from n3w_t1_core_updater_manager_data import report_target_capability
+    raise SystemExit(report_target_capability())
+if len(sys.argv) == 2 and sys.argv[1] in (
+    "--product-status", "--check-broker-start", "--check-broker-cert-lifecycle",
+    "--check-application-start",
+):
+    from n3w_t1_core_updater_ha_recovery_startup import cli
+    raise SystemExit(cli())
+
+from n3w_t1_core_updater_ha_recovery_deploy import bundle_main
+raise SystemExit(bundle_main())
+"""
     unit_source = "infra/n3w-t1/systemd"
     payload = {unit: source(f"{unit_source}/{unit}") for unit in (*PERSISTENT_UNITS, RECOVERY_RETRY_UNIT, IPC_SERVICE_UNIT)}
     payload[GUARD] = source(f"{unit_source}/{SERVICES_UNIT}.d/{GUARD}")

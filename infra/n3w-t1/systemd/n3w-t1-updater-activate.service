@@ -6,7 +6,7 @@ OnFailure=n3w-t1-updater-recovery.service
 
 [Service]
 Type=oneshot
-TimeoutStartSec=90s
+TimeoutStartSec=600s
 TimeoutStopSec=15s
 KillMode=control-group
 ExecStart=/usr/bin/python3 -I /opt/n3w-t1-core-updater/ha-recovery.pyz --activate-updater-trial

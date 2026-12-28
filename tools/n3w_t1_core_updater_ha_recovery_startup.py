@@ -1889,26 +1889,18 @@ def cli(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--release-identity")
     args = parser.parse_args(argv)
     if args.manager_recovery_capability:
-        from n3w_t1_core_updater_manager_data import MANAGER_RECOVERY_GUARD
-        from n3w_t1_core_updater_v2 import MultiComponentCoreUpdater
+        from n3w_t1_core_updater_manager_data import report_recovery_capability
 
-        if callable(MultiComponentCoreUpdater.resume_manager_recovery):
-            print(MANAGER_RECOVERY_GUARD)
-            return 0
-        return 1
+        return report_recovery_capability()
     if args.manager_n3l_capability:
         from n3w_t1_core_updater_manager_data import N3L_CAPABILITY
 
         print(N3L_CAPABILITY)
         return 0
     if args.manager_target_acceptance_capability:
-        from n3w_t1_core_updater_manager_data import MANAGER_TARGET_ACCEPTANCE_CAPABILITY
-        from n3w_t1_core_updater_v2 import MultiComponentCoreUpdater
+        from n3w_t1_core_updater_manager_data import report_target_capability
 
-        if callable(MultiComponentCoreUpdater._advance_manager_target):
-            print(MANAGER_TARGET_ACCEPTANCE_CAPABILITY)
-            return 0
-        return 1
+        return report_target_capability()
     if args.retire_precutover_failure:
         if os.geteuid() != 0:
             parser.error("pre-cutover failure retirement requires root")

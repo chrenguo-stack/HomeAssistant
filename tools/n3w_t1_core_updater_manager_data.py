@@ -495,3 +495,21 @@ def check_manager_start(state_root: Path, tx: dict[str, Any] | None, host) -> bo
     except (OSError, UpdaterV2Error):
         return False
     return False
+
+
+def report_recovery_capability() -> int:
+    from n3w_t1_core_updater_v2 import MultiComponentCoreUpdater
+
+    if callable(MultiComponentCoreUpdater.resume_manager_recovery):
+        print(MANAGER_RECOVERY_GUARD)
+        return 0
+    return 1
+
+
+def report_target_capability() -> int:
+    from n3w_t1_core_updater_v2 import MultiComponentCoreUpdater
+
+    if callable(MultiComponentCoreUpdater._advance_manager_target):
+        print(MANAGER_TARGET_ACCEPTANCE_CAPABILITY)
+        return 0
+    return 1
