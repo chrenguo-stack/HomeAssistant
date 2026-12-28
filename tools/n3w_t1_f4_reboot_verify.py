@@ -838,7 +838,12 @@ def verify() -> dict[str, object]:
         expected_id=manager_id,
         expected_started_at=str(manager_runtime_state["StartedAt"]),
     )
-    homeassistant = module._homeassistant_private_audit(homeassistant_name)
+    if "ota_factory" in release:
+        homeassistant = module._homeassistant_private_audit(
+            homeassistant_name, ota=True, expected_system_id=str(verified["system_id"]),
+        )
+    else:
+        homeassistant = module._homeassistant_private_audit(homeassistant_name)
     if (
         manager_state.get("status") != "PASS"
         or homeassistant.get("entry_id_sha256")
