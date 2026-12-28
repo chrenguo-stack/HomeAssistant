@@ -72,6 +72,7 @@ REQUIRED_ACTIVE_ENABLED_UNITS = (
     SERVICES_UNIT,
     CERT_LIFECYCLE_TIMER,
 )
+PRE_REBOOT_DEFERRED_UNITS = frozenset({PROVISION_UNIT, CERT_LIFECYCLE_TIMER})
 RELEVANT_UNITS = frozenset(
     (*REQUIRED_ACTIVE_ENABLED_UNITS, CERT_LIFECYCLE_UNIT)
 )
@@ -168,9 +169,13 @@ def _validate_manager_data_paths(environment: dict[str, Any]) -> None:
 
 
 class LocalHost:
-    def __init__(self, *, allow_boot_starting: bool = False) -> None:
+    def __init__(
+        self, *, allow_boot_starting: bool = False,
+        allow_pre_reboot_deferred_units: bool = False,
+    ) -> None:
         self._component_guard_fd: int | None = None
         self._allow_boot_starting = allow_boot_starting
+        self._allow_pre_reboot_deferred_units = allow_pre_reboot_deferred_units
 
     def _run(
         self,
@@ -443,6 +448,13 @@ class LocalHost:
                 "enabled": self._systemctl("is-enabled", unit),
             }
         for unit in REQUIRED_ACTIVE_ENABLED_UNITS:
+            # F4 enables these units before their first boot activation.
+            if (
+                self._allow_pre_reboot_deferred_units is True
+                and unit in PRE_REBOOT_DEFERRED_UNITS
+                and units[unit] == {"active": "inactive", "enabled": "enabled"}
+            ):
+                continue
             if units[unit] != {"active": "active", "enabled": "enabled"}:
                 raise UpdaterError(f"unit_health_invalid:{unit}")
         if units[CERT_LIFECYCLE_UNIT]["active"] != "inactive":

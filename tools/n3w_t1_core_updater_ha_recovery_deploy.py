@@ -491,6 +491,39 @@ def check_candidate_activation(
     }
 
 
+def _activation_monitoring_digest(runtime: LocalHaPredecessorRuntime) -> str:
+    from n3w_t1_core_updater_ha_monitoring_evidence import FACTORY_SELF_TEST_DEADLINE_NS
+
+    observer = runtime.acceptance_observer()
+    factory = getattr(runtime, "_allow_pre_reboot_deferred_units", False) is True
+    attempts = 3 if factory else 1
+    window_ns = 12 * 10**9  # Manager request maximum age
+    # Include identity probes and inter-attempt sleeps in the cold-start budget.
+    end = time.monotonic_ns() + attempts * window_ns + (attempts - 1) * 10**9 if factory else None
+    for attempt in range(attempts):
+        if end is None:
+            proof = observer.run_monitoring_self_test()
+        else:
+            if attempt:
+                if time.monotonic_ns() + 10**9 >= end:
+                    break
+                time.sleep(1)
+            now = time.monotonic_ns()
+            if now >= end:
+                break
+            deadline = min(end, now + window_ns)
+            token = FACTORY_SELF_TEST_DEADLINE_NS.set(deadline)
+            try:
+                proof = observer.run_monitoring_self_test()
+            finally:
+                FACTORY_SELF_TEST_DEADLINE_NS.reset(token)
+            if time.monotonic_ns() >= deadline:
+                continue
+        if proof.verdict == "PASS" and isinstance(proof.sha256, str) and SHA256.fullmatch(proof.sha256):
+            return proof.sha256
+    raise UpdaterError("ha_recovery_candidate_monitoring_self_test_failed")
+
+
 def activate_candidate_runtime(
     package: Path, expected: str, *, root: Path = Path("/"),
     runtime: LocalHaPredecessorRuntime | None = None,
@@ -579,9 +612,7 @@ def activate_candidate_runtime(
                 raise UpdaterError("ha_recovery_candidate_runtime_image_drift")
             if runtime.candidate_manager_monitoring_self_test_available() is not True:
                 raise UpdaterError("ha_recovery_candidate_manager_monitoring_self_test_unavailable")
-            proof = runtime.acceptance_observer().run_monitoring_self_test()
-            if proof.verdict != "PASS" or proof.sha256 is None or SHA256.fullmatch(proof.sha256) is None:
-                raise UpdaterError("ha_recovery_candidate_monitoring_self_test_failed")
+            monitoring_digest = _activation_monitoring_digest(runtime)
         except Exception as error:
             try:
                 if candidate_written:
@@ -618,7 +649,7 @@ def activate_candidate_runtime(
         **preflight,
         "source_head": source_head,
         "status": "CANDIDATE_RUNTIME_ACTIVATED",
-        "monitoring_self_test_sha256": proof.sha256,
+        "monitoring_self_test_sha256": monitoring_digest,
         "runtime_images_unchanged": True,
         "installed_version_env_bound": True,
         "broker_mutation": False,
@@ -1040,11 +1071,28 @@ def _sync_factory_roles(image: str, system_id: str) -> None:
         raise UpdaterError("factory_role_sync_failed")
 
 
+def _factory_ready(systemctl):
+    from n3w_t1_core_updater_bootstrap import BootstrapError
+    try:
+        systemctl("start", IPC_SERVICE_UNIT)
+        raw = systemctl("show", "--property=Type,ActiveState,SubState,Result,MainPID", IPC_SERVICE_UNIT)
+        state = dict(row.split("=", 1) for row in raw.splitlines())
+        if (state.get("Type") != "notify" or state.get("ActiveState") != "active"
+                or state.get("SubState") != "running" or state.get("Result") != "success"
+                or int(state.get("MainPID", "0")) <= 1):
+            raise BootstrapError("factory_ipc_not_ready")
+    except subprocess.TimeoutExpired as error:
+        raise BootstrapError("factory_ipc_start_timeout") from error
+    except (subprocess.SubprocessError, OSError, ValueError) as error:
+        raise BootstrapError("factory_ipc_start_failed") from error
+
+
 def install_factory(package, authority, *, root=Path("/"), systemctl=_systemctl, runtime=None,
                     machine=None, render=_render_candidate_compose, sync_roles=_sync_factory_roles):
     import n3w_t1_core_updater_bootstrap as boot
 
-    runtime = runtime or LocalHaPredecessorRuntime()
+    if runtime is None:
+        runtime = LocalHaPredecessorRuntime(allow_pre_reboot_deferred_units=True)
     blank_host = not os.path.lexists(root / boot.STATE_ROOT.relative_to("/") / boot.ACTIVATION_RECORD)
     with boot.registered_maintenance_idle(root, allow_missing_on_blank_host=blank_host), tempfile.TemporaryDirectory(prefix="t1-factory-") as temp:
         work = Path(temp)
@@ -1072,6 +1120,7 @@ def install_factory(package, authority, *, root=Path("/"), systemctl=_systemctl,
             if systemctl("is-enabled", unit) != "enabled":
                 raise UpdaterError("factory_unit_unverified")
         systemctl("start", IPC_SOCKET_UNIT, RECOVERY_TIMER, BOOTSTRAP_ENABLED_UNITS[1])
+        _factory_ready(systemctl)
         boot.HostRuntime._run(
             (sys.executable, "-I", str(root / DESTINATIONS[ARCHIVE]), "--probe-updater-ipc"),
             timeout=5, user=MANAGER_PEER_UID, group=MANAGER_PEER_UID, extra_groups=(),
@@ -1102,13 +1151,156 @@ def install_factory(package, authority, *, root=Path("/"), systemctl=_systemctl,
         return verify()
 
 
+# Generated from the same reviewed codes.txt as the spare receiver.
+_FACTORY_ERROR_CODES = frozenset("""
+factory_accepted_version_differs factory_binding_invalid factory_bootstrap_failed
+factory_business_trust_missing factory_child_docker_failed factory_child_python3_failed
+factory_child_systemctl_failed factory_enrollment_incomplete factory_environment_drift
+factory_install_failed factory_install_requires_root factory_inventory_invalid
+factory_ipc_not_ready factory_ipc_start_failed factory_ipc_start_timeout factory_launcher_invalid
+factory_manager_binding_invalid factory_manager_image_invalid factory_monitoring_config_invalid
+factory_monitoring_failed factory_mount_invalid factory_ota_authorization_invalid
+factory_ota_authorization_replay factory_ota_compose_drift factory_ota_not_ready
+factory_ota_payload_drift factory_ota_policy_invalid factory_ota_readback_failed
+factory_ota_replay factory_ota_stage_invalid factory_public_policy_invalid
+factory_role_sync_failed factory_state_conflict factory_state_path_invalid factory_unit_unverified
+ha_ota_ipc_release_input_unavailable ha_recovery_candidate_activation_rollback_failed
+ha_recovery_candidate_active_compose_image_drift ha_recovery_candidate_active_compose_invalid
+ha_recovery_candidate_active_compose_replace_failed
+ha_recovery_candidate_active_compose_runtime_drift ha_recovery_candidate_active_env_invalid
+ha_recovery_candidate_active_env_replace_failed ha_recovery_candidate_active_ha_config_drift
+ha_recovery_candidate_active_ha_config_missing ha_recovery_candidate_approval_digest_invalid
+ha_recovery_candidate_approval_digest_mismatch ha_recovery_candidate_approval_expired
+ha_recovery_candidate_archive_digest_mismatch ha_recovery_candidate_compose_render_failed
+ha_recovery_candidate_compose_render_invalid
+ha_recovery_candidate_compose_required_variable_missing
+ha_recovery_candidate_compose_template_drift ha_recovery_candidate_download_busy
+ha_recovery_candidate_download_lock_invalid ha_recovery_candidate_export_directory_invalid
+ha_recovery_candidate_ha_config_mount_drift ha_recovery_candidate_ha_config_template_drift
+ha_recovery_candidate_ha_environment_drift ha_recovery_candidate_ha_monitoring_mount_drift
+ha_recovery_candidate_ha_template_drift ha_recovery_candidate_install_incomplete
+ha_recovery_candidate_manager_invalid ha_recovery_candidate_manager_monitoring_probe_failed
+ha_recovery_candidate_manager_monitoring_self_test_required
+ha_recovery_candidate_manager_monitoring_self_test_unavailable
+ha_recovery_candidate_manager_mount_drift ha_recovery_candidate_manager_settings_drift
+ha_recovery_candidate_monitoring_self_test_failed
+ha_recovery_candidate_original_compose_restore_failed
+ha_recovery_candidate_original_env_restore_failed
+ha_recovery_candidate_original_runtime_restore_drift
+ha_recovery_candidate_predecessor_binding_not_dynamic ha_recovery_candidate_predecessor_changed
+ha_recovery_candidate_predecessor_version_invalid
+ha_recovery_candidate_predecessor_version_unknown ha_recovery_candidate_runtime_image_drift
+ha_recovery_candidate_socket_unavailable ha_recovery_candidate_staged_archive_invalid
+ha_recovery_candidate_unexpected_compose_change ha_recovery_install_directory_invalid
+ha_recovery_install_enablement_unverified ha_recovery_install_existing_file_drift
+ha_recovery_install_file_set_invalid ha_recovery_install_manifest_digest_invalid
+ha_recovery_install_manifest_digest_mismatch ha_recovery_install_manifest_invalid
+ha_recovery_install_package_file_invalid ha_recovery_install_payload_digest_mismatch
+ha_recovery_install_readback_failed ha_recovery_install_source_invalid
+ha_recovery_install_transaction_active ha_recovery_install_unit_state_invalid
+ha_usb_predecessor_acceptance_baseline_unavailable
+ha_usb_predecessor_acceptance_runtime_unavailable ha_usb_predecessor_archive_identity_drift
+ha_usb_predecessor_archive_size_invalid ha_usb_predecessor_health_checkpoint_invalid
+ha_usb_predecessor_homeassistant_image_drift ha_usb_predecessor_image_binding_invalid
+ha_usb_predecessor_image_pull_allowed ha_usb_predecessor_image_restore_phase_invalid
+ha_usb_predecessor_image_set_invalid ha_usb_predecessor_launch_binding_drift
+ha_usb_predecessor_launch_identity_invalid ha_usb_predecessor_local_image_missing
+ha_usb_predecessor_not_verified ha_usb_predecessor_prepare_phase_invalid
+ha_usb_predecessor_protected_bind_invalid ha_usb_predecessor_protected_bind_missing
+ha_usb_predecessor_ready_phase_invalid ha_usb_predecessor_release_admission_invalid
+ha_usb_predecessor_release_admission_missing ha_usb_predecessor_release_container_invalid
+ha_usb_predecessor_release_intent_invalid ha_usb_predecessor_release_not_allowed
+ha_usb_predecessor_release_not_observed ha_usb_predecessor_release_observation_invalid
+ha_usb_predecessor_release_recovery_reserve_insufficient
+ha_usb_predecessor_release_revalidation_changed
+ha_usb_predecessor_release_revalidation_not_admitted ha_usb_predecessor_release_status_unresolved
+ha_usb_predecessor_release_writers_active ha_usb_predecessor_running_image_drift
+ha_usb_predecessor_running_mount_drift ha_usb_predecessor_running_mounts_invalid
+ha_usb_predecessor_service_configuration_unloaded ha_usb_predecessor_service_count_invalid
+ha_usb_predecessor_service_state_unresolved ha_usb_predecessor_space_insufficient
+ha_usb_predecessor_start_binding_invalid ha_usb_predecessor_start_binding_unavailable
+ha_usb_predecessor_start_too_early ha_usb_predecessor_verified_invalid
+ha_usb_recovery_admission_phase_invalid ha_usb_recovery_archive_digest_mismatch
+ha_usb_recovery_archive_file_changed ha_usb_recovery_archive_file_invalid
+ha_usb_recovery_mount_changed ha_usb_recovery_mount_observation_unavailable
+ha_usb_recovery_mount_unverified ha_usb_recovery_program_unavailable
+ha_usb_recovery_required_invalid ha_usb_recovery_timer_not_armed ha_usb_recovery_unit_unavailable
+ha_usb_recovery_unmount_failed ha_usb_recovery_unmount_unverified ha_usb_recovery_uuid_missing
+ha_usb_recovery_workspace_file_unsupported ha_usb_recovery_workspace_not_on_budgeted_filesystem
+ha_usb_rollback_application_not_quiesced ha_usb_rollback_boot_guard_unavailable
+ha_usb_rollback_broker_binding_drift ha_usb_rollback_broker_unavailable
+ha_usb_rollback_compose_binding_drift ha_usb_rollback_data_backup_identity_drift
+ha_usb_rollback_data_not_published ha_usb_rollback_data_not_restored
+ha_usb_rollback_homeassistant_version_binding_invalid
+ha_usb_rollback_image_load_writers_not_quiesced ha_usb_rollback_isolated_mount_required
+ha_usb_rollback_material_transaction_changed ha_usb_rollback_monitoring_evidence_pending
+ha_usb_rollback_mount_discovery_failed ha_usb_rollback_original_device_changed
+ha_usb_rollback_original_device_path_invalid ha_usb_rollback_original_filesystem_invalid
+ha_usb_rollback_original_mount_required ha_usb_rollback_ota_version_binding_drift
+ha_usb_rollback_phase_invalid ha_usb_rollback_predecessor_health_pending
+ha_usb_rollback_predecessor_image_load_unconfirmed
+ha_usb_rollback_predecessor_image_lookup_unavailable ha_usb_rollback_predecessor_image_tag_drift
+ha_usb_rollback_predecessor_load_intent_drift ha_usb_rollback_predecessor_loaded_image_drift
+ha_usb_rollback_predecessor_not_restored ha_usb_rollback_protected_data_drift
+ha_usb_rollback_protected_data_evidence_pending ha_usb_rollback_published_data_binding_drift
+ha_usb_rollback_published_data_may_have_target_writes ha_usb_rollback_space_insufficient
+ha_usb_rollback_status_invalid ha_usb_rollback_target_container_ambiguous
+ha_usb_rollback_target_container_drift ha_usb_rollback_target_exclusive_reference_unverified
+ha_usb_rollback_target_has_other_users ha_usb_rollback_target_ownership_unverified
+ha_usb_rollback_target_release_identity_drift ha_usb_rollback_target_release_identity_invalid
+ha_usb_rollback_target_release_invalid ha_usb_rollback_target_release_not_admitted
+ha_usb_rollback_target_release_not_observed ha_usb_rollback_target_release_prestate_changed
+ha_usb_rollback_untagged_target_ownership_unverified ha_usb_unguarded_container_restart_enabled
+manager_container_count_invalid manager_runtime_identity_invalid manager_runtime_image_drift
+manager_runtime_platform_unsupported multiple_active_transactions product_intent_pending
+reboot_not_observed transaction_root_changed updater_activation_digest_invalid
+updater_activation_directory_changed updater_activation_directory_invalid
+updater_activation_duplicate_field updater_activation_file_invalid
+updater_activation_record_invalid updater_activation_record_missing
+updater_activation_transaction_invalid updater_activation_unavailable
+updater_bootstrap_binding_invalid updater_bootstrap_binding_mismatch
+updater_bootstrap_io_unavailable updater_bootstrap_source_invalid updater_first_migration_pending
+updater_first_migration_unavailable updater_guard_selection_changed
+updater_guard_selection_unavailable updater_lock_order_violation updater_maintenance_active
+updater_persist_failed_dir_fsync updater_registered_maintenance_busy
+updater_registered_maintenance_invalid updater_registered_maintenance_missing
+updater_registered_maintenance_pending updater_runtime_command_failed
+updater_runtime_output_invalid updater_slot_business_status_changed
+updater_slot_business_status_invalid updater_slot_capability_mismatch updater_slot_digest_mismatch
+updater_slot_file_invalid updater_slot_invalid updater_slot_path_invalid
+updater_trial_slot_conflict upgrade_transaction_busy
+""".split())
+
+
+def _factory_error_code(error: Exception, fallback: str) -> str:
+    raw = str(error)
+    if raw in _FACTORY_ERROR_CODES:
+        return raw
+    child = re.fullmatch(r"command_failed:(python3|docker|systemctl):(.+)", raw, re.DOTALL)
+    if child:
+        program, detail = child.groups()
+        if detail in _FACTORY_ERROR_CODES:
+            return detail
+        return f"factory_child_{program}_failed"
+    if re.fullmatch(r"ha_recovery_candidate_compose_required_variable_missing:[A-Z][A-Z0-9_]*", raw):
+        return "ha_recovery_candidate_compose_required_variable_missing"
+    return fallback
+
+
 def bundle_main() -> int:
     action = sys.argv[1:2]
     if action == ["factory-install"]:
-        if len(sys.argv) != 2 or os.geteuid() != 0:
-            raise UpdaterError("factory_install_requires_root")
-        print(json.dumps(install_factory(Path(sys.argv[0]).resolve().parents[1],
-                                         Path(sys.argv[0]).resolve().parents[2] / "ota-factory-policy.json")))
+        from n3w_t1_core_updater_bootstrap import BootstrapError
+        try:
+            if len(sys.argv) != 2 or os.geteuid() != 0:
+                raise UpdaterError("factory_install_requires_root")
+            result = install_factory(Path(sys.argv[0]).resolve().parents[1],
+                                     Path(sys.argv[0]).resolve().parents[2] / "ota-factory-policy.json")
+        except (BootstrapError, UpdaterError, UpdaterV2Error) as error:
+            fallback = "factory_bootstrap_failed" if isinstance(error, BootstrapError) else "factory_install_failed"
+            print(_factory_error_code(error, fallback), file=sys.stderr)
+            return 2
+        print(json.dumps(result))
         return 0
     if action in (["check-updater-release"], ["arm-updater-trial"]):
         from n3w_t1_core_updater_bootstrap import ACTIVATION_RECORD, RELEASES_ROOT, BootstrapError, read_accepted_slot

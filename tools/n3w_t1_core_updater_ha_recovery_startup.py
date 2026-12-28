@@ -37,7 +37,7 @@ from n3w_t1_core_updater_ha_ipc import (
     LocalApprovedHaRelease, read_local_release_input, reject_duplicate_fields, serve_activated_ha_ipc,
 )
 from n3w_t1_core_updater_ha_monitoring_evidence import (
-    LocalHaMonitoringEvidence,
+    FACTORY_SELF_TEST_DEADLINE_NS, LocalHaMonitoringEvidence,
 )
 from n3w_t1_core_updater_ha_mounted_media import (
     HaMountedBackupProvider, HaMountedInstallMaterialVerifier, bound_usb_device,
@@ -285,6 +285,16 @@ class HaRecoveryPredecessorHealthPending(UpdaterError):
 
 class LocalHaPredecessorRuntime(LocalHost):
     ha_data_root = DEFAULT_HA_DATA_ROOT
+
+    def _run(self, argv, *, timeout=60, check=True):
+        # Bound docker exec and identity probes only during a factory attempt.
+        deadline = FACTORY_SELF_TEST_DEADLINE_NS.get()
+        if deadline is not None:
+            remaining = (deadline - time.monotonic_ns()) / 10**9
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(argv, 0)
+            timeout = min(timeout, remaining)
+        return super()._run(argv, timeout=timeout, check=check)
 
     def candidate_manager_monitoring_self_test_available(self) -> bool:
         manager = self._runtime("manager")
