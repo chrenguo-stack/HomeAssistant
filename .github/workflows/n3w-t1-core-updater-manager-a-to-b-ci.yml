@@ -9,6 +9,7 @@ on:
       - "tools/n3w_t1_core_stack_release.py"
       - "tests/tools/test_n3w_t1_core_updater.py"
       - "tests/tools/test_n3w_t1_core_updater_bootstrap.py"
+      - "tests/tools/test_n3w_t1_core_updater_kf199.py"
       - "tests/tools/test_n3w_t1_core_updater_self_update.py"
       - "tests/tools/test_n3w_t1_core_updater_ha_ipc.py"
       - "tests/tools/test_n3w_t1_core_updater_release_contract.py"
@@ -93,6 +94,7 @@ jobs:
           PYTHONPATH=.:tools python -m pytest -q \
             tests/tools/test_n3w_t1_core_updater.py \
             tests/tools/test_n3w_t1_core_updater_bootstrap.py \
+            tests/tools/test_n3w_t1_core_updater_kf199.py \
             tests/tools/test_n3w_t1_core_updater_self_update.py \
             tests/tools/test_n3w_t1_core_updater_ha_ipc.py \
             tests/tools/test_n3w_t1_core_updater_release_contract.py \
