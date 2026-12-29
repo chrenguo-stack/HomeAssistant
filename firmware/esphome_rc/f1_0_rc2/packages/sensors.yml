@@ -55,6 +55,9 @@ sensor:
             id(battery_level).publish_state(pct);
 
             const bool on_main_power = id(main_power).state;
+            ESP_LOGI("battery", "vbat=%.3f V (%.0f%%), main_power=%s, low_battery_mode=%s",
+                     vbat, pct, on_main_power ? "ON" : "OFF",
+                     id(low_battery_mode) ? "YES" : "NO");
             const bool grace = millis() < id(wakeup_grace_until_ms);
             if (!id(low_battery_mode)) {
               if (!on_main_power && vbat <= ${battery_low_threshold}f && !grace) {
