@@ -22,17 +22,24 @@ def test_v411_pcb_pinout_and_hardware_model_isolation() -> None:
     core = text(FW_DIR / "packages/core.yml")
     uart_guard = text(FW_DIR / "soil_uart_guard.h")
 
-    # Version, build sequence, hardware model isolation, and 330k/120k battery divider.
+    # Version, build sequence, hardware model isolation, 330k/120k divider, and 3.00V low-battery guard.
     assert 'project_version: "4.1.1"' in target
     assert 'n3w_hardware_model: "greenhouse-wifi-c6-v411"' in target
     assert 'n3w_fw_build_seq: "4"' in target
     assert 'battery_divider_ratio: "3.75"' in target
+    assert 'battery_low_threshold: "3.00"' in target
+    assert 'battery_low_threshold: "-1.00"' not in target
     assert 'battery_divider_ratio: "3.75"' in base
     assert 'n3w_hardware_model: "greenhouse-wifi-c6-v411"' in base
 
-    # I2C moved to GPIO6/GPIO7; RS-485 UART TX=GPIO21, RX=GPIO23.
+    # I2C moved to GPIO6/GPIO7 at 50kHz + 13ms timeout with internal pullups disabled;
+    # RS-485 UART TX=GPIO21, RX=GPIO23.
     assert "sda: GPIO6" in buses
     assert "scl: GPIO7" in buses
+    assert "frequency: 50kHz" in buses
+    assert "timeout: 13ms" in buses
+    assert "sda_pullup_enabled: false" in buses
+    assert "scl_pullup_enabled: false" in buses
     assert "tx_pin: GPIO21" in buses
     assert "rx_pin: GPIO23" in buses
     assert "SOIL_UART_TX_PIN = GPIO_NUM_21" in uart_guard
@@ -46,11 +53,12 @@ def test_v411_pcb_pinout_and_hardware_model_isolation() -> None:
     assert "clk_pin: GPIO2" not in display
     assert "mosi_pin: GPIO3" not in display
 
-    # RS-485 power/SHDN moved to GPIO20; status LED moved to GPIO22.
+    # RS-485 power/SHDN moved to GPIO20; status LED moved to GPIO22; main_power triggers on initial state.
     assert "number: GPIO20" in control
     assert "number: GPIO22" in control
     assert "number: GPIO15" not in control
     assert "number: GPIO6" not in control
+    assert "trigger_on_initial_state: true" in control
 
     # RS-485 V4.1.1 polling sequence: prepare TX idle HIGH before GPIO20 ON; flush before GPIO20 OFF.
     power_up_section = control.split("- id: soil_power_up", 1)[1].split(

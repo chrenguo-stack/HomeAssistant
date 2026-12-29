@@ -41,7 +41,7 @@ def test_stage2_firmware_config_and_rollback_contracts() -> None:
     assert 'n3w_hardware_model: "greenhouse-wifi-c6-v411"' in target_yml
     assert 'n3w_fw_build_seq: "4"' in target_yml
     assert 'node_ota_channel_url: "https://ota.hahub.top/node"' in target_yml
-    assert 'battery_low_threshold: "-1.00"' in target_yml
+    assert 'battery_low_threshold: "3.00"' in target_yml
 
     assert "set_ota_low_battery_guard" in transport_yml
     assert "set_ota_pre_ota_safety_hook" in transport_yml

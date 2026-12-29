@@ -10,9 +10,7 @@ substitutions:
   n3w_telemetry_interval: 60s
   scd30_update_interval: 60s
   n3w_cap_hash: "sha256:fed2dec764f4146d"
-  # Bench-only USB testing bypass (PRODUCTION_ELIGIBLE=false).
-  # Remove this override before whole-board production release to restore the 3.00V default in f1_0_rc2.yml.
-  battery_low_threshold: "-1.00"
+  battery_low_threshold: "3.00"
 
 packages:
   f1_rc2_base: !include f1_0_rc2.yml

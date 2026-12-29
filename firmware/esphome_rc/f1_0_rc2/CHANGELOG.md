@@ -9,16 +9,16 @@
 
 依据 `Multi_V2026_V4.1.1架构设计方案说明文档.md` 适配新主板硬件，与旧板（`greenhouse-wifi-c6`，GPIO2/3 接 LCD）固件**不得混用**：
 
-1. **V4.1.1 主板全量 GPIO 迁移与板型隔离**（`greenhouse_c6_node.yml`、`f1_0_rc2.yml`、`packages/*.yml`）
-   - `I²C`：`SDA = GPIO6`、`SCL = GPIO7`（SHT30 / GY-30 / PCA9306→SCD30）。
+1. **V4.1.1 主板全量 GPIO 迁移、I²C 加固与板型隔离**（`greenhouse_c6_node.yml`、`f1_0_rc2.yml`、`packages/*.yml`）
+   - `I²C`：`SDA = GPIO6`、`SCL = GPIO7`（SHT30 / GY-30 / PCA9306→SCD30），对齐 `12.5.0/14.4.0` 设为 `frequency: 50kHz`、`timeout: 13ms`，并关闭 ESP32 内部多余上拉（`sda_pullup_enabled: false` / `scl_pullup_enabled: false`）。
    - `LCD12864 (ST7920)`：`CS = GPIO4`（高有效、空闲低、外部 10 kΩ 下拉，启动 `priority: 1100` 先置低再初始化 SPI）、`MOSI (SID) = GPIO16`、`CLK (SCLK) = GPIO17`。
    - `RS-485`：`485_PWR_CTR (/SHDN + 5V EN) = GPIO20`、`TX (DI) = GPIO21`、`RX (RO) = GPIO23`；`logger` 固定 `USB_SERIAL_JTAG` 关闭 UART0 日志。
-   - `状态灯`：`LED1_CTR = GPIO22`。
+   - `状态灯与主电检测`：`LED1_CTR = GPIO22`，`main_power`（`GPIO0`）启用 `trigger_on_initial_state: true` 且 `on_boot priority: -100` 兜底直读 `GPIO0`，修复插 USB 开机时状态灯未随初始态点亮的问题。
    - 保持 `GPIO0`（`2116_ST`）、`GPIO1`（`ADC1_CH1` 电池电压）不变；预留 LoRa 引脚（`GPIO5/10/11/18/19`）与 `GPIO15` 不占用。
    - OTA 硬件型号更新为 `greenhouse-wifi-c6-v411`、`fw_build_seq = 4`，从机制上禁止新旧板跨刷。
-2. **电池分压系数更新**（`f1_0_rc2.yml`、`greenhouse_c6_node.yml`）
+2. **电池分压系数更新与低电保护恢复**（`f1_0_rc2.yml`、`greenhouse_c6_node.yml`）
    - 按 `R26/R29 = 330 kΩ / 120 kΩ` 将 `battery_divider_ratio` 由 `2.0` 更新为 `3.75`（`Vbat = Vadc × 3.75`，4.20 V 对应 1.12 V）。
-   - 保留 `battery_low_threshold: "-1.00"` 方便新 PCB 裸板/USB 调试（量产前需移除以恢复 `3.00 V`）。
+   - 移除裸板临时绕过 `-1.00`，恢复正常 `battery_low_threshold: "3.00"` 低电深睡保护（主电 `GPIO0=高` 时自动护栏不休眠）。
 3. **太阳能独立电池 NTC 测温与 `GPIO3` 禁充保护**（`solar_charge_guard.h`、`packages/sensors.yml`、`packages/core.yml`、`low_battery_sleep.h`）
    - `GPIO2 (ADC1_CH2)` 采集 `100 kΩ ±1%` 上拉 + `100 kΩ @ 25 ℃ (B4100)` NTC 分压，按 `Rntc = 100 kΩ × Vadc / (3.300 − Vadc)` 换算温度并暴露 `Battery Temperature` / `Solar Charge Inhibited` 实体。
    - 上电默认先请求禁充（`GPIO3 = HIGH`，驱动 `Q_TEMP` 钳位 CN3791 MPPT）；仅当校准后测温有效且进入 `6～37 ℃` 窗口才释放（`GPIO3 = LOW`）。

@@ -61,7 +61,7 @@ esphome:
       then:
         - if:
             condition:
-              binary_sensor.is_on: main_power
+              lambda: 'return id(main_power).state || gpio_get_level(GPIO_NUM_0) != 0;'
             then:
               - switch.turn_on: status_led_switch
               - logger.log: "[boot] Local initialization complete; main power ON, status LED ON."

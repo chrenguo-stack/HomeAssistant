@@ -115,6 +115,7 @@ binary_sensor:
     name: "Main Power"
     id: main_power
     device_class: power
+    trigger_on_initial_state: true
     pin:
       number: GPIO0
       mode:
