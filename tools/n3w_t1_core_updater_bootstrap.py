@@ -62,8 +62,16 @@ LEGACY_ACTIVE_PHASES = frozenset({
 })
 LEGACY_TERMINAL_PHASES = frozenset({"COMMITTED", "ROLLED_BACK"})
 
-# Product TTL contract (FIX-03): default 60s, hard ceiling 300s.
-DEFAULT_TRIAL_TTL_SECONDS = 60
+# Admission covers activation through commit, not post-revocation recovery.
+DEFAULT_TRIAL_TTL_SECONDS = 300
+# Before raising H, both the local grant and the effective trial window must
+# have 265 seconds left. Internal callers requesting shorter TTLs are rejected.
+MIN_REMAINING_TRIAL_SECONDS = 265
+SLOT_COMMAND_SECONDS = 8
+SLOT_BUDGET_SECONDS = 51
+IPC_RESTART_SECONDS = 75
+RECOVERY_WAIT_SECONDS = 300
+CONTROLLER_WAIT_SECONDS = 650
 MAX_TRIAL_TTL_SECONDS = 300
 MAX_CONSUMED_AUTHORIZATIONS = 256
 
@@ -89,7 +97,7 @@ ENV_SLOT_PATH = "N3W_T1_UPDATER_SLOT_PATH"
 ENV_SLOT_SHA256 = "N3W_T1_UPDATER_SLOT_SHA256"
 
 _SLOT_GUARDS = ("--check-broker-start", "--check-broker-cert-lifecycle", "--check-application-start")
-_GUARD_PROBES = (*_SLOT_GUARDS, "--manager-recovery-capability", "--manager-target-acceptance-capability")
+_GUARD_PROBES = (*_SLOT_GUARDS, "--manager-recovery-capability", "--manager-target-acceptance-capability", "--help")
 _IDLE_IPC_PHASES = ("DISCOVERED", "COMMITTED", "ROLLED_BACK")
 _PUBLIC_ERROR_CODE = re.compile(r"[a-z0-9_]{3,96}")
 _STATUS_LABEL = re.compile(r"[A-Z][A-Z0-9_]{0,95}")
@@ -1242,6 +1250,12 @@ def _issue_trial_locked(
                 raise BootstrapError("updater_trial_authorization_expired")
             deadline_monotonic = min(deadline_monotonic, int(anchor_mono) + min(validated_ttl, grant_remaining))
 
+        # Reject an already inadequate grant before consuming the high-water mark.
+        current_mono = time.monotonic() if now_monotonic is None else float(now_monotonic)
+        current_wall = time.time() if now_wall is None else float(now_wall)
+        if min(deadline_monotonic - current_mono, effective_expiry - current_wall) < MIN_REMAINING_TRIAL_SECONDS:
+            raise BootstrapError("updater_trial_authorization_expired")
+
         # Watermark MUST be persisted before exposing a ticket.
         _raise_watermark(root, directory, installed, target)
 
@@ -2043,7 +2057,7 @@ def delegate_controlled_unit(
     if os.geteuid() != 0:
         raise BootstrapError("updater_controller_requires_root")
     res = _run_systemctl_control(
-        ["start", unit], timeout_s=90.0, use_sudo=use_sudo, query_runner=query_runner, unit=unit,
+        ["start", unit], timeout_s=CONTROLLER_WAIT_SECONDS, use_sudo=use_sudo, query_runner=query_runner, unit=unit,
     )
     if res.returncode != 0:
         raise BootstrapError(
@@ -2226,7 +2240,7 @@ class HostRuntime:
         self.query_runner = query_runner
 
     @staticmethod
-    def _run(command: tuple, *, timeout: int = 6, **options) -> bytes:
+    def _run(command: tuple, *, timeout: int = SLOT_COMMAND_SECONDS, **options) -> bytes:
         try:
             result = subprocess.run(
                 command, check=True, timeout=timeout, stdin=subprocess.DEVNULL,
@@ -2241,14 +2255,25 @@ class HostRuntime:
 
     def verify_slot(self, path: Path) -> dict:
         command = (sys.executable, "-I", str(path))
+        deadline = time.monotonic() + SLOT_BUDGET_SECONDS
+
+        def probe(argv: tuple) -> bytes:
+            # Never start a guard without its full budget, never retry a guard.
+            if deadline - time.monotonic() < SLOT_COMMAND_SECONDS:
+                raise BootstrapError("updater_runtime_command_timeout")
+            output = self._run(argv)
+            if time.monotonic() >= deadline:
+                raise BootstrapError("updater_runtime_command_timeout")
+            return output
+
         for action, expected in (
             ("--manager-recovery-capability", b"MANAGER_RECOVERY_GUARD_V2"),
             ("--manager-target-acceptance-capability", b"MANAGER_TARGET_ACCEPTANCE_V1"),
         ):
-            if self._run((*command, action)) != expected:
+            if probe((*command, action)) != expected:
                 raise BootstrapError("updater_slot_capability_mismatch")
         try:
-            status = json.loads(self._run((*command, "--product-status")), object_pairs_hook=_unique_fields)
+            status = json.loads(probe((*command, "--product-status")), object_pairs_hook=_unique_fields)
         except (ValueError, RecursionError) as error:
             raise BootstrapError("updater_slot_business_status_invalid") from error
         if (
@@ -2265,7 +2290,7 @@ class HostRuntime:
         ):
             raise BootstrapError("updater_slot_business_status_invalid")
         for action in _SLOT_GUARDS:
-            self._run((*command, action))
+            probe((*command, action))
         return {
             name: {key: component[key] for key in ("transaction_status", "phase", "media_state", "recovery_required")}
             for name, component in status["components"].items()
@@ -2293,7 +2318,7 @@ class HostRuntime:
             raise BootstrapError("updater_runtime_command_failed", details={"unit": self.socket_unit, "rc": start_sock.returncode})
         restart_svc = _run_systemctl_control(
             ["restart", self.ipc_unit],
-            timeout_s=20.0,
+            timeout_s=IPC_RESTART_SECONDS,
             use_sudo=self.use_sudo,
             query_runner=self.query_runner,
             unit=self.ipc_unit,
@@ -2305,7 +2330,7 @@ class HostRuntime:
         """PROD-FIX-01 / R2-01: Delegate recovery Steps 2-4 to independent recovery systemd unit outside locks."""
         res = _run_systemctl_control(
             ["start", self.recovery_unit],
-            timeout_s=60.0,
+            timeout_s=RECOVERY_WAIT_SECONDS,
             use_sudo=self.use_sudo,
             query_runner=self.query_runner,
             unit=self.recovery_unit,

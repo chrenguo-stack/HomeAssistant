@@ -3754,11 +3754,20 @@ print(json.dumps({
     return document
 
 
-def _homeassistant_private_audit(container: str) -> dict[str, object]:
+def _homeassistant_private_audit(
+    container: str, *, ota: bool = False, expected_system_id: str | None = None,
+) -> dict[str, object]:
+    if ota and (
+        not isinstance(expected_system_id, str)
+        or not re.fullmatch(r"[A-Za-z0-9_-]{3,64}", expected_system_id)
+    ):
+        raise F4Error("homeassistant_private_runtime_audit_failed")
     script = r"""
 import hashlib
 import hmac
 import json
+import re
+import sys
 from pathlib import Path
 
 storage = json.loads(Path("/config/.storage/core.config_entries").read_text())
@@ -3790,15 +3799,40 @@ if len(enabled) == 1:
         entry_hash = hashlib.sha256(entry_id.encode()).hexdigest()
 
 entity_path = Path("/config/.storage/core.entity_registry")
+system_id = sys.argv[1] if len(sys.argv) == 2 else None
+allowed = {
+    f"n3w_{system_id}_t1_system_ota": "sensor",
+    f"n3w_{system_id}_t1_homeassistant_update": "update",
+} if system_id else {}
+seen = set()
 mqtt_entity_count = 0
+entities_valid = True
 if entity_path.is_file():
     entity = json.loads(entity_path.read_text())
     rows = entity.get("data", {}).get("entities", [])
-    mqtt_entity_count = sum(
-        1
-        for item in rows
-        if isinstance(item, dict) and item.get("platform") == "mqtt"
-    )
+    if system_id and not isinstance(rows, list):
+        entities_valid = False
+    for item in rows:
+        if not isinstance(item, dict) or item.get("platform") != "mqtt":
+            continue
+        mqtt_entity_count += 1
+        if not system_id:
+            continue
+        uid = item.get("unique_id")
+        entity_id = item.get("entity_id")
+        if (
+            entry_hash is None
+            or item.get("config_entry_id") != entry_id
+            or item.get("disabled_by", False) is not None
+            or not isinstance(uid, str)
+            or uid not in allowed
+            or uid in seen
+            or not isinstance(entity_id, str)
+            or not re.fullmatch(allowed[uid] + r"\.[a-z0-9_]+", entity_id)
+        ):
+            entities_valid = False
+            continue
+        seen.add(uid)
 
 print(json.dumps({
     "mqtt_entry_count": len(mqtt),
@@ -3806,6 +3840,7 @@ print(json.dumps({
     "entry_matches_private_bootstrap": match,
     "entry_id_sha256": entry_hash,
     "mqtt_entity_count": mqtt_entity_count,
+    **({"ota_entities_valid": entities_valid} if system_id else {}),
 }, sort_keys=True))
 """
     deadline = time.monotonic() + 180
@@ -3822,6 +3857,7 @@ print(json.dumps({
                         "python3",
                         "-c",
                         script,
+                        *((expected_system_id,) if ota else ()),
                     ),
                     timeout=30,
                 )
@@ -3839,7 +3875,13 @@ print(json.dumps({
                 r"[0-9a-f]{64}",
                 str(document["entry_id_sha256"]),
             )
-            and document.get("mqtt_entity_count") == 0
+            and (
+                (
+                    document.get("ota_entities_valid") is True
+                    and type(document.get("mqtt_entity_count")) is int
+                    and 0 <= document["mqtt_entity_count"] <= 2
+                ) if ota else document.get("mqtt_entity_count") == 0
+            )
         ):
             return document
         time.sleep(2)

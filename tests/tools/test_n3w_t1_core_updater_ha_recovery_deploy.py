@@ -992,12 +992,19 @@ def test_empty_factory_composes_and_retries_with_real_manager(factory, monkeypat
     ) if p == sock else lstat(p))
     events = []
 
+    started_units = set()
+
     def systemctl(*args, **kwargs):
         if args[0] == "enable":
             units.enabled.add(args[1])
+        elif args[0] == "start":
+            started_units.update(args[1:])
         elif args[0] == "show":
+            if deploy.IPC_SERVICE_UNIT in args:
+                assert deploy.IPC_SERVICE_UNIT in started_units
+                return "Type=notify\nActiveState=active\nSubState=running\nResult=success\nMainPID=4242\n"
             return "listening"
-        elif args[0] != "start":
+        else:
             return units(*args, **kwargs)
 
     def probe(argv, **kwargs):
