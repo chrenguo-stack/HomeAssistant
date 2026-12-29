@@ -272,9 +272,10 @@ def test_r10_transient_pairing_retries_do_not_publish_false_terminal_error() -> 
     assert "show_registration_error_" not in unresolved
 
 
-def test_r10_product_target_uses_temporary_low_battery_bypass_only() -> None:
+def test_r10_product_target_restores_low_battery_protection_threshold() -> None:
     base_target = text(BASE_TARGET)
     target = text(TARGET)
 
     assert 'battery_low_threshold: "3.00"' in base_target
-    assert target.count('battery_low_threshold: "-1.00"') == 1
+    assert 'battery_low_threshold: "3.00"' in target
+    assert 'battery_low_threshold: "-1.00"' not in target

@@ -33,6 +33,7 @@ esphome:
               return false;
             });
             id(n3w_product_core).set_ota_pre_ota_safety_hook([]() {
+              greenhouse::apply_solar_inhibit_gpio(true);
               id(status_led_switch).turn_off();
               id(soil_power_down).execute();
             });
