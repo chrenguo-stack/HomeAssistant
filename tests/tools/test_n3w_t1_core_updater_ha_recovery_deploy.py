@@ -1250,3 +1250,108 @@ def test_spare_checks_predecessor_signer_and_all_companions(spare_args, tmp_path
         with pytest.raises(ValueError, match="updater_trial_non_pyz_payload_drift"):
             spare.build(spare_args, signer, None)
         assert not spare_args.output.exists()
+
+
+@pytest.fixture
+def restrictive_umask():
+    previous = os.umask(0o077)
+    try:
+        yield
+    finally:
+        os.umask(previous)
+
+
+def test_install_umask_and_public_drift(package, tmp_path, restrictive_umask):
+    staged, digest, _ = package
+    root = tmp_path / "host"
+    for name in ("opt", "etc/systemd/system"):
+        (root / name).mkdir(parents=True)
+    service = Systemd(root)
+    deploy.install(staged, digest, root=root, systemctl=service)
+    program = (root / deploy.DESTINATIONS[deploy.ARCHIVE]).parent
+    for p in (program, program / "n3w_ota_monitoring"):
+        assert stat.S_IMODE(p.stat().st_mode) == 0o755
+    for relative in deploy.DESTINATIONS.values():
+        assert stat.S_IMODE((root / relative).stat().st_mode) == 0o644
+    for external in (root, root / "opt", root / "etc", root / "etc/systemd/system"):
+        assert stat.S_IMODE(external.stat().st_mode) == 0o700
+    for mode in (0o700, 0o750, 0o775):
+        program.chmod(mode)
+        with pytest.raises(UpdaterError, match="^ha_recovery_install_directory_invalid$"):
+            deploy.install(staged, digest, root=root, systemctl=service)
+        assert stat.S_IMODE(program.stat().st_mode) == mode
+
+
+def test_factory_install_umask(tmp_path, request, monkeypatch, restrictive_umask):
+    import n3w_t1_core_updater_systemd as systemd
+    import test_n3w_t1_core_updater_release_contract as signing
+    from n3w_t1_core_updater_release_contract import ED25519_SPKI_PREFIX
+
+    # The permission boundary needs two distinct public inputs, no private keys.
+    keys = iter((b"a" * 32, b"b" * 32))
+    monkeypatch.setattr(signing, "make_signer", lambda _: (ED25519_SPKI_PREFIX + next(keys), None))
+    # Use a canonical scratch path even on macOS, where /var aliases /private/var.
+    monkeypatch.setattr(deploy.tempfile, "tempdir", str(tmp_path.resolve()))
+    folder, policy, root, image = request.getfixturevalue("factory")
+    units = Systemd(root)
+
+    def control(*args, **kwargs):
+        if args[0] == "enable":
+            units.enabled.add(args[1])
+        elif args[0] == "show":
+            return "Type=notify\nActiveState=active\nSubState=running\nResult=success\nMainPID=42"
+        elif args[0] != "start":
+            return units(*args, **kwargs)
+
+    monkeypatch.setattr(systemd.HostRuntime, "_run", staticmethod(lambda *args, **kw: b""))
+    monkeypatch.setattr(deploy, "activate_candidate_runtime", lambda *args, **kw: {"status": "fixture"})
+    def install():
+        return deploy.install_factory(
+            folder, policy, root=root, machine="arm64", systemctl=control,
+            runtime=SimpleNamespace(_runtime=lambda _: {"image_id": image}),
+            render=lambda _: {"services": {"manager": {"environment": {"GH_SYSTEM_ID": "fixture"}}}},
+            sync_roles=lambda *_: None,
+        )
+
+    install()
+    program = (root / deploy.DESTINATIONS[deploy.ARCHIVE]).parent
+    for sub in ("", "n3w_ota_monitoring", "releases", "releases/0.2.0"):
+        assert stat.S_IMODE((program / sub).stat().st_mode) == 0o755
+    for p in program.rglob("*"):
+        if p.is_file():
+            assert stat.S_IMODE(p.stat().st_mode) == 0o644
+    state = root / "var/lib/n3w-t1-core-updater"
+    for p in (state, state / "signed-releases"):
+        assert stat.S_IMODE(p.stat().st_mode) == 0o700
+    records = list(state.rglob("*.json"))
+    assert len(records) == 5
+    assert all(stat.S_IMODE(p.stat().st_mode) == 0o600 for p in records)
+    monitoring = program / "n3w_ota_monitoring"
+    monitoring.chmod(0o700)
+    with pytest.raises(UpdaterError, match="^ha_recovery_install_directory_invalid$"):
+        install()
+
+
+def test_trial_stage_and_private_archive_umask(tmp_path, restrictive_umask):
+    import n3w_t1_core_updater_self_update as update
+
+    program = tmp_path / "opt/n3w-t1-core-updater"
+    releases = program / "releases"
+    releases.mkdir(parents=True)
+    for directory in (program, releases):
+        with pytest.raises(UpdaterV2Error, match="^updater_trial_slot_conflict$"):
+            update._stage_trial_pyz(releases, "1.0.3", b"slot")
+        directory.chmod(0o755)
+    update._stage_trial_pyz(releases, "1.0.3", b"slot")
+    slot = releases / "1.0.3"
+    assert stat.S_IMODE(slot.stat().st_mode) == 0o755
+    assert stat.S_IMODE((slot / deploy.ARCHIVE).stat().st_mode) == 0o644
+    slot.chmod(0o700)
+    with pytest.raises(UpdaterV2Error, match="^updater_trial_slot_conflict$"):
+        update._stage_trial_pyz(releases, "1.0.3", b"slot")
+    archive = tmp_path / "var/lib/n3w-t1-core-updater/archive"
+    archive.mkdir(parents=True)
+    release = SimpleNamespace(updater_version="1.0.3", expires_at_unix=4102444800, manifest=b"{}", signature=b"s" * 64)
+    published = update.archive_verified_updater_release(release, archive)
+    assert stat.S_IMODE(archive.stat().st_mode) == stat.S_IMODE(published.stat().st_mode) == 0o700
+    assert all(stat.S_IMODE(p.stat().st_mode) == 0o600 for p in published.iterdir())

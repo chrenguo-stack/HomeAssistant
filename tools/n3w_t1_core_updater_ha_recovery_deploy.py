@@ -50,8 +50,10 @@ from n3w_t1_core_updater_artifact_contract import (
     RECOVERY_STARTUP_UNIT,
     RECOVERY_TIMER,
     SCHEMA,
+    _ensure_program_dir,
     _publish,
     _sync_directory,
+    _validate_parents,
     _validate_path,
 )
 from n3w_t1_core_updater_candidate_runtime import (
@@ -217,7 +219,7 @@ def install(package: Path, expected: str, *, root: Path = Path("/"), systemctl=_
         try:
             for name, target in targets.items():
                 if name not in GUARDS and not existing[name]:
-                    _publish(target, payload[name], created)
+                    _publish(target, payload[name], created, install_root=root)
             for unit in PERSISTENT_UNITS:
                 state = systemctl("is-enabled", unit, check=False)
                 if state not in {"enabled", "disabled"}:
@@ -234,7 +236,7 @@ def install(package: Path, expected: str, *, root: Path = Path("/"), systemctl=_
             _sync_directory(targets[RECOVERY_TIMER].parent)
             for guard_name in GUARDS:
                 if not existing[guard_name]:
-                    _publish(targets[guard_name], payload[guard_name], created)
+                    _publish(targets[guard_name], payload[guard_name], created, install_root=root)
             systemctl("daemon-reload")
             if not all(_validate_path(root, target, payload[name]) for name, target in targets.items()):
                 raise UpdaterError("ha_recovery_install_readback_failed")
@@ -343,6 +345,8 @@ def _enroll_factory(root, payload, files, manifest, slot, trust):
         if os.path.lexists(state / trial_startup_contract.ACTIVATION_RECORD):
             store.require_idle_for_updater()
             accepted, path = boot.read_accepted_slot(state, releases)
+            _validate_parents(root, path)
+            _validate_parents(root, root / DESTINATIONS[MONITORING_MODULE])
             if not os.path.lexists(state / "updater-bootstrap.json"):
                 if accepted != slot or not all(_validate_path(root, p, v) for p, v in targets.items()):
                     raise UpdaterError("factory_enrollment_incomplete")
@@ -378,11 +382,11 @@ def _enroll_factory(root, payload, files, manifest, slot, trust):
                 _validate_path(root, root / destination, payload[name])
         existing = {path: _validate_path(root, path, data) for path, data in targets.items()}
         _validate_path(root, releases / slot.version / ARCHIVE, payload[ARCHIVE])
-        releases.mkdir(mode=0o755, parents=True, exist_ok=True)
+        _ensure_program_dir(root, releases)
         _stage_trial_pyz(releases, slot.version, payload[ARCHIVE])
         for path, data in targets.items():
             if not existing[path]:
-                _publish(path, data, [])
+                _publish(path, data, [], install_root=root)
         for name, document in records.items():
             path = state / name
             path.parent.mkdir(mode=0o700, exist_ok=True)

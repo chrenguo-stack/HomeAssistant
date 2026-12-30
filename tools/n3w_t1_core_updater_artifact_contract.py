@@ -134,13 +134,43 @@ def _distribution_policy(trust_policy: Path, *, private: bool) -> tuple[str, str
     return location.netloc, prefix, minimum, trust_key(policy["public_key_der_base64"])
 
 
-def _validate_path(root: Path, target: Path, content: bytes) -> bool:
+def _validate_directory(path: Path, *, public: bool) -> None:
+    entry = path.lstat()
+    if (not stat.S_ISDIR(entry.st_mode) or entry.st_uid != os.geteuid() or entry.st_mode & 0o022
+            or (public and entry.st_mode & 0o011 != 0o011)):
+        raise UpdaterError("ha_recovery_install_directory_invalid")
+
+
+def _program_dir(root: Path) -> Path:
+    return root / Path(DESTINATIONS[ARCHIVE]).parent
+
+
+def _ensure_program_dir(root: Path, directory: Path) -> None:
+    # Only newly created directories inside the program tree belong to the installer.
+    base = _program_dir(root)
+    relative = directory.relative_to(base)
+    if ".." in relative.parts:
+        raise UpdaterError("ha_recovery_install_directory_invalid")
+    base.parent.mkdir(parents=True, exist_ok=True)
+    current = base.parent
+    for part in (base.name, *relative.parts):
+        current = current / part
+        try:
+            current.mkdir(mode=0o755)
+        except FileExistsError:
+            _validate_directory(current, public=True)
+        else:
+            os.chmod(current, 0o755, follow_symlinks=False)
+
+
+def _validate_parents(root: Path, target: Path) -> None:
     for path in (root, *(root / parent for parent in target.relative_to(root).parents if parent.parts)):
-        if not os.path.lexists(path):
-            continue
-        entry = path.lstat()
-        if not stat.S_ISDIR(entry.st_mode) or entry.st_uid != os.geteuid() or entry.st_mode & 0o022:
-            raise UpdaterError("ha_recovery_install_directory_invalid")
+        if os.path.lexists(path):
+            _validate_directory(path, public=path.is_relative_to(_program_dir(root)))
+
+
+def _validate_path(root: Path, target: Path, content: bytes) -> bool:
+    _validate_parents(root, target)
     if not os.path.lexists(target):
         return False
     entry = target.lstat()
@@ -160,12 +190,17 @@ def _sync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
-def _publish(target: Path, content: bytes, created: list[Path]) -> None:
-    target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+def _publish(target: Path, content: bytes, created: list[Path], *, install_root: Path | None = None,
+             public: bool = False) -> None:
+    if install_root is not None:
+        if target.is_relative_to(_program_dir(install_root)):
+            _ensure_program_dir(install_root, target.parent)
+        else:
+            target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
     try:
         with os.fdopen(fd, "wb") as stream:
-            os.fchmod(stream.fileno(), 0o644)
+            os.fchmod(stream.fileno(), 0o644 if install_root is not None or public else 0o600)
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())

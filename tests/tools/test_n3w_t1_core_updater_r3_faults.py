@@ -678,3 +678,46 @@ def test_busy_non_ipc_and_unauthorized_ipc(idle_host, monkeypatch, capsys):
             assert launch.call_args.args[1][2:] == (str(idle_host.previous), probe)
         assert time.monotonic() - start < 1
     assert before == {p: p.read_bytes() for p in state.iterdir()}
+
+
+@pytest.mark.parametrize("case,expired", [
+    ("next", False), ("settled", False), ("uncommitted", True), ("same_tx", True),
+    ("pending_commit", True), ("old_handoff", True), ("damaged", True),
+    ("unknown_tx", True), ("wrong_slot", True), ("bad_binding", True), ("consuming", False),
+])
+def test_ipc_old_deadline_across_trials(host, case, expired):
+    state, _, _, activation, record = host
+    trial = record["trial"]
+    old = "tx-first-0001"
+    slot = record["accepted"]["pyz_sha256"]
+    if case == "uncommitted":
+        slot = trial["candidate"]["pyz_sha256"]
+    if case in ("uncommitted", "same_tx"):
+        trial["transaction_id"] = old
+    value = ledger.credential(record)
+    if case == "bad_binding":
+        value = "0" * 64 + value[64:]
+    if case == "consuming":
+        value = ledger.binding(record) + " consuming"
+    if case in ("pending_commit", "old_handoff"):
+        value = value.replace(trial["transaction_id"], old)
+    if case in ("pending_commit", "settled"):
+        record["trial"] = None
+    if case != "settled":
+        ledger.publish_volatile(state, "handoff", "damaged" if case == "damaged" else value)
+    write_record(activation, record)
+    events = []
+    server = ipc.UnixSocketHaOtaServer(
+        dispatcher=None, path=state / "unused.sock", state_root=state, expected_peer_uid=os.getuid(),
+        self_slot_sha256="f" * 64 if case == "wrong_slot" else slot,
+        trial_tx_id=None if case == "unknown_tx" else old,
+        trial_deadline_monotonic=time.monotonic() - 1, notify_fn=events.append,
+    )
+    # No listener: a surviving loop returns after READY, without binding a socket.
+    server._serve(send_ready=True)
+    assert server.exit_code == (75 if expired else 0)
+    assert ("READY=1" in events) == (not expired)
+    assert (server.trial_deadline_monotonic is None) == (not expired)
+    if not expired:
+        assert server.trial_tx_id is None
+    assert json.loads(activation.read_bytes()) == record

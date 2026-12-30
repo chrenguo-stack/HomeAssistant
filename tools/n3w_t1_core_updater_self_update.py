@@ -787,12 +787,18 @@ def _verify_bootstrap_enrollment(state_root: Path, host_root: Path) -> None:
 
 
 def _stage_trial_pyz(releases: Path, version: str, payload: bytes) -> None:
-    from n3w_t1_core_updater_artifact_contract import ARCHIVE, _publish, _sync_directory, _validate_path
+    from n3w_t1_core_updater_artifact_contract import (
+        ARCHIVE, RECOVERY_ARCHIVE, _publish, _sync_directory, _validate_directory, _validate_path,
+    )
     from n3w_t1_core_updater_common import UpdaterError
 
     destination = releases / version
     try:
+        if releases.parent.name == Path(RECOVERY_ARCHIVE).parent.name:
+            _validate_directory(releases.parent, public=True)
+        _validate_directory(releases, public=True)
         if os.path.lexists(destination):
+            _validate_directory(destination, public=True)
             if not _validate_path(releases, destination / ARCHIVE, payload):
                 raise UpdaterV2Error("updater_trial_slot_incomplete")
             # The previous publication may have renamed the slot before syncing its parent.
@@ -801,7 +807,8 @@ def _stage_trial_pyz(releases: Path, version: str, payload: bytes) -> None:
         with tempfile.TemporaryDirectory(prefix=".updater-trial-", dir=releases) as temporary:
             staged = Path(temporary) / version
             staged.mkdir(mode=0o755)
-            _publish(staged / ARCHIVE, payload, [])
+            os.chmod(staged, 0o755, follow_symlinks=False)
+            _publish(staged / ARCHIVE, payload, [], public=True)
             staged.rename(destination)
             _sync_directory(Path(temporary))
             _sync_directory(releases)
@@ -949,7 +956,7 @@ def archive_verified_updater_release(release: VerifiedUpdaterRelease, archive_ro
             return destination
         with tempfile.TemporaryDirectory(prefix=".updater-release-", dir=archive_root) as scratch:
             staged = Path(scratch) / release.updater_version
-            staged.mkdir(mode=0o755)
+            staged.mkdir(mode=0o700)
             created: list[Path] = []
             _publish(staged / RELEASE_MANIFEST, release.manifest, created)
             _publish(staged / RELEASE_SIGNATURE, release.signature, created)
