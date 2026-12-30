@@ -4,6 +4,7 @@ import fcntl
 import json
 import os
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -571,3 +572,109 @@ def test_factory_reuses_or_acquires_real_maintenance_lock(tmp_path, blank):
             directory.mkdir(mode=0o700, parents=True)
         with patch.object(candidate, "_activate_candidate_runtime_locked", held):
             assert candidate.activate_candidate_runtime(tmp_path, "fixture", root=tmp_path)["held"]
+
+
+@pytest.fixture
+def idle_host(host):
+    state, releases, previous, activation, record = host
+    write_record(activation, {**record, "trial": None})
+    return IsolatedRuntime(state, releases, previous)
+
+
+def test_idle_hash_outside_state_lock(idle_host, monkeypatch, capsys):
+    monkeypatch.setattr(boot, "_current_process_cgroup", lambda: "/" + UNIT)
+    verify = boot._check_accepted_slot
+
+    def check(releases, slot):
+        assert ledger.is_state_dir_lock_held() is False
+        return verify(releases, slot)
+
+    with patch.object(boot, "_check_accepted_slot", side_effect=check) as verified:
+        for reason in (None, "updater_slot_digest_mismatch", "updater_accepted_slot_missing"):
+            if reason == "updater_slot_digest_mismatch":
+                idle_host.previous.write_bytes(b"corrupt")
+            elif reason:
+                idle_host.previous.unlink()
+            result = recover(idle_host)
+            assert result["outcome"] == "NOOP"
+            assert result["accepted_slot_available"] is (reason is None)
+            assert result["accepted_slot_error"] == reason
+            assert capsys.readouterr().err.strip() == (reason or "")
+        assert verified.call_count == 3
+
+
+@pytest.fixture
+def activated_socket(idle_host, monkeypatch):
+    path = idle_host.state / "ipc"
+    monkeypatch.setenv("LISTEN_PID", str(os.getpid()))
+    monkeypatch.setenv("LISTEN_FDS", "1")
+    monkeypatch.setattr(boot, "_current_process_cgroup", lambda: "/" + boot.IPC_SERVICE)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(str(path))
+        listener.listen(1)
+        if listener.fileno() == 3:
+            yield path
+            return
+        saved = os.dup(3)
+        try:
+            os.dup2(listener.fileno(), 3)
+            yield path
+        finally:
+            os.dup2(saved, 3)
+            os.close(saved)
+
+
+def test_ipc_waits_for_short_lock(idle_host, activated_socket, capsys):
+    locked = threading.Event()
+
+    def hold():
+        with boot._locked_state(idle_host.state):
+            locked.set()
+            time.sleep(0.15)
+
+    with ThreadPoolExecutor(1) as pool, patch.object(os, "execve", side_effect=SystemExit) as launch:
+        task = pool.submit(hold)
+        assert locked.wait(2)
+        start = time.monotonic()
+        with pytest.raises(SystemExit):
+            boot.main(["--serve-ipc"], state_root=idle_host.state, releases=idle_host.releases,
+                      ipc_socket=activated_socket)
+        assert 0.1 <= time.monotonic() - start < 2
+        task.result()
+        launch.assert_called_once()
+        assert launch.call_args.args[1] == (sys.executable, "-I", str(idle_host.previous), "--serve-ipc")
+        assert not capsys.readouterr().err
+
+
+def test_ipc_busy_timeout_reports_holder(idle_host, activated_socket, capsys):
+    with boot._locked_state(idle_host.state), patch.object(os, "execve") as launch:
+        assert boot.main(["--serve-ipc"], state_root=idle_host.state, releases=idle_host.releases,
+                         ipc_socket=activated_socket) == 1
+        launch.assert_not_called()
+    code, raw = capsys.readouterr().err.splitlines()
+    assert code == "updater_state_lock_busy"
+    details = json.loads(raw)
+    assert 1900 <= details["wait_ms"] < 4000
+    assert details["holder"] == f"{os.getpid()}:{Path('/proc/self/comm').read_text().strip()}"
+
+
+def test_busy_non_ipc_and_unauthorized_ipc(idle_host, monkeypatch, capsys):
+    monkeypatch.delenv("LISTEN_PID", raising=False)
+    state = idle_host.state
+    before = {p: p.read_bytes() for p in state.iterdir()}
+    options = dict(state_root=state, releases=idle_host.releases)
+    with boot._locked_state(state), patch.object(os, "execve", side_effect=SystemExit) as launch:
+        with patch.object(boot, "_locked_state", wraps=boot._locked_state) as lock:
+            assert boot.main(["--serve-ipc"], **options) == 1
+            assert capsys.readouterr().err.strip() == "updater_ipc_socket_activation_required"
+            lock.assert_not_called()
+        start = time.monotonic()
+        assert boot.main(["--resume-pending"], **options) == 1
+        assert capsys.readouterr().err.strip() == "updater_bootstrap_io_unavailable"
+        launch.assert_not_called()
+        for probe in boot._GUARD_PROBES:
+            with pytest.raises(SystemExit):
+                boot.main([probe], **options)
+            assert launch.call_args.args[1][2:] == (str(idle_host.previous), probe)
+        assert time.monotonic() - start < 1
+    assert before == {p: p.read_bytes() for p in state.iterdir()}

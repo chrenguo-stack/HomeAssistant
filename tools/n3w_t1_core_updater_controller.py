@@ -126,19 +126,23 @@ def _finish_recovery(
             if pending:
                 print("updater_terminal_sync_unconfirmed", pending, file=sys.stderr)
                 return _result(state, "READ_ONLY", pending, "updater_terminal_sync_unconfirmed", required=True)
-            available, reason = launcher._check_accepted_slot(releases, ledger.Slot.read(record["accepted"]))
-            if reason:
-                print(reason, file=sys.stderr)
-            return _result(state, "NOOP", reason=reason, accepted_slot_available=available, accepted_slot_error=reason)
-        if not force and launcher._trial_live_v2(trial, boot_sha256, now):
+            idle_accepted = ledger.Slot.read(record["accepted"])
+        elif not force and launcher._trial_live_v2(trial, boot_sha256, now):
             launcher._validated_installation(directory, record)
             return _result(state, "WAITING", tx_id, "live_trial", required=True)
-        installed = launcher._validated_installation(directory, record, repairing=True)
-        with ledger.writing(trial["transaction_id"]):
-            launcher._raise_watermark(root, directory, installed, ledger.Slot.read(trial["candidate"]))
-        revoked_record = _revoke_trial_v2_locked(root, directory, record, now=now)
-        accepted = ledger.Slot.read(revoked_record["accepted"])
-        accepted_path = launcher._verified_pyz(releases, accepted)
+        else:
+            installed = launcher._validated_installation(directory, record, repairing=True)
+            with ledger.writing(trial["transaction_id"]):
+                launcher._raise_watermark(root, directory, installed, ledger.Slot.read(trial["candidate"]))
+            revoked_record = _revoke_trial_v2_locked(root, directory, record, now=now)
+            accepted = ledger.Slot.read(revoked_record["accepted"])
+            accepted_path = launcher._verified_pyz(releases, accepted)
+
+    if trial is None:
+        available, reason = launcher._check_accepted_slot(releases, idle_accepted)
+        if reason:
+            print(reason, file=sys.stderr)
+        return _result(state, "NOOP", reason=reason, accepted_slot_available=available, accepted_slot_error=reason)
 
     # Step 2 (outside locks): check for any late/in-flight systemd jobs or transitional state on
     # ipc_unit BEFORE considering is_ipc_already_healthy(). Whenever any pending job/transition is

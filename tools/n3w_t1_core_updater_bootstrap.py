@@ -868,9 +868,16 @@ def main(
             # PROD-FIX-02: Formal socket activation & IPC unit identity verification BEFORE ticket consume.
             _verify_formal_ipc_launch_context(ipc_unit=ipc_unit, ipc_socket=ipc_socket)
         try:
-            decision = select_updater_with_context(state_root, releases, ipc=is_ipc)
+            decision = select_updater_with_context(
+                state_root, releases, ipc=is_ipc, lock_timeout_s=2.0 if is_ipc else 0.0,
+            )
             path = decision["path"]
-        except ledger.StateLockBusy:
+        except ledger.StateLockBusy as error:
+            if is_ipc:
+                raise ledger.BootstrapError("updater_state_lock_busy", details={
+                    "wait_ms": getattr(error, "wait_ms", 0),
+                    "holder": getattr(error, "holder", "unknown"),
+                }) from error
             if len(args) != 1 or args[0] not in _GUARD_PROBES:
                 raise
             path = _select_guard_slot_while_locked(state_root, releases)
@@ -894,7 +901,7 @@ def main(
         os.execve(sys.executable, exec_argv, env)
     except ledger.BootstrapError as error:
         print(str(error), file=sys.stderr)
-        if error.details.get("stage") or error.code == "updater_terminal_sync_unconfirmed":
+        if error.details.get("stage") or error.code in {"updater_terminal_sync_unconfirmed", "updater_state_lock_busy"}:
             print(json.dumps(error.details, default=str), file=sys.stderr)
         return 1
     except OSError:
