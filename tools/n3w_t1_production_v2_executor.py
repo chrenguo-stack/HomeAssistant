@@ -307,6 +307,8 @@ def _check_factory_payload(payload: Path, head: str) -> None:
                 or policy.get("manifest_sha256") != hashlib.sha256(raw).hexdigest()
                 or not all(policy.get(k) for k in ("business_trust", "updater_trust", "updater_version"))):
             raise ProductionExecutorError("factory_authority_invalid")
+        if _tar_member_sha256(archive, prefix + "installer.pyz") != binding.get("installer"):
+            raise ProductionExecutorError("factory_program_drift")
         for role in ("launcher", "recovery"):
             folder = prefix + role + "/"
             manifest = _tar_member_bytes(archive, folder + "manifest.json")

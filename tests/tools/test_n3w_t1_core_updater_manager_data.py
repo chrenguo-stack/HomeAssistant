@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import n3w_t1_core_updater_slot_entry as slot_entry
 import n3w_t1_core_updater_manager_data as data
 import n3w_t1_core_updater_ha_recovery_startup as startup
 import n3w_t1_core_updater_v2 as updater_module
@@ -192,11 +193,11 @@ def test_manager_target_evidence_retries_from_the_timer_without_stopping_service
     assert install.host.running and install.host.bindings["manager"] == NEW["manager"]
     assert install.host.events.count("quiesce:manager") == 1
 
-    assert startup.cli(["--resume-pending"]) == 0
+    assert slot_entry.recovery_cli(["--resume-pending"]) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "MANAGER_TARGET_EVIDENCE_PENDING"
     assert target_samples == [1000]
     now[0] = tx["manager_data"]["target_acceptance"]["next_attempt_at_unix"]
-    assert startup.cli(["--resume-pending"]) == 0
+    assert slot_entry.recovery_cli(["--resume-pending"]) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "MANAGER_COMMITTED"
     assert install.store.read()["status"] == "COMMITTED"
     assert install.host.target_starts == 1 and install.host.predecessor_starts == 0
@@ -339,10 +340,10 @@ def test_process_interruption_during_backup_blocks_start_and_rolls_back_without_
     else:
         command = ["--resume-pending"] if entry == "timer" else []
         with install.store.lock():
-            assert startup.cli(command) == 0
+            assert slot_entry.recovery_cli(command) == 0
             assert capsys.readouterr().out == ""
             assert install.host.predecessor_starts == 0
-        assert startup.cli(command) == 0
+        assert slot_entry.recovery_cli(command) == 0
         assert json.loads(capsys.readouterr().out)["transaction_status"] == "ROLLED_BACK"
     assert install.store.read()["status"] == "ROLLED_BACK"
     assert install.host.events.count("quiesce:manager") == 1
@@ -426,7 +427,7 @@ def test_timer_rechecks_unavailable_health_after_worker_restarts_without_replay(
 
     for _ in range(12):
         # Each dispatch constructs a new engine over the same on-disk transaction.
-        assert startup.cli(["--resume-pending"]) == 0
+        assert slot_entry.recovery_cli(["--resume-pending"]) == 0
         reply = json.loads(capsys.readouterr().out)
         assert reply["status"] == "MANAGER_RECOVERY_EVIDENCE_PENDING"
         assert reply["recovery_required"]
@@ -435,7 +436,7 @@ def test_timer_rechecks_unavailable_health_after_worker_restarts_without_replay(
     assert canary.read_bytes() == b"preserve me"
 
     install.host.predecessor_ready = True
-    assert startup.cli(["--resume-pending"]) == 0
+    assert slot_entry.recovery_cli(["--resume-pending"]) == 0
     assert json.loads(capsys.readouterr().out)["transaction_status"] == "ROLLED_BACK"
     completed = install.store.read()
     assert completed["manager_data"]["predecessor_health"] == {"verdict": "PASS", "reason": None}
@@ -445,7 +446,7 @@ def test_timer_rechecks_unavailable_health_after_worker_restarts_without_replay(
     assert canary.read_bytes() == b"preserve me"
 
     final_bytes = install.store.path.read_bytes()
-    assert startup.cli(["--resume-pending"]) == 0
+    assert slot_entry.recovery_cli(["--resume-pending"]) == 0
     assert install.store.path.read_bytes() == final_bytes
     assert install.host.events == events
 
@@ -459,12 +460,12 @@ def test_boot_restarts_exact_predecessor_once_without_replaying_data_restore(ins
     marker = install.roots["n3w"] / "data-after-first-recovery"
     marker.write_bytes(b"existing predecessor write")
     install.host.running = False
-    assert startup.cli(["--resume-pending"]) == 0
+    assert slot_entry.recovery_cli(["--resume-pending"]) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "MANAGER_RECOVERY_NEEDS_REVIEW"
     assert install.host.predecessor_starts == 1
 
     install.host.boot_identity = "c" * 64
-    assert startup.cli([]) == 0
+    assert slot_entry.recovery_cli([]) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "MANAGER_RECOVERY_EVIDENCE_PENDING"
     assert install.host.predecessor_starts == 2 and install.host.target_starts == 1
     assert install.store.read()["manager_data"]["restore"] == original_restore
@@ -489,7 +490,7 @@ def test_recovery_worker_killed_after_old_service_start_does_not_restart_it(inst
     assert install.store.read()["phase"] == "ROLLBACK_AUTHORIZED"
     assert install.host.predecessor_starts == 1
     events = list(install.host.events)
-    assert startup.cli(["--resume-pending"]) == 0
+    assert slot_entry.recovery_cli(["--resume-pending"]) == 0
     assert json.loads(capsys.readouterr().out)["phase"] == "PREDECESSOR_HEALTH_PENDING"
     assert install.host.events == events
 
@@ -525,8 +526,8 @@ def test_sigkill_stale_target_permit_cannot_start_then_boot_recovers_old_image(i
             process.join()
         process.close()
     assert (install.store.root / ".manager-start").is_file()
-    assert startup.cli(["--check-application-start"]) == 1
-    assert startup.cli([]) == 0
+    assert slot_entry.recovery_cli(["--check-application-start"]) == 1
+    assert slot_entry.recovery_cli([]) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "MANAGER_ROLLED_BACK"
     assert install.host.predecessor_starts == 1 and install.host.target_starts == 0
     assert install.host.bindings == OLD
@@ -593,7 +594,7 @@ def test_n3l_new_monotonic_state_stops_rollback_before_exchange(three_roots, db,
 
 
 def test_n3l_verified_commit_and_scope_downgrade_rejection(three_roots, capsys):
-    assert startup.cli(["--manager-n3l-capability"]) == 0
+    assert slot_entry.recovery_cli(["--manager-n3l-capability"]) == 0
     assert capsys.readouterr().out.strip() == data.N3L_CAPABILITY
     assert three_roots.apply()["status"] == "PASS"
     tx = three_roots.store.read()

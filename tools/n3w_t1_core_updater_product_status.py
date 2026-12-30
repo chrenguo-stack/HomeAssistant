@@ -1,13 +1,18 @@
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import n3w_t1_core_updater_bootstrap as launcher
+import n3w_t1_core_updater_startup_contract as ledger
+import n3w_t1_core_updater_systemd as systemd
 from n3w_t1_core_updater_common import UpdaterError
-from n3w_t1_core_updater_ha_usb_state import PREPARE_CAPACITY_FAILURES
+from n3w_t1_core_updater_ha_ipc import ha_image_version
+from n3w_t1_core_updater_ha_usb_state import PREPARE_CAPACITY_FAILURES, U13A
 from n3w_t1_core_updater_v2_common import COMPONENTS, IMAGE_PREFIXES, TERMINAL_TX_V2, UpdaterV2Error
 from n3w_t1_core_updater_v2_state import V2StateStore
 
@@ -21,6 +26,8 @@ PRODUCT_STATUS_MOUNT_REQUEST_SCHEMA = "gh.n3w-t1-ota-status-request/4"
 PRODUCT_STATUS_MOUNT_SCHEMA = "gh.n3w-t1-ota-status/4"
 PRODUCT_STATUS_LATEST_REQUEST_SCHEMA = "gh.n3w-t1-ota-status-request/5"
 PRODUCT_STATUS_LATEST_SCHEMA = "gh.n3w-t1-ota-status/5"
+PRODUCT_STATUS_FULL_REQUEST_SCHEMA = "gh.n3w-t1-ota-status-request/6"
+PRODUCT_STATUS_FULL_SCHEMA = "gh.n3w-t1-ota-status/6"
 _COMPONENT_BY_LEDGER = {"legacy": "manager", "ha": "homeassistant", "broker": "broker"}
 _IMAGE_TAG = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}")
 
@@ -44,7 +51,7 @@ def _ha_media_state(record: dict[str, Any] | None) -> str:
 
 
 def _ledger_projection(
-    records: dict[str, dict[str, Any] | None], active_owner: str | None,
+    records: dict[str, dict[str, Any] | None], active_owner: str | None, *, full=False,
 ) -> tuple[str | None, str | None, dict[str, dict[str, Any]]]:
     current = {component: records[owner] for owner, component in _COMPONENT_BY_LEDGER.items()}
     active = _COMPONENT_BY_LEDGER.get(active_owner)
@@ -77,6 +84,20 @@ def _ledger_projection(
             "recovery_required": recovery_required,
             "media_state": media_state,
         }
+        if full:
+            data = record or {}
+            result[component]["transaction_id_sha256"] = data.get("transaction_id_sha256")
+            if component == "broker":
+                backup = data.get("broker_backup")
+                report = data.get("last_acceptance_report")
+                result[component].update(
+                    backup_recorded=isinstance(backup, dict) and bool(backup.get("manifest_sha256")),
+                    acceptance_verdict=report.get("verdict") if isinstance(report, dict) else None,
+                )
+            if component == "homeassistant":
+                field = "target_image_ref" if data.get("phase") == U13A else "current_image_ref"
+                result[component].update(installed_version=ha_image_version(data.get(field)),
+                                         data_backup_verified=data.get("ha_data_backup_verified"))
     latest: str | None
     if active is not None:
         latest = active
@@ -106,22 +127,111 @@ def _runtime_projection(component: str, images: list[str] | None) -> dict[str, A
     return {"running": True, "running_image_tag": tag if _IMAGE_TAG.fullmatch(tag) else None}
 
 
+def _ipc_health() -> str:
+    try:
+        keys = ("ActiveState", "SubState", "MainPID")
+        proc = systemd.run_systemctl(
+            ["show", "-p", keys[0], "-p", keys[1], "-p", keys[2], launcher.IPC_SERVICE], timeout_s=1,
+        )
+        if proc.returncode == 0:
+            props = systemd.parse_systemctl_show_strict(proc.stdout, keys)
+            if (props["ActiveState"], props["SubState"]) == ("active", "running") and int(props["MainPID"]) > 0:
+                return "RUNNING"
+            return "NOT_RUNNING"
+    except (ledger.BootstrapError, OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return "UNKNOWN"
+
+
+def _snapshot(store):
+    fd = launcher._private_directory(store.root)
+    try:
+        record = launcher._required_activation(fd)
+        installed = launcher._validated_installation(fd, record)
+        receipt = ledger.read_volatile(store.root, "handoff")
+        pending = ledger.pending_handoff(store.root)
+        return record, installed, receipt, pending, store.read_intent_journal()["offers"]
+    finally:
+        os.close(fd)
+
+
+def read_updater_status(store: V2StateStore, transaction_id: str | None = None) -> dict:
+    """Use the issuer's association and the controller's terminal evidence, never unit exit success."""
+    result = {
+        "accepted": None, "highest_accepted_version": None, "logical_state": "UNKNOWN",
+        "read_only": True, "service_health": _ipc_health(), "transaction_id": transaction_id,
+        "target_version": None, "outcome": "OUTCOME_UNKNOWN",
+    }
+    try:
+        snapshot = _snapshot(store)
+        record, installed, receipt, pending, offers = snapshot
+        slot = ledger.Slot.read(record["accepted"])
+        launcher._verified_pyz(store.releases_root or ledger.RELEASES_ROOT, slot)
+        if snapshot != _snapshot(store):
+            return result
+    except (ledger.BootstrapError, UpdaterV2Error, OSError, ValueError, TypeError, RecursionError):
+        return result
+
+    trial = record["trial"]
+    water = installed["highest_accepted_version"]
+    read_only = receipt != ledger.credential(record) if trial else pending is not None
+    result.update(accepted=record["accepted"], highest_accepted_version=water,
+                  logical_state=ledger.derive_logical_state(record), read_only=read_only)
+    if read_only:
+        result["outcome"] = "NEEDS_RECOVERY"
+    if trial:
+        if transaction_id in (None, trial["transaction_id"]):
+            result.update(transaction_id=trial["transaction_id"], target_version=trial["candidate"]["version"])
+        return result
+
+    entries = (entry for key, entry in offers.items() if key.startswith("updater:")
+               and transaction_id in (None, entry["transaction"]))
+    entry = max(entries, key=lambda e: ledger._version(e["target"]["version"]), default=None)
+    if not entry:
+        return result
+    target = entry["target"]
+    result.update(transaction_id=entry["transaction"], target_version=target["version"])
+    if entry["state"] != "ISSUED":
+        result["outcome"] = "NEEDS_RECOVERY"
+        return result
+    if (read_only or water != target["version"]
+            or record["consumed_authorizations"][-1:] != [entry["authorization_sha256"]]):
+        return result
+    # Without a trial the validated I slot must equal A.accepted, including its SHA.
+    if record["accepted"] == target and receipt is None:
+        result["outcome"] = "COMMITTED"
+    elif record["accepted"] == entry["predecessor"]:
+        identity = ledger.binding({"accepted": record["accepted"], "trial": {
+            "transaction_id": entry["transaction"], "boot_sha256": entry["boot_sha256"],
+            "candidate": target, "manifest_sha256": entry["digest"],
+            "authorization_sha256": entry["authorization_sha256"],
+        }})
+        if receipt == "rolled " + identity:
+            result.update(outcome="ROLLED_BACK", message="升级失败且已回滚旧版")
+    return result
+
+
 def read_product_status(
     store: V2StateStore, read_running_images: Callable[[], dict[str, list[str]]],
     *, include_history: bool = False,
     observe_bound_media: Callable[[str, Path], str] | None = None,
     observe_bound_mounts: Callable[[str, Path], tuple[str, str]] | None = None,
-    include_latest: bool = False,
+    include_latest: bool = False, include_updater: bool | None = None,
 ) -> dict[str, Any]:
     """Project public state without a writer lock, service actions or acceptance probes."""
     include_media = observe_bound_media is not None or observe_bound_mounts is not None
+    if include_updater is None:
+        include_updater = not (include_media or include_history or include_latest)
+    if include_updater:
+        include_media = False
+        observe_bound_mounts = None
     include_history = include_history or include_media
     media_presence = "UNKNOWN"
     mount_observation = "UNKNOWN"
     latest: str | None = None
     try:
         before = store.read_transaction_snapshot()
-        active, latest, components = _ledger_projection(*before)
+        active, latest, components = _ledger_projection(*before, full=include_updater)
     except (UpdaterV2Error, OSError, TypeError, ValueError):
         before = None
 
@@ -204,4 +314,17 @@ def read_product_status(
     }
     if include_latest:
         payload["latest_component"] = latest if available else None
+    if include_updater:
+        payload["schema"] = PRODUCT_STATUS_FULL_SCHEMA
+        ha = components["homeassistant"]
+        ha.pop("media_state", None)
+        ha.update(read_only=True, image_update_allowed=False)
+        if not ha.get("installed_version"):
+            ha["installed_version"] = ha_image_version(IMAGE_PREFIXES["homeassistant"] + (ha["running_image_tag"] or ""))
+        ha.setdefault("data_backup_verified", None)
+        for state in components.values():
+            state["service_health"] = {True: "RUNNING", False: "NOT_RUNNING", None: "UNKNOWN"}[state["running"]]
+        updater = components["updater"] = read_updater_status(store)
+        if updater["logical_state"] in (ledger.STATE_PENDING_TRIAL, ledger.STATE_TRIAL_AWAITING_DECISION):
+            payload["active_component"] = "updater"
     return payload

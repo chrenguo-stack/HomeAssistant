@@ -18,7 +18,6 @@ from n3w_t1_core_updater_release_contract import ReleasePin
 from n3w_t1_core_updater_v2_common import (
     A1_CLASSIFICATION_SHA256,
     APPLY_CONFIRMATION_V2,
-    TARGET_SCHEMA_V2,
     TX_SCHEMA_V2,
     ComponentTarget,
     UpgradeBaseline,
@@ -1805,6 +1804,7 @@ def test_n3l_authority_matches_runtime_and_covers_writer_inventory(
 
 @pytest.mark.parametrize("supported", [True, False])
 def test_n3l_recovery_probe_checks_accepted_program_before_claim(tmp_path, monkeypatch, supported):
+    import n3w_t1_core_updater_startup_contract as trial_startup_contract
     import n3w_t1_core_updater_bootstrap as boot
     import n3w_t1_core_updater_self_update as update
 
@@ -1815,8 +1815,8 @@ def test_n3l_recovery_probe_checks_accepted_program_before_claim(tmp_path, monke
                     for key, path in {**hostmod.MANAGER_DATA_BINDS, hostmod.N3L_ROOT: hostmod.N3L_SOURCE}.items()],
     }
     monkeypatch.setattr(host, "render_compose", lambda: {"services": {"manager": manager}})
-    monkeypatch.setattr(boot, "STATE_ROOT", tmp_path)
-    (tmp_path / boot.ACTIVATION_RECORD).touch()
+    monkeypatch.setattr(trial_startup_contract, "STATE_ROOT", tmp_path)
+    (tmp_path / trial_startup_contract.ACTIVATION_RECORD).touch()
     slot = tmp_path / "accepted.pyz"
     checks = []
     monkeypatch.setattr(update, "_verify_bootstrap_enrollment", lambda state, root: checks.append(state))

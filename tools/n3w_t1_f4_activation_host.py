@@ -4916,13 +4916,13 @@ def _assemble_ota(authorization_id: str) -> dict[str, object]:
         if (not policy.is_file() or release.get("ota_policy_sha256") != _sha256_file(policy)
                 or _read_json_file(policy, mode=0o600).get("source_head") != verified["release_id"]):
             raise F4Error("factory_ota_policy_invalid")
-        for name in ("manifest.json", "recovery/recovery.pyz"):
+        for name in ("manifest.json", "installer.pyz", "recovery/recovery.pyz"):
             path = _safe_package_file(package, name)
             if (path.resolve() != path or path.stat().st_uid != 0 or path.stat().st_mode & 0o022
                     or _sha256_file(path) != verified["ota_factory"].get(name)):
                 raise F4Error("factory_ota_payload_drift")
         _advance_transaction("PERSISTENCE_ENABLED", ota_authorizations=[*history, authorization_id])
-        raw = _run(("/usr/bin/python3", "-I", str(package / "recovery/recovery.pyz"),
+        raw = _run(("/usr/bin/python3", "-I", str(package / "installer.pyz"),
                     "factory-install"), timeout=1800)
         result = json.loads(raw)
         if (result.get("source_head") != verified["release_id"]

@@ -13,6 +13,8 @@ from types import SimpleNamespace
 
 import pytest
 
+import n3w_t1_core_updater_slot_entry as slot_entry
+import n3w_t1_core_updater_product_entry as product_callbacks
 from n3w_t1_core_updater_broker_state import B2R, B3, PREPARE_REJECTED, BrokerStateStore, new_broker_transaction
 from n3w_t1_core_updater_common import TX_SCHEMA
 from n3w_t1_core_updater_ha_ipc import (
@@ -98,6 +100,8 @@ def _executor(tmp_path: Path) -> tuple[HaUsbIpcExecutor, Resolver, HaUsbStateSto
 
 
 def test_prepare_creates_only_u1_transaction(tmp_path: Path, monkeypatch) -> None:
+    # Exercise the frozen engine behind the first-release write policy.
+    monkeypatch.setattr("n3w_t1_core_updater_ha_ipc.require_ha_writes", lambda: None)
     executor, resolver, store = _executor(tmp_path)
     resolve = resolver.resolve_homeassistant_release
 
@@ -165,7 +169,9 @@ def _ready_ha(executor, store):
     )
 
 
-def test_install_requires_exact_existing_u4_admission(tmp_path: Path) -> None:
+def test_install_requires_exact_existing_u4_admission(tmp_path: Path, monkeypatch) -> None:
+    # Exercise the frozen engine behind the first-release write policy.
+    monkeypatch.setattr("n3w_t1_core_updater_ha_ipc.require_ha_writes", lambda: None)
     executor, _, store = _executor(tmp_path)
     store.write(_ready_ha(executor, store))
 
@@ -194,6 +200,8 @@ def _broker_record():
 
 
 def test_product_status_shows_active_broker_and_independent_terminal_results(tmp_path, monkeypatch):
+    # Exercise the frozen engine behind the first-release write policy.
+    monkeypatch.setattr("n3w_t1_core_updater_ha_ipc.require_ha_writes", lambda: None)
     executor, resolver, ha = _executor(tmp_path)
     ha_ready = _ready_ha(executor, ha)
     ha.write(record_pre_cutover_failure_terminal({
@@ -217,7 +225,7 @@ def test_product_status_shows_active_broker_and_independent_terminal_results(tmp
         ))
 
     monkeypatch.setattr(LocalHost, "_run", staticmethod(list_running))
-    dispatcher = HaUsbIpcDispatcher(executor)
+    dispatcher = HaUsbIpcDispatcher(executor, product_handler=product_callbacks.handle_ipc)
     resolver.calls.clear()
     before = {p.name: p.read_bytes() for p in ha.root.iterdir()}
     with manager.lock():
@@ -261,11 +269,13 @@ def test_product_status_handles_legacy_manager_and_broker_prepare_rejection(tmp_
     (None, "BINDING_RECORDED"),
     ("ha_usb_target_space_insufficient", "CAPACITY_BLOCKED"),
 ])
-def test_product_status_uses_ha_media_evidence_in_ledger(tmp_path, failure_code, media_state):
+def test_product_status_uses_ha_media_evidence_in_ledger(tmp_path, failure_code, media_state, monkeypatch):
+    # Exercise the frozen engine behind the first-release write policy.
+    monkeypatch.setattr("n3w_t1_core_updater_ha_ipc.require_ha_writes", lambda: None)
     executor, _, store = _executor(tmp_path)
     tx = start_target_preparation(_bound_ha(executor, store))
     store.write({**tx, "failure_code": failure_code})
-    status = read_product_status(V2StateStore(store.root), lambda: {})
+    status = read_product_status(V2StateStore(store.root), lambda: {}, include_updater=False)
     assert status["active_component"] == "homeassistant"
     assert status["components"]["homeassistant"]["media_state"] == media_state
     assert status["components"]["homeassistant"]["running"] is None
@@ -277,7 +287,7 @@ def test_product_status_keeps_historical_generic_v2_component_identity(tmp_path)
         "schema": TX_SCHEMA_V2, "component": "homeassistant",
         "phase": "ROLLBACK_AUTHORIZED", "status": "ROLLING_BACK",
     })
-    status = read_product_status(store, lambda: {})
+    status = read_product_status(store, lambda: {}, include_updater=False)
     assert status["active_component"] == "homeassistant"
     assert status["components"]["manager"]["transaction_status"] == "IDLE"
     assert status["components"]["homeassistant"]["recovery_required"] is True
@@ -285,6 +295,8 @@ def test_product_status_keeps_historical_generic_v2_component_identity(tmp_path)
 
 
 def test_product_status_reads_archived_outcomes_without_promoting_them(tmp_path, monkeypatch):
+    # Exercise the frozen engine behind the first-release write policy.
+    monkeypatch.setattr("n3w_t1_core_updater_ha_ipc.require_ha_writes", lambda: None)
     executor, resolver, ha = _executor(tmp_path)
     old = StateStore(ha.root)
     manager = V2StateStore(ha.root)
@@ -327,7 +339,7 @@ def test_product_status_reads_archived_outcomes_without_promoting_them(tmp_path,
     before = {path.relative_to(ha.root): path.read_bytes() for path in ha.root.rglob("*.json")}
     resolver.calls.clear()
     with manager.lock():
-        payload = HaUsbIpcDispatcher(executor).handle(json.dumps({
+        payload = HaUsbIpcDispatcher(executor, product_handler=product_callbacks.handle_ipc).handle(json.dumps({
             "schema": PRODUCT_STATUS_HISTORY_REQUEST_SCHEMA, "operation": "status",
         }).encode("utf-8"))
     status = json.loads(payload)
@@ -394,7 +406,7 @@ def test_product_status_does_not_infer_terminals_from_unstable_ledgers(tmp_path,
             store.write({**record, "phase": "AUTHORIZED", "status": "APPLYING"})
         return {"broker": ["unexpected:tag"]}
 
-    status = read_product_status(store, read_runtime)
+    status = read_product_status(store, read_runtime, include_updater=False)
     assert status["transaction_state_available"] is False
     assert status["active_component"] is None
     assert all(component["transaction_status"] == "UNKNOWN" for component in status["components"].values())
@@ -415,6 +427,8 @@ def test_product_status_does_not_infer_terminals_from_unstable_ledgers(tmp_path,
     ],
 )
 def test_product_media_presence_uses_cached_inventory_only(tmp_path, monkeypatch, fault, presence):
+    # Exercise the frozen engine behind the first-release write policy.
+    monkeypatch.setattr("n3w_t1_core_updater_ha_ipc.require_ha_writes", lambda: None)
     import n3w_t1_core_updater_ha_mounted_media as media
 
     executor, resolver, store = _executor(tmp_path)
@@ -463,7 +477,7 @@ def test_product_media_presence_uses_cached_inventory_only(tmp_path, monkeypatch
     monkeypatch.setattr(media, "_protected_devices", lambda root: {"8:0"} if fault == "protected" else {"253:1"})
     monkeypatch.setattr(LocalHost, "running_component_images", lambda self: {"homeassistant": []})
     resolver.calls.clear()
-    dispatcher = HaUsbIpcDispatcher(executor)
+    dispatcher = HaUsbIpcDispatcher(executor, product_handler=product_callbacks.handle_ipc)
     for schema in (PRODUCT_STATUS_REQUEST_SCHEMA, PRODUCT_STATUS_HISTORY_REQUEST_SCHEMA):
         old = json.loads(dispatcher.handle(json.dumps({"schema": schema, "operation": "status"}).encode()))
         assert "bound_media_presence" not in old["components"]["homeassistant"]
@@ -485,7 +499,9 @@ def test_product_media_presence_uses_cached_inventory_only(tmp_path, monkeypatch
     assert resolver.calls == []
 
 
-def test_product_discards_media_observation_if_binding_snapshot_changes(tmp_path):
+def test_product_discards_media_observation_if_binding_snapshot_changes(tmp_path, monkeypatch):
+    # Exercise the frozen engine behind the first-release write policy.
+    monkeypatch.setattr("n3w_t1_core_updater_ha_ipc.require_ha_writes", lambda: None)
     executor, _, store = _executor(tmp_path)
     bound = _bound_ha(executor, store)
     store.write(bound)
@@ -509,6 +525,8 @@ def test_product_discards_media_observation_if_binding_snapshot_changes(tmp_path
     ],
 )
 def test_product_status_samples_other_mount_namespaces_without_eject_claim(tmp_path, monkeypatch, fixture, expected):
+    # Exercise the frozen engine behind the first-release write policy.
+    monkeypatch.setattr("n3w_t1_core_updater_ha_ipc.require_ha_writes", lambda: None)
     import n3w_t1_core_updater_ha_mounted_media as media
 
     executor, resolver, store = _executor(tmp_path)
@@ -559,7 +577,7 @@ def test_product_status_samples_other_mount_namespaces_without_eject_claim(tmp_p
     monkeypatch.setattr(LocalHost, "running_component_images", lambda self: {})
     resolver.calls.clear()
     with store.lock():
-        payload = HaUsbIpcDispatcher(executor).handle(json.dumps({
+        payload = HaUsbIpcDispatcher(executor, product_handler=product_callbacks.handle_ipc).handle(json.dumps({
             "schema": PRODUCT_STATUS_MOUNT_REQUEST_SCHEMA, "operation": "status",
         }).encode())
     report = json.loads(payload)
@@ -573,6 +591,8 @@ def test_product_status_samples_other_mount_namespaces_without_eject_claim(tmp_p
 
 
 def test_recovery_cleanup_failure_preserves_persisted_terminal(tmp_path, monkeypatch, capsys):
+    # Exercise the frozen engine behind the first-release write policy.
+    monkeypatch.setattr("n3w_t1_core_updater_ha_ipc.require_ha_writes", lambda: None)
     import n3w_t1_core_updater_ha_recovery_startup as startup
     import n3w_t1_core_updater_ha_usb as recovery
 
@@ -615,12 +635,12 @@ def test_recovery_cleanup_failure_preserves_persisted_terminal(tmp_path, monkeyp
     monkeypatch.setattr(recovery, "_resume_ha_data_rollback", rollback)
     monkeypatch.setattr(recovery, "ha_data_rollback_required", lambda tx: tx["status"] == "ACTIVE")
 
-    assert startup.main(pending_only=True) == 1
+    assert startup.main(products=product_callbacks, pending_only=True) == 1
     warning = capsys.readouterr()
     assert json.loads(warning.out) == {"status": "RECOVERY_STARTUP_NEEDS_REVIEW"}
     assert json.loads(warning.err) == {"failure_reason": "ha_usb_recovery_unmount_failed"}
     assert store.read() == terminal and cleanups == ["ROLLED_BACK"]
-    assert startup.main(pending_only=True) == 0
+    assert startup.main(products=product_callbacks, pending_only=True) == 0
     assert capsys.readouterr().out == ""
     assert store.read() == terminal and cleanups == ["ROLLED_BACK"]
 
@@ -633,7 +653,7 @@ def test_recovery_cleanup_failure_preserves_persisted_terminal(tmp_path, monkeyp
 )
 def test_product_status_ipc_cannot_submit_actions(tmp_path, request_schema):
     executor, resolver, store = _executor(tmp_path)
-    reply = json.loads(HaUsbIpcDispatcher(executor).handle(json.dumps({
+    reply = json.loads(HaUsbIpcDispatcher(executor, product_handler=product_callbacks.handle_ipc).handle(json.dumps({
         "schema": request_schema, "operation": "submit", "action": "INSTALL",
     }).encode()))
     assert reply["accepted"] is False
@@ -653,24 +673,24 @@ def test_product_status_cli_reads_without_creating_ledger(tmp_path, monkeypatch,
         raise OSError("synthetic unavailable runtime")
 
     monkeypatch.setattr(startup, "LocalHost", lambda: SimpleNamespace(running_component_images=missing_daemon))
-    assert startup.cli(["--product-status"]) == 0
+    assert slot_entry.recovery_cli(["--product-status"]) == 0
     status = json.loads(capsys.readouterr().out)
     assert status["schema"] == PRODUCT_STATUS_SCHEMA
     assert status["transaction_state_available"] is True
     assert status["active_component"] is None
     assert status["components"]["manager"]["running"] is None
-    assert startup.cli(["--product-status-with-history"]) == 0
+    assert slot_entry.recovery_cli(["--product-status-with-history"]) == 0
     status = json.loads(capsys.readouterr().out)
     assert status["schema"] == PRODUCT_STATUS_HISTORY_SCHEMA
     assert status["components"]["manager"]["archive_state_available"] is True
     assert status["components"]["manager"]["archived_terminal"] is None
     monkeypatch.setattr(startup, "observe_bound_usb_presence", lambda *_: pytest.fail("no media binding to observe"))
-    assert startup.cli(["--product-status-with-media"]) == 0
+    assert slot_entry.recovery_cli(["--product-status-with-media"]) == 0
     status = json.loads(capsys.readouterr().out)
     assert status["schema"] == PRODUCT_STATUS_MEDIA_SCHEMA
     assert status["components"]["homeassistant"]["bound_media_presence"] == "NOT_BOUND"
     monkeypatch.setattr(startup, "observe_bound_usb_mounts", lambda *_: pytest.fail("no media binding to observe"))
-    assert startup.cli(["--product-status-with-mounts"]) == 0
+    assert slot_entry.recovery_cli(["--product-status-with-mounts"]) == 0
     status = json.loads(capsys.readouterr().out)
     assert status["schema"] == PRODUCT_STATUS_MOUNT_SCHEMA
     assert status["components"]["homeassistant"]["bound_media_mounts"] == "NOT_BOUND"
@@ -679,7 +699,7 @@ def test_product_status_cli_reads_without_creating_ledger(tmp_path, monkeypatch,
 
 def test_dispatcher_rejects_path_injection_without_executor_call(tmp_path: Path) -> None:
     executor, resolver, _ = _executor(tmp_path)
-    dispatcher = HaUsbIpcDispatcher(executor)
+    dispatcher = HaUsbIpcDispatcher(executor, product_handler=product_callbacks.handle_ipc)
     response = json.loads(
         dispatcher.handle(
             json.dumps(
@@ -701,7 +721,7 @@ def test_dispatcher_rejects_path_injection_without_executor_call(tmp_path: Path)
 
 def test_dispatcher_rejects_unknown_action(tmp_path: Path) -> None:
     executor, resolver, _ = _executor(tmp_path)
-    dispatcher = HaUsbIpcDispatcher(executor)
+    dispatcher = HaUsbIpcDispatcher(executor, product_handler=product_callbacks.handle_ipc)
     response = json.loads(
         dispatcher.handle(
             json.dumps(
@@ -723,7 +743,7 @@ def test_unix_server_enforces_peer_uid_and_round_trip(tmp_path: Path) -> None:
     executor, _, _ = _executor(tmp_path)
     path = tmp_path / "ha-ota.sock"
     server = UnixSocketHaOtaServer(
-        dispatcher=HaUsbIpcDispatcher(executor),
+        dispatcher=HaUsbIpcDispatcher(executor, product_handler=product_callbacks.handle_ipc),
         path=path,
         expected_peer_uid=os.getuid(),
     )
@@ -759,7 +779,7 @@ def test_server_rejects_existing_socket_path(tmp_path: Path) -> None:
     other.mkdir()
     executor, _, _ = _executor(other)
     server = UnixSocketHaOtaServer(
-        dispatcher=HaUsbIpcDispatcher(executor),
+        dispatcher=HaUsbIpcDispatcher(executor, product_handler=product_callbacks.handle_ipc),
         path=path,
         expected_peer_uid=os.getuid(),
     )
@@ -817,6 +837,8 @@ def test_local_release_admission_rejects_drift(tmp_path, fault):
 
 @pytest.mark.parametrize("wrong_uid", [False, True])
 def test_activated_ipc_uses_manager_client_and_pinned_release(tmp_path, monkeypatch, wrong_uid):
+    # Exercise the frozen engine behind the first-release write policy.
+    monkeypatch.setattr("n3w_t1_core_updater_ha_ipc.require_ha_writes", lambda: None)
     repo = Path(__file__).resolve().parents[2]
     monkeypatch.syspath_prepend(str(repo / "host/greenhouse-manager/src"))
     from greenhouse_manager.runtime.t1_ota_ipc import UnixSocketOtaBridge
@@ -862,12 +884,14 @@ if descriptor != 3:
     os.close(descriptor)
 os.environ["LISTEN_PID"] = str(os.getpid())
 os.environ["LISTEN_FDS"] = "1"
+ipc.require_ha_writes = lambda: None  # Frozen engine in this child only.
 ipc.IPC_SOCKET = Path(sys.argv[2])
 ipc.MANAGER_PEER_UID = int(sys.argv[3])
 startup.HaUsbStateStore = lambda: ipc.HaUsbStateStore(Path(sys.argv[4]))
 startup.LocalHaPredecessorRuntime = lambda: SimpleNamespace(_runtime=lambda _: json.loads(sys.argv[5]))
 ipc.LocalHost = lambda: SimpleNamespace(running_component_images=lambda: {"manager": [], "homeassistant": [], "broker": []})
-raise SystemExit(startup.cli(["--serve-ipc"]))
+import n3w_t1_core_updater_slot_entry as slot_entry
+raise SystemExit(slot_entry.recovery_cli(["--serve-ipc"]))
 """, str(descriptor), str(path), str(os.getuid() + int(wrong_uid)), str(store.root), json.dumps(current)),
                 env=child_env, pass_fds=(descriptor,),
             )
@@ -909,16 +933,17 @@ raise SystemExit(startup.cli(["--serve-ipc"]))
                 process.wait(timeout=5)
 
 def test_ipc_cli_requires_passed_listener(monkeypatch, capsys):
-    import n3w_t1_core_updater_ha_recovery_startup as startup
 
     monkeypatch.delenv("LISTEN_PID", raising=False)
     monkeypatch.delenv("LISTEN_FDS", raising=False)
-    assert startup.cli(["--serve-ipc"]) == 1
+    assert slot_entry.recovery_cli(["--serve-ipc"]) == 1
     assert json.loads(capsys.readouterr().out) == {"status": "IPC_STARTUP_NEEDS_REVIEW"}
 
 
 @pytest.mark.parametrize("fault", [None, "wrong_transaction", "busy", "backend", "still_present", "domain_present", "wrong_generation"])
 def test_ha_eject_requires_physical_release_and_binds_a_private_receipt(tmp_path, monkeypatch, fault):
+    # Exercise the frozen engine behind the first-release write policy.
+    monkeypatch.setattr("n3w_t1_core_updater_ha_ipc.require_ha_writes", lambda: None)
     import n3w_t1_core_updater_ha_eject as eject
     from n3w_t1_core_updater_product_intent import REQUEST_SCHEMA as PANEL_REQUEST_SCHEMA
 
@@ -966,19 +991,21 @@ def test_ha_eject_requires_physical_release_and_binds_a_private_receipt(tmp_path
     monkeypatch.setattr(eject, "observe_bound_usb_presence", observed)
     monkeypatch.setattr(eject.time, "sleep", lambda _: None)
 
-    dispatch = HaUsbIpcDispatcher(executor)
+    dispatch = HaUsbIpcDispatcher(executor, product_handler=product_callbacks.handle_ipc)
 
     def panel():
         raw = canonical({"schema": PANEL_REQUEST_SCHEMA, "operation": "offers"})
-        return json.loads(dispatch.handle(raw))
+        view = json.loads(dispatch.handle(raw))
+        assert view["usb_eject_state"] == "NOT_BOUND"
+        return view
 
     v2 = V2StateStore(store.root)
-    assert panel()["usb_eject_state"] == "EJECT_NOT_VERIFIED"
+    assert eject.read_eject_state(v2) == "EJECT_NOT_VERIFIED"
     if fault is not None:
         with pytest.raises(UpdaterV2Error, match="ha_usb_eject_"):
             eject.eject_bound_disk(v2, "0" * 64 if fault == "wrong_transaction" else tx_id, eject.EJECT_CONFIRMATION)
         assert store.read() == terminal
-        assert panel()["usb_eject_state"] == "EJECT_NOT_VERIFIED"
+        assert eject.read_eject_state(v2) == "EJECT_NOT_VERIFIED"
         assert events == ([] if fault == "wrong_transaction" else ["remove"])
         return
 
@@ -988,17 +1015,17 @@ def test_ha_eject_requires_physical_release_and_binds_a_private_receipt(tmp_path
     assert result == terminal
     assert receipt["disk_sequence"] == 123 and receipt["transaction_id_sha256"] == tx_id
     before = store.path.read_bytes()
-    assert panel()["usb_eject_state"] == "SAFE_TO_REMOVE"
+    assert eject.read_eject_state(v2) == "SAFE_TO_REMOVE"
     assert filesystem not in json.dumps(panel())
     assert eject.eject_bound_disk(v2, tx_id, eject.EJECT_CONFIRMATION) == "SAFE_TO_REMOVE"
     assert events == ["remove"] and store.path.read_bytes() == before
     with pytest.raises(UpdaterV2Error, match="ha_usb_safe_eject_receipt_invalid"):
         store.write({**terminal, "usb_safe_eject_receipt": {**receipt, "usb_filesystem_uuid": "unrelated"}})
     block.mkdir()
-    assert panel()["usb_eject_state"] == "EJECT_NOT_VERIFIED"
+    assert eject.read_eject_state(v2) == "EJECT_NOT_VERIFIED"
     block.rmdir()
     boot = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
-    assert panel()["usb_eject_state"] == "EJECT_NOT_VERIFIED"
+    assert eject.read_eject_state(v2) == "EJECT_NOT_VERIFIED"
 
 
 @pytest.mark.parametrize("fault", [None, "busy", "generation", "rebound", "flush", "remove"])

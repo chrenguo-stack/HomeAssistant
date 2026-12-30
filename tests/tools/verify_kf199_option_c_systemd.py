@@ -49,6 +49,8 @@ TOOLS_DIR = REPO_ROOT / "tools"
 SYSTEMD_TEMPLATES_DIR = REPO_ROOT / "infra/n3w-t1/systemd"
 sys.path.insert(0, str(TOOLS_DIR))
 
+import n3w_t1_core_updater_self_update as trial_self_update
+import n3w_t1_core_updater_startup_contract as trial_startup_contract
 import n3w_t1_core_updater_bootstrap as boot
 import n3w_t1_core_updater_ha_ipc as ha_ipc
 from n3w_t1_core_updater_ha_usb_state import HaUsbStateStore
@@ -154,6 +156,8 @@ import json, os, signal, socket, sys, time
 from pathlib import Path
 
 sys.path.insert(0, {str(TOOLS_DIR)!r})
+import n3w_t1_core_updater_self_update as trial_self_update
+import n3w_t1_core_updater_startup_contract as trial_startup_contract
 import n3w_t1_core_updater_bootstrap as boot
 import n3w_t1_core_updater_ha_ipc as ha_ipc
 from n3w_t1_core_updater_ha_usb_state import HaUsbStateStore
@@ -187,7 +191,7 @@ def _audit(event: str, data: dict) -> None:
 
 def _run_ipc() -> int:
     _log_launch()
-    boot.set_lock_audit_hook(_audit)
+    trial_startup_contract.set_lock_audit_hook(_audit)
     if (STATE_ROOT / f".crash-version-{{VERSION}}").exists():
         return 42
     if (STATE_ROOT / ".stall-main-loop").exists():
@@ -297,7 +301,7 @@ def _render_official_unit(
     rendered = rendered.replace("/run/n3w/t1-ota/ha-ota.sock", str(IPC_SOCKET_PATH))
     rendered = rendered.replace(
         "/var/lib/n3w-t1-core-updater/updater-activation.json",
-        str(STATE_ROOT / boot.ACTIVATION_RECORD),
+        str(STATE_ROOT / trial_startup_contract.ACTIVATION_RECORD),
     )
     rendered = rendered.replace(
         "/usr/bin/python3 -I /opt/n3w-t1-core-updater/ha-recovery.pyz",
@@ -387,14 +391,14 @@ def _reset_state(slots: dict[str, tuple[Path, str]], version: str = "1.0.0") -> 
     # R2-05: Keep AUDIT_LOG cumulative across ALL scenarios (never truncate in _reset_state).
 
     _, sha = slots[version]
-    slot = boot.Slot(version, sha)
-    _write_json(STATE_ROOT / boot.INSTALLED_RECORD, {
-        "schema": boot.INSTALLED_SCHEMA,
+    slot = trial_startup_contract.Slot(version, sha)
+    _write_json(STATE_ROOT / trial_startup_contract.INSTALLED_RECORD, {
+        "schema": trial_startup_contract.INSTALLED_SCHEMA,
         "updater_version": version,
         "updater_pyz_sha256": sha,
         "highest_accepted_version": version,
     })
-    _write_json(STATE_ROOT / boot.ACTIVATION_RECORD, boot.new_idle_activation_record(slot))
+    _write_json(STATE_ROOT / trial_startup_contract.ACTIVATION_RECORD, trial_startup_contract.new_idle_activation_record(slot))
     _sys("start", IPC_SOCKET_UNIT)
     _sys("start", IPC_SERVICE_UNIT)
     _wait_active(IPC_SERVICE_UNIT, timeout=5.0)
@@ -472,10 +476,10 @@ def _count_launches() -> int:
 
 def _run_official_entry(cli_args: list[str]) -> int:
     """Invoke REAL product boot.main() directly with ZERO bypass flags or shortcuts."""
-    boot.set_lock_audit_hook(_audit_to_file)
+    trial_startup_contract.set_lock_audit_hook(_audit_to_file)
     is_recovery_unit = cli_args == [boot.RESUME_COMMAND] and boot._current_process_cgroup().endswith(f"/{RECOVERY_SERVICE_UNIT}")
-    act_before = _file_sha_or_none(STATE_ROOT / boot.ACTIVATION_RECORD) if is_recovery_unit else None
-    inst_before = _file_sha_or_none(STATE_ROOT / boot.INSTALLED_RECORD) if is_recovery_unit else None
+    act_before = _file_sha_or_none(STATE_ROOT / trial_startup_contract.ACTIVATION_RECORD) if is_recovery_unit else None
+    inst_before = _file_sha_or_none(STATE_ROOT / trial_startup_contract.INSTALLED_RECORD) if is_recovery_unit else None
     launches_before = _count_launches() if is_recovery_unit else 0
     rc = boot.main(
         cli_args,
@@ -493,9 +497,9 @@ def _run_official_entry(cli_args: list[str]) -> int:
             "pid": os.getpid(),
             "rc": rc,
             "act_sha_before": act_before,
-            "act_sha_after": _file_sha_or_none(STATE_ROOT / boot.ACTIVATION_RECORD),
+            "act_sha_after": _file_sha_or_none(STATE_ROOT / trial_startup_contract.ACTIVATION_RECORD),
             "inst_sha_before": inst_before,
-            "inst_sha_after": _file_sha_or_none(STATE_ROOT / boot.INSTALLED_RECORD),
+            "inst_sha_after": _file_sha_or_none(STATE_ROOT / trial_startup_contract.INSTALLED_RECORD),
             "ipc_restarts": max(0, _count_launches() - launches_before),
             "ts": round(time.time(), 4),
         }
@@ -518,7 +522,7 @@ def _run_fault_helper() -> int:
     if mode == "exit_nonzero":
         return 1
     if mode == "wedge_holding_maint_lock":
-        with boot.registered_maintenance_idle(HOST_ROOT, timeout_s=2.0):
+        with trial_self_update.registered_maintenance_idle(HOST_ROOT, timeout_s=2.0):
             Path(cfg["ready_file"]).write_text(str(os.getpid()), encoding="utf-8")
             time.sleep(30.0)
         return 0
@@ -535,7 +539,7 @@ def run_all_scenarios() -> dict[str, Any]:
     MAINT_ROOT.mkdir(parents=True, mode=0o700, exist_ok=True)
     RELEASES_ROOT.mkdir(parents=True, mode=0o755, exist_ok=True)
     AUDIT_LOG.write_text("", encoding="utf-8")
-    boot.set_lock_audit_hook(_audit_to_file)
+    trial_startup_contract.set_lock_audit_hook(_audit_to_file)
 
     slots = {
         "1.0.0": _make_product_slot_pyz("1.0.0"),
@@ -563,7 +567,7 @@ def run_all_scenarios() -> dict[str, Any]:
     act_props = _show_props(ACTIVATE_SERVICE_UNIT, "ActiveState", "Result")
     _set_activate_fault_dropin(None)
 
-    boot.issue_trial_systemd_guarded(
+    trial_self_update.issue_trial_systemd_guarded(
         STATE_ROOT, RELEASES_ROOT,
         transaction_id="tx-prodsys01-120",
         candidate_version="1.2.0",
@@ -579,12 +583,12 @@ def run_all_scenarios() -> dict[str, Any]:
     start_res = _sys("start", ACTIVATE_SERVICE_UNIT)
     snap01 = boot.readonly_inspect_state(STATE_ROOT)
     ipc01 = _wait_active(IPC_SERVICE_UNIT)
-    grant_cleaned01 = not (STATE_ROOT / boot.TRIAL_AUTHORIZATION_RECORD).exists()
+    grant_cleaned01 = not (STATE_ROOT / trial_startup_contract.TRIAL_AUTHORIZATION_RECORD).exists()
     results["PROD-SYS-01"] = {
         "ok": (
             not alive_after_stop and start_res.returncode == 0
             and snap01["accepted"]["version"] == "1.2.0"
-            and snap01["logical_state"] == boot.STATE_NORMAL
+            and snap01["logical_state"] == trial_startup_contract.STATE_NORMAL
             and grant_cleaned01
         ),
         "frozen_pid_alive_after_stop": alive_after_stop,
@@ -602,7 +606,7 @@ def run_all_scenarios() -> dict[str, Any]:
     time.sleep(0.25)
     busy_code = "issued"
     try:
-        boot.issue_trial_systemd_guarded(
+        trial_self_update.issue_trial_systemd_guarded(
             STATE_ROOT, RELEASES_ROOT,
             transaction_id="tx-prodsys02-busy",
             candidate_version="1.1.0",
@@ -614,12 +618,12 @@ def run_all_scenarios() -> dict[str, Any]:
             recovery_unit=RECOVERY_SERVICE_UNIT,
             activate_unit=ACTIVATE_SERVICE_UNIT,
         )
-    except boot.BootstrapError as exc:
+    except trial_startup_contract.BootstrapError as exc:
         busy_code = exc.code
     (STATE_ROOT / ".slow-stop-delay").unlink(missing_ok=True)
     _wait_active(IPC_SERVICE_UNIT, timeout=6.0)
     time.sleep(0.3)
-    after_drain = boot.issue_trial_systemd_guarded(
+    after_drain = trial_self_update.issue_trial_systemd_guarded(
         STATE_ROOT, RELEASES_ROOT,
         transaction_id="tx-prodsys02-drain",
         candidate_version="1.1.0",
@@ -645,7 +649,7 @@ def run_all_scenarios() -> dict[str, Any]:
     _set_activate_fault_dropin(None)
     # Wait briefly if OnFailure triggered idle recovery.service.
     time.sleep(0.2)
-    boot.issue_trial_systemd_guarded(
+    trial_self_update.issue_trial_systemd_guarded(
         STATE_ROOT, RELEASES_ROOT,
         transaction_id="tx-prodsys03-130",
         candidate_version="1.3.0",
@@ -667,7 +671,7 @@ def run_all_scenarios() -> dict[str, Any]:
 
     # PROD-SYS-04: Periodic recovery before expiry keeps trial; timer recovers while maintenance_lock is wedged.
     _reset_state(slots, "1.0.0")
-    boot.issue_trial_systemd_guarded(
+    trial_self_update.issue_trial_systemd_guarded(
         STATE_ROOT, RELEASES_ROOT,
         transaction_id="tx-prodsys04-rec",
         candidate_version="1.1.0",
@@ -706,14 +710,14 @@ def run_all_scenarios() -> dict[str, Any]:
     _sys("stop", RECOVERY_TIMER_UNIT, ACTIVATE_SERVICE_UNIT)
     _set_activate_fault_dropin(None)
     snap04 = boot.readonly_inspect_state(STATE_ROOT)
-    grant_cleaned04 = not (STATE_ROOT / boot.TRIAL_AUTHORIZATION_RECORD).exists()
+    grant_cleaned04 = not (STATE_ROOT / trial_startup_contract.TRIAL_AUTHORIZATION_RECORD).exists()
     results["PROD-SYS-04"] = {
         "ok": (
             pre_res.returncode == 0
             and pre_exp_snap["trial"] is not None
             and rec_done
             and snap04["accepted"]["version"] == "1.0.0"
-            and snap04["logical_state"] == boot.STATE_NORMAL
+            and snap04["logical_state"] == trial_startup_contract.STATE_NORMAL
             and grant_cleaned04
         ),
         "pre_expiry_kept_trial": pre_exp_snap["trial"] is not None,
@@ -726,7 +730,7 @@ def run_all_scenarios() -> dict[str, Any]:
     # PROD-SYS-05: Continuous single maintenance_lock across real systemd check + state_dir_lock ticket write.
     _reset_state(slots, "1.0.0")
     trace05: list[str] = []
-    boot.issue_trial_systemd_guarded(
+    trial_self_update.issue_trial_systemd_guarded(
         STATE_ROOT, RELEASES_ROOT,
         transaction_id="tx-prodsys05-lock",
         candidate_version="1.1.0",
@@ -768,7 +772,7 @@ def run_all_scenarios() -> dict[str, Any]:
                 if (
                     not faults
                     and stat.S_ISDIR(os.fstat(fd).st_mode)
-                    and json.loads((STATE_ROOT / boot.ACTIVATION_RECORD).read_bytes()).get("trial") is not None
+                    and json.loads((STATE_ROOT / trial_startup_contract.ACTIVATION_RECORD).read_bytes()).get("trial") is not None
                 ):
                     faults.append("dir")
                     raise OSError(errno.EIO, "injected dir_fsync EIO")
@@ -777,7 +781,7 @@ def run_all_scenarios() -> dict[str, Any]:
 
         def _make_dir_then_file_eio():
             def _sync(fd: int) -> None:
-                if json.loads((STATE_ROOT / boot.ACTIVATION_RECORD).read_bytes()).get("trial") is not None:
+                if json.loads((STATE_ROOT / trial_startup_contract.ACTIVATION_RECORD).read_bytes()).get("trial") is not None:
                     mode = os.fstat(fd).st_mode
                     if not faults and stat.S_ISDIR(mode):
                         faults.append("dir")
@@ -808,7 +812,7 @@ def run_all_scenarios() -> dict[str, Any]:
             return _inv
 
         is_core = case.startswith("frozen_")
-        fn = boot.issue_trial if is_core else boot.issue_trial_systemd_guarded
+        fn = trial_self_update.issue_trial if is_core else trial_self_update.issue_trial_systemd_guarded
         opts: dict[str, Any] = {
             "host_root": HOST_ROOT,
             "ipc_unit": IPC_SERVICE_UNIT,
@@ -833,7 +837,7 @@ def run_all_scenarios() -> dict[str, Any]:
                     authorization_sha256=_sha("a06"),
                     **opts,
                 )
-            except boot.BootstrapError as exc:
+            except trial_startup_contract.BootstrapError as exc:
                 outcome = exc.code
                 restart_forbidden = bool(exc.details.get("restart_forbidden"))
         snap = boot.readonly_inspect_state(STATE_ROOT)
@@ -870,7 +874,7 @@ def run_all_scenarios() -> dict[str, Any]:
         boot.verify_official_ipc_instance_outside_lock(
             ipc_unit=IPC_SERVICE_UNIT, ipc_socket=IPC_SOCKET_PATH, require_cgroup=True,
         )
-    except boot.BootstrapError as exc:
+    except trial_startup_contract.BootstrapError as exc:
         rogue_code = exc.code
     audit_lines = [json.loads(line) for line in AUDIT_LOG.read_text().splitlines() if line.strip()]
     inside_lock_sys = [e for e in audit_lines if e["event"] == "exec_systemctl" and e["state_dir_lock_held"]]
@@ -892,7 +896,7 @@ def run_all_scenarios() -> dict[str, Any]:
     # PROD-SYS-08: Calibrated StartLimitIntervalSec/StartLimitBurst positive + negative verification.
     _reset_state(slots, "1.0.0")
     (STATE_ROOT / ".crash-version-1.1.0").write_text("1", encoding="utf-8")
-    boot.issue_trial_systemd_guarded(
+    trial_self_update.issue_trial_systemd_guarded(
         STATE_ROOT, RELEASES_ROOT,
         transaction_id="tx-prodsys08-crash",
         candidate_version="1.1.0",
@@ -922,7 +926,7 @@ def run_all_scenarios() -> dict[str, Any]:
             break
         time.sleep(0.1)
     _reset_state(slots, "1.0.0")
-    before_bytes = (STATE_ROOT / boot.ACTIVATION_RECORD).read_bytes()
+    before_bytes = (STATE_ROOT / trial_startup_contract.ACTIVATION_RECORD).read_bytes()
     (STATE_ROOT / ".crash-version-1.0.0").write_text("1", encoding="utf-8")
     _sys("restart", IPC_SERVICE_UNIT)
     neg_deadline = time.monotonic() + 8.0
@@ -932,7 +936,7 @@ def run_all_scenarios() -> dict[str, Any]:
         if neg_props.get("ActiveState") == "failed":
             break
         time.sleep(0.15)
-    after_bytes = (STATE_ROOT / boot.ACTIVATION_RECORD).read_bytes()
+    after_bytes = (STATE_ROOT / trial_startup_contract.ACTIVATION_RECORD).read_bytes()
     (STATE_ROOT / ".crash-version-1.0.0").unlink(missing_ok=True)
     results["PROD-SYS-08"] = {
         "ok": pos_ok and neg_props.get("ActiveState") == "failed" and before_bytes == after_bytes,
@@ -943,7 +947,7 @@ def run_all_scenarios() -> dict[str, Any]:
 
     # PROD-SYS-09: Sustained business writes during trial/switch window -> 0 accepted, 0 mutated files.
     _reset_state(slots, "1.0.0")
-    boot.issue_trial_systemd_guarded(
+    trial_self_update.issue_trial_systemd_guarded(
         STATE_ROOT, RELEASES_ROOT,
         transaction_id="tx-prodsys09-ro",
         candidate_version="1.1.0",
@@ -1005,7 +1009,7 @@ def run_all_scenarios() -> dict[str, Any]:
     watchdog_triggered = ("Watchdog timeout" in jres.stdout) or ("watchdog" in jres.stdout.lower())
 
     _reset_state(slots, "1.0.0")
-    boot.issue_trial_systemd_guarded(
+    trial_self_update.issue_trial_systemd_guarded(
         STATE_ROOT, RELEASES_ROOT,
         transaction_id="tx-prodsys10-tout",
         candidate_version="1.1.0",
@@ -1051,7 +1055,7 @@ def run_all_scenarios() -> dict[str, Any]:
 
     # PROD-SYS-11 (NEW): Foreign controller cgroup / direct CLI rejected by official boot.main() with 0 restarts & 0 state mutation.
     _reset_state(slots, "1.0.0")
-    boot.issue_trial_systemd_guarded(
+    trial_self_update.issue_trial_systemd_guarded(
         STATE_ROOT, RELEASES_ROOT,
         transaction_id="tx-prodsys11-neg",
         candidate_version="1.1.0",
@@ -1063,7 +1067,7 @@ def run_all_scenarios() -> dict[str, Any]:
         recovery_unit=RECOVERY_SERVICE_UNIT,
         activate_unit=ACTIVATE_SERVICE_UNIT,
     )
-    before_act11 = (STATE_ROOT / boot.ACTIVATION_RECORD).read_bytes()
+    before_act11 = (STATE_ROOT / trial_startup_contract.ACTIVATION_RECORD).read_bytes()
     before_pid11 = _wait_active(IPC_SERVICE_UNIT).get("MainPID")
     before_launches11 = LAUNCH_LOG.read_text()
 
@@ -1106,7 +1110,7 @@ def run_all_scenarios() -> dict[str, Any]:
             "stderr": foreign_err,
             "ok": foreign.returncode != 0 and "updater_controller_unit_mismatch" in foreign_err,
         })
-    after_act11 = (STATE_ROOT / boot.ACTIVATION_RECORD).read_bytes()
+    after_act11 = (STATE_ROOT / trial_startup_contract.ACTIVATION_RECORD).read_bytes()
     after_pid11 = _wait_active(IPC_SERVICE_UNIT).get("MainPID")
     after_launches11 = LAUNCH_LOG.read_text()
     results["PROD-SYS-11"] = {
@@ -1123,7 +1127,7 @@ def run_all_scenarios() -> dict[str, Any]:
 
     # PROD-SYS-12 (NEW): Non-socket-activated --serve-ipc rejected by official boot.main() with 0 ticket consumption.
     _reset_state(slots, "1.0.0")
-    boot.issue_trial_systemd_guarded(
+    trial_self_update.issue_trial_systemd_guarded(
         STATE_ROOT, RELEASES_ROOT,
         transaction_id="tx-prodsys12-nosock",
         candidate_version="1.1.0",
@@ -1165,7 +1169,7 @@ def run_all_scenarios() -> dict[str, Any]:
     _reset_state(slots, "1.0.0")
     tx13_id = "tx-prodsys13-deleg"
     (STATE_ROOT / ".bad-ipc-status-1.1.0").write_text("1", encoding="utf-8")
-    boot.issue_trial_systemd_guarded(
+    trial_self_update.issue_trial_systemd_guarded(
         STATE_ROOT, RELEASES_ROOT,
         transaction_id=tx13_id,
         candidate_version="1.1.0",
@@ -1188,11 +1192,11 @@ def run_all_scenarios() -> dict[str, Any]:
             break
         time.sleep(0.1)
     snap13 = boot.readonly_inspect_state(STATE_ROOT)
-    installed13 = json.loads((STATE_ROOT / boot.INSTALLED_RECORD).read_bytes())
+    installed13 = json.loads((STATE_ROOT / trial_startup_contract.INSTALLED_RECORD).read_bytes())
     ipc13 = _wait_active(IPC_SERVICE_UNIT)
     status13 = _ipc_request(IPC_SOCKET_PATH, {"schema": ha_ipc.REQUEST_SCHEMA, "operation": "status"})
     rec13_props = _show_props(RECOVERY_SERVICE_UNIT, "Result", "ExecMainStatus")
-    grant_cleaned13 = not (STATE_ROOT / boot.TRIAL_AUTHORIZATION_RECORD).exists()
+    grant_cleaned13 = not (STATE_ROOT / trial_startup_contract.TRIAL_AUTHORIZATION_RECORD).exists()
     total_recovery_restarts13 = sum(int(r.get("ipc_restarts", 0)) for r in rec_runs13)
     idempotent_sha_ok = (
         len(rec_runs13) >= 2
@@ -1214,7 +1218,7 @@ def run_all_scenarios() -> dict[str, Any]:
         "ok": (
             act13_res.returncode != 0
             and snap13["trial"] is None
-            and snap13["logical_state"] == boot.STATE_NORMAL
+            and snap13["logical_state"] == trial_startup_contract.STATE_NORMAL
             and snap13["accepted"]["version"] == "1.0.0"
             and installed13["updater_version"] == "1.0.0"
             and installed13["highest_accepted_version"] == "1.1.0"

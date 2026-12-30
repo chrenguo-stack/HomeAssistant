@@ -3,7 +3,6 @@ from __future__ import annotations
 import base64
 import io
 import json
-import os
 import stat
 import subprocess
 import sys
@@ -16,8 +15,10 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 
+import n3w_t1_core_updater_artifact_contract as artifacts
 import n3w_t1_core_updater_ha_recovery_deploy as deploy
 import n3w_t1_core_updater_self_update as update
+import n3w_t1_core_updater_controller as trial_controller
 from n3w_t1_core_updater import main
 from n3w_t1_core_updater_product_intent import JOURNAL_FILE, JOURNAL_SCHEMA
 from n3w_t1_core_updater_release_contract import TRUST_SCHEMA as COMPONENT_TRUST_SCHEMA
@@ -293,7 +294,7 @@ def test_archive_interruption_leaves_version_available_for_retry(offer, tmp_path
         original_publish(path, content, created)
 
     with monkeypatch.context() as patch:
-        patch.setattr(deploy, "_publish", interrupt_on_signature)
+        patch.setattr(artifacts, "_publish", interrupt_on_signature)
         with pytest.raises(OSError, match="injected archive write failure"):
             update.archive_verified_updater_release(release, archive)
     assert not list(archive.iterdir())
@@ -339,10 +340,11 @@ def test_independent_bootstrap_artifact_never_expands_the_signed_recovery_zip(of
     assert all(not (recovery / unit).exists() for unit in deploy.BOOTSTRAP_UNITS)
     assert len(verify(offer).payload) == 13
     with zipfile.ZipFile(base / deploy.ARCHIVE) as pyz:
-        assert pyz.namelist() == ["__main__.py", "n3w_t1_maintenance_transaction.py"]
-        assert pyz.read("__main__.py") == subprocess.check_output((
-            "git", "show", f"{source_head}:tools/n3w_t1_core_updater_bootstrap.py",
-        ), cwd=ROOT)
+        assert set(pyz.namelist()) == {"__main__.py", *(name + ".py" for name in deploy.FIXED_MODULES)}
+        for module in deploy.FIXED_MODULES:
+            assert pyz.read(module + ".py") == subprocess.check_output((
+                "git", "show", f"{source_head}:tools/{module}.py",
+            ), cwd=ROOT)
     unit = deploy.BOOTSTRAP_UNITS[0]
     offer.members[unit] = (base / unit).read_bytes()
     write_zip(offer.archive, offer.members)
@@ -355,7 +357,7 @@ def test_independent_bootstrap_artifact_never_expands_the_signed_recovery_zip(of
 
 @pytest.fixture
 def enrolled_host(offer, tmp_path):
-    import n3w_t1_core_updater_bootstrap as bootstrap
+    import n3w_t1_core_updater_startup_contract as trial_startup_contract
 
     host = tmp_path / "host"
     (host / "var/lib/n3w-t1-maintenance").mkdir(parents=True, mode=0o700)
@@ -363,8 +365,8 @@ def enrolled_host(offer, tmp_path):
     previous = releases / "0.1.0" / deploy.ARCHIVE
     previous.parent.mkdir(parents=True)
     previous.write_bytes(offer.installed.read_bytes())
-    put(offer.state / bootstrap.ACTIVATION_RECORD, bootstrap.new_idle_activation_record(
-        bootstrap.Slot("0.1.0", offer.installed_record["updater_pyz_sha256"]),
+    put(offer.state / trial_startup_contract.ACTIVATION_RECORD, update.new_idle_activation_record(
+        trial_startup_contract.Slot("0.1.0", offer.installed_record["updater_pyz_sha256"]),
     ))
     base = tmp_path / "bootstrap"
     deploy.build_updater_bootstrap(ROOT, offer.document["source_head"], base)
@@ -426,6 +428,7 @@ def test_invalid_signed_offer_never_publishes_a_slot_or_changes_host_records(off
 
 
 def test_arming_persists_watermark_before_trial_and_only_stages_pyz(offer, enrolled_host):
+    import n3w_t1_core_updater_startup_contract as trial_startup_contract
     import n3w_t1_core_updater_bootstrap as bootstrap
 
     host, releases, previous = enrolled_host
@@ -435,24 +438,27 @@ def test_arming_persists_watermark_before_trial_and_only_stages_pyz(offer, enrol
     assert armed["status"] == "TRIAL_ARMED" and armed["updater_version"] == "0.2.0"
     assert launcher.read_bytes() == before
     assert (releases / "0.2.0" / deploy.ARCHIVE).read_bytes() == offer.members[deploy.ARCHIVE]
-    activation = json.loads((offer.state / bootstrap.ACTIVATION_RECORD).read_bytes())
-    assert bootstrap.derive_logical_state(activation) == bootstrap.STATE_PENDING_TRIAL
+    activation = json.loads((offer.state / trial_startup_contract.ACTIVATION_RECORD).read_bytes())
+    assert trial_startup_contract.derive_logical_state(activation) == trial_startup_contract.STATE_PENDING_TRIAL
     assert activation["trial"]["remaining_attempts"] == 1
-    assert json.loads((offer.state / bootstrap.INSTALLED_RECORD).read_bytes()) == {
+    grant = (offer.state / trial_startup_contract.TRIAL_AUTHORIZATION_RECORD).read_bytes()
+    assert activation["trial"]["authorization_sha256"] == sha256_bytes(grant)
+    assert "authorization_file_sha256" not in activation["trial"]
+    assert json.loads((offer.state / trial_startup_contract.INSTALLED_RECORD).read_bytes()) == {
         **offer.installed_record, "highest_accepted_version": "0.2.0",
     }
-    assert bootstrap.check_trial_slot(offer.state, releases) == {
-        "logical_state": bootstrap.STATE_PENDING_TRIAL,
+    assert trial_controller.check_trial_slot(offer.state, releases) == {
+        "logical_state": trial_startup_contract.STATE_PENDING_TRIAL,
         "transaction_id": armed["transaction_id"],
         "updater_version": "0.2.0",
         "updater_pyz_sha256": offer.document["updater_pyz_sha256"],
         "remaining_attempts": 1,
     }
-    put(offer.state / bootstrap.INSTALLED_RECORD, offer.installed_record)
-    with pytest.raises(bootstrap.BootstrapError, match="updater_trial_watermark_not_durable"):
-        bootstrap.check_trial_slot(offer.state, releases)
+    put(offer.state / trial_startup_contract.INSTALLED_RECORD, offer.installed_record)
+    with pytest.raises(trial_startup_contract.BootstrapError, match="updater_trial_watermark_not_durable"):
+        trial_controller.check_trial_slot(offer.state, releases)
     assert bootstrap.select_updater(offer.state, releases, restore=True) == (
-        previous, bootstrap.STATE_TRIAL_AWAITING_DECISION,
+        previous, trial_startup_contract.STATE_TRIAL_AWAITING_DECISION,
     )
     with pytest.raises(UpdaterV2Error, match="updater_release_replay_or_downgrade"):
         verify(offer)
@@ -460,7 +466,7 @@ def test_arming_persists_watermark_before_trial_and_only_stages_pyz(offer, enrol
 
 @pytest.mark.parametrize("fault", ["bootstrap", "ordinary_unit", "grant", "shared_signer"])
 def test_arming_rejects_unbound_host_facts_before_staging(offer, enrolled_host, fault):
-    import n3w_t1_core_updater_bootstrap as bootstrap
+    import n3w_t1_core_updater_startup_contract as trial_startup_contract
 
     host, releases, _ = enrolled_host
     if fault == "grant":
@@ -481,45 +487,46 @@ def test_arming_rejects_unbound_host_facts_before_staging(offer, enrolled_host, 
     with pytest.raises(UpdaterV2Error, match=reason):
         arm(offer, enrolled_host)
     assert not (releases / "0.2.0").exists()
-    assert bootstrap.derive_logical_state(
-        json.loads((offer.state / bootstrap.ACTIVATION_RECORD).read_bytes())
-    ) == bootstrap.STATE_NORMAL
+    assert trial_startup_contract.derive_logical_state(
+        json.loads((offer.state / trial_startup_contract.ACTIVATION_RECORD).read_bytes())
+    ) == trial_startup_contract.STATE_NORMAL
 
 
 @pytest.mark.parametrize("cut", ["before_watermark", "before_trial"])
 def test_partial_arming_preserves_watermark_and_never_exposes_partial_trial(offer, enrolled_host, monkeypatch, cut):
+    import n3w_t1_core_updater_startup_contract as trial_startup_contract
     import n3w_t1_core_updater_bootstrap as bootstrap
 
     _, releases, previous = enrolled_host
-    write_record = bootstrap._write_record_staged
+    write_record = trial_startup_contract._write_record_staged
 
-    def interrupted_write(root, directory, name, record):
-        if (cut == "before_watermark" and name == bootstrap.INSTALLED_RECORD) or (
-            cut == "before_trial" and name == bootstrap.ACTIVATION_RECORD and record.get("trial") is not None
+    def interrupted_write(root, directory, name, record, *, pre_replace_check=None):
+        if (cut == "before_watermark" and name == trial_startup_contract.INSTALLED_RECORD) or (
+            cut == "before_trial" and name == trial_startup_contract.ACTIVATION_RECORD and record.get("trial") is not None
         ):
             raise OSError("injected interrupted write")
-        write_record(root, directory, name, record)
+        write_record(root, directory, name, record, pre_replace_check=pre_replace_check)
 
     with monkeypatch.context() as patch:
-        patch.setattr(bootstrap, "_write_record_staged", interrupted_write)
+        patch.setattr(trial_startup_contract, "_write_record_staged", interrupted_write)
         with pytest.raises(OSError, match="injected interrupted write"):
             arm(offer, enrolled_host)
-    activation = json.loads((offer.state / bootstrap.ACTIVATION_RECORD).read_bytes())
+    activation = json.loads((offer.state / trial_startup_contract.ACTIVATION_RECORD).read_bytes())
     assert activation["trial"] is None
-    with pytest.raises(bootstrap.BootstrapError, match="updater_trial_not_armed"):
-        bootstrap.check_trial_slot(offer.state, releases)
-    assert bootstrap.select_updater(offer.state, releases, ipc=True) == (previous, bootstrap.STATE_NORMAL)
-    installed = json.loads((offer.state / bootstrap.INSTALLED_RECORD).read_bytes())
+    with pytest.raises(trial_startup_contract.BootstrapError, match="updater_trial_not_armed"):
+        trial_controller.check_trial_slot(offer.state, releases)
+    assert bootstrap.select_updater(offer.state, releases, ipc=True) == (previous, trial_startup_contract.STATE_NORMAL)
+    installed = json.loads((offer.state / trial_startup_contract.INSTALLED_RECORD).read_bytes())
     expected_water = "0.1.0" if cut == "before_watermark" else "0.2.0"
     assert installed == {**offer.installed_record, "highest_accepted_version": expected_water}
 
 
 def test_visible_slot_must_be_synced_on_retry_before_claiming_authority(offer, enrolled_host, monkeypatch):
-    import n3w_t1_core_updater_bootstrap as bootstrap
+    import n3w_t1_core_updater_startup_contract as trial_startup_contract
 
     _, releases, _ = enrolled_host
-    activation = offer.state / bootstrap.ACTIVATION_RECORD
-    installed = offer.state / bootstrap.INSTALLED_RECORD
+    activation = offer.state / trial_startup_contract.ACTIVATION_RECORD
+    installed = offer.state / trial_startup_contract.INSTALLED_RECORD
     before = activation.read_bytes(), installed.read_bytes()
     sync = deploy._sync_directory
 
@@ -529,7 +536,7 @@ def test_visible_slot_must_be_synced_on_retry_before_claiming_authority(offer, e
         sync(path)
 
     with monkeypatch.context() as context:
-        context.setattr(deploy, "_sync_directory", fail_publication)
+        context.setattr(artifacts, "_sync_directory", fail_publication)
         for _ in range(2):
             with pytest.raises(OSError, match="injected slot directory synchronization failure"):
                 arm(offer, enrolled_host)
@@ -539,3 +546,52 @@ def test_visible_slot_must_be_synced_on_retry_before_claiming_authority(offer, e
 
     assert arm(offer, enrolled_host)["status"] == "TRIAL_ARMED"
     assert json.loads(installed.read_bytes())["highest_accepted_version"] == "0.2.0"
+
+
+@pytest.mark.parametrize("fault", ["lost", "sync", "dual"])
+def test_external_grant_at_ticket_replace_and_compensation(offer, enrolled_host, monkeypatch, fault):
+    import n3w_t1_core_updater_startup_contract as trial_startup_contract
+
+    grant = offer.state / trial_startup_contract.TRIAL_AUTHORIZATION_RECORD
+    raw = grant.read_bytes()
+    ledger = offer.state / trial_startup_contract.ACTIVATION_RECORD
+    original = ledger.read_bytes()
+    write = trial_startup_contract._write_record_staged
+
+    attempts = []
+
+    def interrupt(root, directory, name, record, *, pre_replace_check=None):
+        if name != trial_startup_contract.ACTIVATION_RECORD:
+            return write(root, directory, name, record, pre_replace_check=pre_replace_check)
+        attempts.append(record["trial"]["remaining_attempts"])
+        if attempts[-1] == 0:
+            if fault == "dual":
+                raise trial_startup_contract.BootstrapError("updater_persist_failed_file_fsync")
+            return write(root, directory, name, record, pre_replace_check=pre_replace_check)
+        if fault == "lost":
+            def revoke():
+                grant.unlink()
+                pre_replace_check()
+
+            return write(root, directory, name, record, pre_replace_check=revoke)
+        write(root, directory, name, record, pre_replace_check=pre_replace_check)
+        raise trial_startup_contract.BootstrapError("updater_persist_failed_dir_fsync")
+
+    monkeypatch.setattr(trial_startup_contract, "_write_record_staged", interrupt)
+    reason = {
+        "lost": "updater_trial_authorization_missing",
+        "sync": "updater_persist_failed_dir_fsync",
+        "dual": "updater_persist_failed_dir_fsync",
+    }[fault]
+    with pytest.raises(UpdaterV2Error, match=reason) as caught:
+        arm(offer, enrolled_host)
+    assert json.loads((offer.state / trial_startup_contract.INSTALLED_RECORD).read_bytes())["highest_accepted_version"] == "0.2.0"
+    if fault == "lost":
+        assert ledger.read_bytes() == original and not grant.exists()
+    else:
+        assert grant.read_bytes() == raw
+        saved = json.loads(ledger.read_bytes())
+        assert saved["consumed_authorizations"] == [sha256_bytes(raw)]
+        assert saved["trial"]["remaining_attempts"] == 1
+        assert attempts == [1]
+        assert trial_startup_contract.read_volatile(offer.state, "handoff") is None

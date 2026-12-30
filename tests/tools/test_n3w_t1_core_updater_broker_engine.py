@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+import n3w_t1_core_updater_slot_entry as slot_entry
 import n3w_t1_core_updater as updater_cli
 import n3w_t1_core_updater_ha_recovery_startup as recovery_startup
 import n3w_t1_core_updater_v2 as manager_updater
@@ -39,7 +40,6 @@ from n3w_t1_core_updater_host import EXPECTED_LISTENERS
 from n3w_t1_core_updater_v2_common import (
     A1_CLASSIFICATION_SHA256,
     APPLY_CONFIRMATION_V2,
-    BASELINE_SCHEMA_V1,
     TARGET_SCHEMA_V2,
     ComponentTarget,
     UpgradeBaseline,
@@ -721,7 +721,7 @@ def test_broker_reboot_in_b7_boot_guard_blocks_and_autonomous_recovery_restores(
 
     monkeypatch.setattr(host, "activate_component", guarded_activate)
     monkeypatch.setattr(broker_mod, "BrokerOtaEngine", bind_engine)
-    assert recovery_startup.cli(argv) == 0
+    assert slot_entry.recovery_cli(argv) == 0
     assert calls == [True]
     assert json.loads(capsys.readouterr().out)["status"] == "BROKER_ROLLED_BACK"
     rec = store.read()
@@ -851,7 +851,7 @@ def test_broker_b9_timed_recovery_keeps_running_predecessor_and_new_data(
     monkeypatch.setattr(broker, "BrokerOtaEngine", lambda host=None, store=None: fixture.engine())
     fixture.observations["health"] = None
     for _ in range(12):
-        assert recovery_startup.cli(["--resume-pending"]) == 0
+        assert slot_entry.recovery_cli(["--resume-pending"]) == 0
         assert json.loads(capsys.readouterr().out)["status"] == "BROKER_RECOVERING"
         ledger = fixture.store.read()
         assert ledger["phase"] == B9
@@ -861,7 +861,7 @@ def test_broker_b9_timed_recovery_keeps_running_predecessor_and_new_data(
         assert ledger["predecessor_health"]["verdict"] == "EVIDENCE_UNAVAILABLE"
 
     fixture.observations["health"] = "HEALTHY"
-    assert recovery_startup.cli(["--resume-pending"]) == 0
+    assert slot_entry.recovery_cli(["--resume-pending"]) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "BROKER_ROLLED_BACK"
     assert fixture.store.read()["predecessor_health"] == {"verdict": "PASS", "reason": None}
     assert fixture.engine().advance_or_recover()["status"] == "NO_PENDING_RECOVERY"
@@ -1253,8 +1253,8 @@ def test_broker_cli_and_recovery_startup_entrypoints_are_wired(monkeypatch: pyte
         "BrokerOtaEngine",
         lambda host=None, store=None: BrokerOtaEngine(store=BrokerStateStore(tmp_path / "state"), require_root=False),
     )
-    assert recovery_startup.cli(["--check-broker-start"]) == 0
-    assert recovery_startup.cli(["--check-broker-cert-lifecycle"]) == 0
+    assert slot_entry.recovery_cli(["--check-broker-start"]) == 0
+    assert slot_entry.recovery_cli(["--check-broker-cert-lifecycle"]) == 0
 
 
 @pytest.mark.parametrize("argv", [[], ["--resume-pending"]], ids=["startup", "retry"])
@@ -1292,7 +1292,7 @@ def test_bota092_cli_no_work_is_nonmutating(
         return engine
 
     monkeypatch.setattr(broker_mod, "BrokerOtaEngine", bind_engine)
-    assert recovery_startup.cli(argv) == 0
+    assert slot_entry.recovery_cli(argv) == 0
     assert calls == [True]
     assert (store.path.read_bytes() if store.path.exists() else None) == before
     assert not ha_store.path.exists()
@@ -1336,7 +1336,7 @@ def test_bota092_startup_preserves_ha_priority(
             return {"status": "NO_PENDING_RECOVERY"}
 
     monkeypatch.setattr(broker_mod, "BrokerOtaEngine", lambda **kw: NoWorkEngine())
-    assert recovery_startup.cli([]) == 0
+    assert slot_entry.recovery_cli([]) == 0
     assert calls == ([True] if expected_dispatch else [])
 
 
@@ -1398,7 +1398,7 @@ def test_bota092_broker_recovery_boot_health_gate(
             return {"status": "ROLLED_BACK"}
 
     monkeypatch.setattr(broker_mod, "BrokerOtaEngine", HealthCheckingBrokerEngine)
-    rc = recovery_startup.cli(argv)
+    rc = slot_entry.recovery_cli(argv)
     captured = capsys.readouterr()
     assert rc == (0 if expected_ok else 1)
     assert json.loads(captured.out)["status"] == (

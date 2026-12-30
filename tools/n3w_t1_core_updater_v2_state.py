@@ -8,13 +8,18 @@ import stat
 import tempfile
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from itertools import groupby
 from pathlib import Path
 from typing import Any, Iterator
 
-from n3w_t1_core_updater_common import TX_SCHEMA as LEGACY_TX_SCHEMA
+from n3w_t1_core_updater_artifact_contract import (
+    HA_USB_TX_SCHEMA as HA_USB_TX_SCHEMA_GUARD, read_local_release_input, reject_duplicate_fields,
+)
+from n3w_t1_core_updater_common import TX_SCHEMA as MANAGER_TX_SCHEMA
 from n3w_t1_core_updater_v2_common import (
     COMPONENTS,
+    SHA256,
     TERMINAL_TX_V2,
     TX_SCHEMA_V2,
     UpdaterV2Error,
@@ -23,16 +28,48 @@ from n3w_t1_core_updater_v2_common import (
 )
 
 STATE_ROOT_V2 = Path("/var/lib/n3w-t1-core-updater")
-UPDATER_MIGRATION_RECORD = "updater-migration.json"
-UPDATER_MIGRATION_SCHEMA = "gh.n3w-t1-updater-migration/1"
-UPDATER_MIGRATION_FIELDS = frozenset({
-    "schema", "phase", "authorization_sha256", "manifest_sha256", "boot_sha256",
-    "device_sha256", "baseline_sha256",
-})
-HA_USB_TX_SCHEMA_GUARD = "gh.n3w-t1-core-updater-homeassistant-usb-transaction/1"
 HA_USB_ACTIVE_FILE_GUARD = "homeassistant-usb-upgrade.json"
 BROKER_TX_SCHEMA_GUARD = "gh.n3w-t1-core-updater-broker-transaction/1"
 BROKER_ACTIVE_FILE_GUARD = "broker-upgrade.json"
+
+# The existing class-1 flock reserves candidate activation across slow host
+# calls. Business clients sample it BEFORE the short lock. A busy reservation
+# inhibits claims only, so status reads and independent recovery can proceed.
+maintenance_owner = ContextVar("maintenance_owner", default=None)
+_reserved = ContextVar("maintenance_reserved", default=None)
+
+
+@contextmanager
+def business_window(root: Path):
+    from n3w_t1_core_updater_startup_contract import is_state_dir_lock_held
+
+    directory = root.parent / "n3w-t1-maintenance"
+    if maintenance_owner.get() == directory or root.name != STATE_ROOT_V2.name:
+        yield
+        return
+    if is_state_dir_lock_held():
+        raise UpdaterV2Error("updater_lock_order_violation")
+    try:
+        fd = os.open(directory / ".maintenance.lock", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        # Blank hosts can lack the registry. An installer still has to take
+        # the same short lock and check all ledgers before starting work.
+        yield
+        return
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            token = _reserved.set(root)
+            try:
+                yield
+            finally:
+                _reserved.reset(token)
+        else:
+            yield
+    finally:
+        os.close(fd)
+
 
 _MANAGER_PHASES = {
     "v2": {
@@ -70,7 +107,7 @@ _ARCHIVE_NAME = re.compile(
 )
 _ARCHIVE_FAMILIES = {
     "v2": ("v2", TX_SCHEMA_V2, COMPONENTS),
-    "legacy-v1": ("legacy", LEGACY_TX_SCHEMA, ("manager",)),
+    "legacy-v1": ("legacy", MANAGER_TX_SCHEMA, ("manager",)),
     "homeassistant-usb": ("ha", HA_USB_TX_SCHEMA_GUARD, ("homeassistant",)),
     "broker": ("broker", BROKER_TX_SCHEMA_GUARD, ("broker",)),
 }
@@ -142,6 +179,26 @@ def _read_archive(directory: int, name: str, schema: str, digest: str) -> dict[s
     return record
 
 
+JOURNAL_SCHEMA = "gh.n3w-t1-ota-product-intent-journal/1"
+JOURNAL_FILE = "product-user-intent.json"
+ACTIONS = ("CHECK", "PREPARE", "INSTALL", "UPGRADE")
+STATES = ("QUEUED", "RUNNING", "CHECKED", "PREPARED", "COMMITTED", "ROLLED_BACK", "NEEDS_RECOVERY",
+          "REJECTED", "OUTCOME_UNKNOWN")
+MAX_OFFERS = 128
+
+
+def read_intent_document(path: Path, limit: int) -> tuple[dict[str, Any], str]:
+    raw = read_local_release_input(path, limit=limit, private=True)
+    document = json.loads(raw, object_pairs_hook=reject_duplicate_fields)
+    if not isinstance(document, dict):
+        raise UpdaterV2Error("product_intent_document_invalid")
+    return document, sha256_bytes(raw)
+
+
+def intent_digest_valid(value: object) -> bool:
+    return isinstance(value, str) and SHA256.fullmatch(value) is not None
+
+
 class V2StateStore:
     def __init__(self, root: Path = STATE_ROOT_V2, *, releases_root: Path | None = None) -> None:
         self.root = root
@@ -176,7 +233,12 @@ class V2StateStore:
 
     @contextmanager
     def lock(self) -> Iterator[None]:
-        from n3w_t1_core_updater_bootstrap import state_dir_lock_guard
+        with business_window(self.root), self._state_lock():
+            yield
+
+    @contextmanager
+    def _state_lock(self) -> Iterator[None]:
+        from n3w_t1_core_updater_startup_contract import state_dir_lock_guard
 
         self._ensure_root()
         descriptor = os.open(
@@ -226,7 +288,7 @@ class V2StateStore:
         return self._read_path(self.path, TX_SCHEMA_V2)
 
     def read_legacy(self) -> dict[str, Any] | None:
-        return self._read_path(self.legacy_path, LEGACY_TX_SCHEMA)
+        return self._read_path(self.legacy_path, MANAGER_TX_SCHEMA)
 
     def read_ha_usb_guard(self) -> dict[str, Any] | None:
         document = self._read_path(self.ha_usb_path, HA_USB_TX_SCHEMA_GUARD)
@@ -271,26 +333,16 @@ class V2StateStore:
 
     def require_updater_idle(self) -> None:
         """Reject a new business write while the host Updater has recovery responsibility."""
-        if os.path.lexists(self.root / UPDATER_MIGRATION_RECORD):
-            from n3w_t1_core_updater_bootstrap import BootstrapError, _private_directory, _read_record
-
-            try:
-                directory = _private_directory(self.root)
-                try:
-                    migration = _read_record(directory, UPDATER_MIGRATION_RECORD)
-                    if (
-                        migration is None or migration.keys() != UPDATER_MIGRATION_FIELDS
-                        or migration["schema"] != UPDATER_MIGRATION_SCHEMA or migration["phase"] != "COMMITTED"
-                        or any(not isinstance(migration[key], str) or re.fullmatch(r"[a-f0-9]{64}", migration[key]) is None
-                               for key in UPDATER_MIGRATION_FIELDS - {"schema", "phase"})
-                    ):
-                        raise UpdaterV2Error("updater_first_migration_pending")
-                    # A terminal rename can become visible before its directory sync succeeds.
-                    os.fsync(directory)
-                finally:
-                    os.close(directory)
-            except (OSError, BootstrapError) as error:
-                raise UpdaterV2Error("updater_first_migration_unavailable") from error
+        if _reserved.get() == self.root:
+            raise UpdaterV2Error("updater_registered_maintenance_busy")
+        try:
+            (self.root / "updater-migration.json").lstat()
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            raise UpdaterV2Error("updater_activation_unavailable") from error
+        else:
+            raise UpdaterV2Error("updater_guard_selection_unavailable")
         try:
             (self.root / "updater-activation.json").lstat()
         except FileNotFoundError:
@@ -304,7 +356,8 @@ class V2StateStore:
         except OSError as error:
             raise UpdaterV2Error("updater_activation_unavailable") from error
 
-        from n3w_t1_core_updater_bootstrap import BootstrapError, require_updater_idle
+        from n3w_t1_core_updater_startup_contract import BootstrapError
+        from n3w_t1_core_updater_bootstrap import require_updater_idle
 
         try:
             require_updater_idle(self.root, releases=self.releases_root)
@@ -313,12 +366,55 @@ class V2StateStore:
         except OSError as error:
             raise UpdaterV2Error("updater_activation_unavailable") from error
 
+    def read_intent_journal(self) -> dict[str, Any]:
+        """Validate the existing journal before interpreting its busy bit."""
+        path = self.root / JOURNAL_FILE
+        if not path.exists() and not path.is_symlink():
+            return {"schema": JOURNAL_SCHEMA, "active": None, "offers": {}}
+        self._validate_private_dir(self.root)
+        journal, _ = read_intent_document(path, 131072)
+        active = journal.get("active")
+        offers = journal.get("offers")
+        if (
+            set(journal) != {"schema", "active", "offers"} or journal["schema"] != JOURNAL_SCHEMA
+            or not isinstance(offers, dict) or len(offers) > MAX_OFFERS
+            or active is not None and (not isinstance(active, str) or active not in offers)
+        ):
+            raise UpdaterV2Error("product_intent_journal_invalid")
+        for key, entry in offers.items():
+            if re.fullmatch(r"updater:[0-9a-f]{64}", key):
+                from n3w_t1_core_updater_startup_contract import BootstrapError, Slot, _version
+
+                if (
+                    key == active or not isinstance(entry, dict)
+                    or set(entry) != {"digest", "action", "state", "transaction", "predecessor", "target",
+                                      "authorization_sha256", "boot_sha256"}
+                    or entry["transaction"] != key.partition(":")[2]
+                    or entry["state"] not in ("BOUND", "ISSUED") or entry["action"] != "UPGRADE"
+                    or not all(intent_digest_valid(entry[k]) for k in ("digest", "authorization_sha256", "boot_sha256"))
+                ):
+                    raise UpdaterV2Error("product_intent_journal_invalid")
+                try:
+                    if _version(Slot.read(entry["target"]).version) <= _version(Slot.read(entry["predecessor"]).version):
+                        raise UpdaterV2Error("product_intent_journal_invalid")
+                except BootstrapError as error:
+                    raise UpdaterV2Error("product_intent_journal_invalid") from error
+                continue
+            if (
+                re.fullmatch(r"(manager|broker):[0-9a-f]{64}", key) is None
+                or not isinstance(entry, dict) or set(entry) != {"digest", "action", "state", "transaction"}
+                or not intent_digest_valid(entry["digest"]) or entry["action"] not in ACTIONS or entry["state"] not in STATES
+                or entry["transaction"] is not None and not intent_digest_valid(entry["transaction"])
+                or (entry["state"] in ("QUEUED", "RUNNING")) != (key == active)
+            ):
+                raise UpdaterV2Error("product_intent_journal_invalid")
+        return journal
+
     def require_idle_for_updater(self) -> None:
         """Check component ledgers and queued product writes under the shared host lock."""
-        from n3w_t1_core_updater_product_intent import ProductIntents
 
         self.require_idle()
-        if ProductIntents(self).pending():
+        if self.read_intent_journal()["active"] is not None:
             raise UpdaterV2Error("product_intent_pending")
 
     def read_transaction_snapshot(self) -> tuple[dict[str, dict[str, Any] | None], str | None]:

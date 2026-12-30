@@ -3498,7 +3498,7 @@ def test_factory_ota_requires_independent_authority_and_verifies_retry(tmp_path,
     tool = load_tool()
     package = tmp_path / "ota-factory"
     (package / "recovery").mkdir(parents=True)
-    files = ("manifest.json", "recovery/recovery.pyz", "recovery/ha-ota-candidate.compose.yml")
+    files = ("manifest.json", "installer.pyz", "recovery/recovery.pyz", "recovery/ha-ota-candidate.compose.yml")
     for name in files:
         (package / name).write_bytes(name.encode())
     state = verified(tool)
@@ -3525,7 +3525,7 @@ def test_factory_ota_requires_independent_authority_and_verifies_retry(tmp_path,
         assert document["installed_files"][str(active)] == tool._file_binding(active)
 
     def run(argv, **kwargs):
-        assert argv[-1] == "factory-install"
+        assert argv[-2:] == (str(package / "installer.pyz"), "factory-install")
         active.write_bytes(files[-1].encode())
         tool._verify_ota_transition(tx, state)
         if len(tx["ota_authorizations"]) == 1:
@@ -3538,7 +3538,7 @@ def test_factory_ota_requires_independent_authority_and_verifies_retry(tmp_path,
 
     def stat(path, **kwargs):
         result = original_stat(path, **kwargs)
-        if path in (package / files[0], package / files[1]):
+        if path in (package / files[0], package / files[1], package / files[2]):
             values = list(result)
             values[4] = 0
             return os.stat_result(values)
@@ -3547,6 +3547,12 @@ def test_factory_ota_requires_independent_authority_and_verifies_retry(tmp_path,
     monkeypatch.setattr(Path, "stat", stat)
     with pytest.raises(tool.F4Error, match="not_distinct"):
         tool._assemble_ota("N3W_T1_F4_CERT")
+    installer = package / "installer.pyz"
+    installer.write_bytes(b"changed")
+    with pytest.raises(tool.F4Error, match="factory_ota_payload_drift"):
+        tool._assemble_ota("N3W_T1_F4_OTA_1")
+    assert "ota_authorizations" not in tx
+    installer.write_bytes(b"installer.pyz")
     with pytest.raises(tool.F4Error, match="lost_reply"):
         tool._assemble_ota("N3W_T1_F4_OTA_1")
     assert not tx["pre_reboot_ready"]

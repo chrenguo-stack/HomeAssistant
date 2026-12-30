@@ -182,7 +182,7 @@ invalid registered business policy prevents admission.
 `arm-updater-trial --package <directory>` uses the protected
 `updater-trial-authorization.json` policy with schema
 `gh.n3w-t1-core-updater-trial-authorization/1`, exact `manifest_sha256`,
-`predecessor_pyz_sha256`, and `expires_at_unix`. The [issuing core](../../../tools/n3w_t1_core_updater_bootstrap.py)
+`predecessor_pyz_sha256`, and `expires_at_unix`. The [issuing core](../../../tools/n3w_t1_core_updater_self_update.py)
 checks the grant and both slots under the maintenance and state directory locks.
 It persists the higher watermark before publishing the ticket and appends the
 authorization digest to `consumed_authorizations` in the same activation update
@@ -209,15 +209,20 @@ Legacy records remain subject to their own recovery checks.
 
 ## HA recovery installation candidate
 
-The HA target-binding workflow builds the recovery installer from the exact checked-out
+The HA target-binding workflow builds the recovery package from the exact checked-out
 commit. Its source job publishes the candidate artifact and reports the SHA-256 of
 `manifest.json`. The artifact binds the isolated recovery executable, boot service,
 retry service and timer, application start condition, host IPC units and the staged
 Compose candidate with the HA monitoring component and its configuration. A candidate is a source-level
 installation artifact. Formal updater releases still follow the archive contract above.
 
-The authorized host installer entry is `ha-recovery.pyz install --manifest-sha256 <digest>`
-under the host Python interpreter. Obtain the digest from the trusted workflow record.
+Build the independent installer from the same verified commit with
+`tools/n3w_t1_core_updater_ha_recovery_deploy.py --installer --source-head <commit> --destination installer.pyz`.
+Keep it outside the recovery package. Verify the installer separately before using
+`python3 -I installer.pyz install --package <directory> --manifest-sha256 <digest>`.
+Obtain the package digest from the trusted workflow record. Factory builds bind
+`installer.pyz` in the outer manifest and invoke its `factory-install` command.
+Neither installation command is available through the running slot or launcher.
 The installer enables persistence and reloads systemd definitions without starting units.
 The first quiesce requires the boot service to be enabled and the retry timer to be
 enabled and active. Initial installation and byte-identical retries use the same artifact.

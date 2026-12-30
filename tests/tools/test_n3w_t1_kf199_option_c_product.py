@@ -8,12 +8,10 @@ Directly exercises product entrypoints in:
 Covers:
 - FIX-01: Single locked ticket-issuing core (_issue_trial_locked), single continuous
   maintenance_lock hold, strict maintenance_lock -> state_dir_lock order, single
-  dir_fsync EIO in-lock compensating revocation (0 candidate starts).
-- FIX-02: Approved A2 dual persistence fault (two-layer error preserved, active restart
-  forbidden), persistent fault (0 candidate starts, 0 business writes), storage recovery
-  with strict lock-internal re-verification & durable 1->0 consume (at most 1 read-only
-  trial within original deadline), expiry independent recovery.
-- FIX-03: Strict tx_id, TTL (default 60s, max 300s, reject 301/0/-1/bool), auth expiry
+  dir_fsync EIO without handoff (0 candidate starts).
+- FIX-02: A2 second fault armed but unreachable, first error preserved, no restart
+  or business writes even after storage recovery, independent expiry recovery.
+- FIX-03: Strict tx_id, TTL (default 300s, max 300s, reject 301/0/-1/bool), auth expiry
   clamping, digests, version monotonicity, watermark, consumed_authorizations replay.
 - FIX-04: Strict systemd list-jobs/show/MainPID/(ActiveState, SubState) whitelist validation
   and hard-enforced ZERO systemctl calls inside state_dir_lock.
@@ -21,7 +19,7 @@ Covers:
   directly onto product entrypoints (10/10 PASS) plus A2 dual fault.
 - FIX-C failure input: Activator SIGKILL during switch window + independent recovery while
   maintenance_lock is held.
-- Legacy v1 9-phase explicit recognition & safe recovery (never converted to new ticket).
+- Legacy v1 rejection and in-place preservation (never converted to new ticket).
 - Main-loop sd_notify (READY=1, WATCHDOG=1), trial deadline non-zero exit (75), post-commit
   continuity, and standalone operation without a notification socket.
 """
@@ -48,6 +46,10 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 
+import n3w_t1_core_updater_controller as trial_controller
+import n3w_t1_core_updater_self_update as trial_self_update
+import n3w_t1_core_updater_startup_contract as trial_startup_contract
+import n3w_t1_core_updater_systemd as trial_systemd
 import n3w_t1_core_updater_bootstrap as boot
 import n3w_t1_core_updater_ha_ipc as ha_ipc
 from n3w_t1_core_updater_ha_usb_state import HaUsbStateStore
@@ -88,14 +90,14 @@ def _init_sandbox(tmp_path: Path):
     p11, sha11 = _make_slot(releases, "1.1.0", "print('candidate-1.1.0')\n")
     p12, sha12 = _make_slot(releases, "1.2.0", "print('candidate-1.2.0')\n")
 
-    accepted = boot.Slot("1.0.0", sha10)
-    _write_json(state_root / boot.INSTALLED_RECORD, {
-        "schema": boot.INSTALLED_SCHEMA,
+    accepted = trial_startup_contract.Slot("1.0.0", sha10)
+    _write_json(state_root / trial_startup_contract.INSTALLED_RECORD, {
+        "schema": trial_startup_contract.INSTALLED_SCHEMA,
         "updater_version": "1.0.0",
         "updater_pyz_sha256": sha10,
         "highest_accepted_version": "1.0.0",
     })
-    _write_json(state_root / boot.ACTIVATION_RECORD, boot.new_idle_activation_record(accepted))
+    _write_json(state_root / trial_startup_contract.ACTIVATION_RECORD, trial_self_update.new_idle_activation_record(accepted))
     return SimpleNamespace(
         host_root=host_root,
         maint_dir=maint_dir,
@@ -103,6 +105,33 @@ def _init_sandbox(tmp_path: Path):
         releases=releases,
         slots={"1.0.0": (p10, sha10), "1.1.0": (p11, sha11), "1.2.0": (p12, sha12)},
     )
+
+
+def _stage_grant(sb, manifest_sha256: str, *, expiry: int | None = None) -> str:
+    """Act as the external issuer before entering the production API."""
+    path = sb.state_root / trial_startup_contract.TRIAL_AUTHORIZATION_RECORD
+    _write_json(path, {
+        "schema": trial_startup_contract.TRIAL_AUTHORIZATION_SCHEMA,
+        "manifest_sha256": manifest_sha256,
+        "predecessor_pyz_sha256": sb.slots["1.0.0"][1],
+        "expires_at_unix": int(time.time()) + 3600 if expiry is None else expiry,
+    })
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _assert_grant_preserved(sb):
+    raw = (sb.state_root / trial_startup_contract.TRIAL_AUTHORIZATION_RECORD).read_bytes()
+    assert hashlib.sha256(raw).hexdigest() in boot.readonly_inspect_state(sb.state_root)["consumed_authorizations"]
+
+
+class _RecoveryRuntime(trial_systemd.HostRuntime):
+    def ipc_has_inflight_job_or_transition(self):
+        return True  # Force the controlled switch without querying a host service.
+
+
+def _recover(sb, runtime, *, now=None, force=False):
+    with patch.object(boot, "_current_process_cgroup", return_value=f"0::/{boot.RECOVERY_SERVICE}"):
+        return trial_controller.resume_recovery(sb.state_root, sb.releases, runtime, now=now, force=force)
 
 
 def _review_query(case: str):
@@ -154,14 +183,14 @@ def test_fix05_all_ten_independent_review_cases_pass_on_product(tmp_path, case):
         if (
             not faults
             and stat.S_ISDIR(os.fstat(fd).st_mode)
-            and json.loads((sb.state_root / boot.ACTIVATION_RECORD).read_bytes()).get("trial") is not None
+            and json.loads((sb.state_root / trial_startup_contract.ACTIVATION_RECORD).read_bytes()).get("trial") is not None
         ):
             faults += 1
             raise OSError(errno.EIO, "injected transient directory fsync failure")
         real_sync(fd)
 
     is_core = case.startswith("frozen_")
-    fn = boot.issue_trial if is_core else boot.issue_trial_systemd_guarded
+    fn = trial_self_update.issue_trial if is_core else trial_self_update.issue_trial_systemd_guarded
     opts: dict = {"host_root": sb.host_root}
     if not is_core:
         opts.update(query_runner=_review_query(case), allow_self_activate_unit=True)
@@ -178,10 +207,10 @@ def test_fix05_all_ten_independent_review_cases_pass_on_product(tmp_path, case):
                 candidate_version="1.1.0",
                 candidate_expected_sha256=sb.slots["1.1.0"][1],
                 manifest_sha256=_sha("manifest"),
-                authorization_sha256=_sha("auth"),
+                authorization_sha256=_stage_grant(sb, _sha("manifest")),
                 **opts,
             )
-        except boot.BootstrapError as exc:
+        except trial_startup_contract.BootstrapError as exc:
             outcome = exc.code
 
     snap = boot.readonly_inspect_state(sb.state_root)
@@ -189,20 +218,19 @@ def test_fix05_all_ten_independent_review_cases_pass_on_product(tmp_path, case):
     remaining = trial["remaining_attempts"] if trial is not None else None
 
     if case.endswith("_eio"):
-        decision = boot.select_updater_with_context(sb.state_root, sb.releases, ipc=True)
         assert faults == 1
         assert outcome == "updater_persist_failed_dir_fsync"
-        assert remaining == 0
-        assert decision["role"] == "accepted"
-        assert decision["path"] == sb.slots["1.0.0"][0]
+        assert remaining == 1
+        with pytest.raises(trial_startup_contract.BootstrapError, match="updater_trial_handoff_missing"):
+            boot.select_updater_with_context(sb.state_root, sb.releases, ipc=True)
     elif case == "normal":
         assert outcome == "issued"
         assert remaining == 1
-        assert snap["logical_state"] == boot.STATE_PENDING_TRIAL
+        assert snap["logical_state"] == trial_startup_contract.STATE_PENDING_TRIAL
     else:
         assert outcome != "issued"
         assert trial is None
-        assert snap["logical_state"] == boot.STATE_NORMAL
+        assert snap["logical_state"] == trial_startup_contract.STATE_NORMAL
 
 
 # ---------------------------------------------------------------------------
@@ -213,14 +241,14 @@ def test_fix01_single_continuous_maintenance_lock_and_lock_order_enforced(tmp_pa
     sb = _init_sandbox(tmp_path)
     trace: list[str] = []
 
-    boot.issue_trial_systemd_guarded(
+    trial_self_update.issue_trial_systemd_guarded(
         sb.state_root,
         sb.releases,
         transaction_id="tx-fix01-0001",
         candidate_version="1.1.0",
         candidate_expected_sha256=sb.slots["1.1.0"][1],
         manifest_sha256=_sha("manifest-1"),
-        authorization_sha256=_sha("auth-1"),
+        authorization_sha256=_stage_grant(sb, _sha("manifest-1")),
         host_root=sb.host_root,
         allow_self_activate_unit=True,
         query_runner=_review_query("normal"),
@@ -239,8 +267,8 @@ def test_fix01_single_continuous_maintenance_lock_and_lock_order_enforced(tmp_pa
 
     # Reverse lock order (acquiring maintenance_lock while holding state_dir_lock) MUST fail closed.
     with boot._locked_state(sb.state_root):
-        with pytest.raises(boot.BootstrapError, match="updater_lock_order_violation"):
-            with boot.registered_maintenance_idle(sb.host_root):
+        with pytest.raises(trial_startup_contract.BootstrapError, match="updater_lock_order_violation"):
+            with trial_self_update.registered_maintenance_idle(sb.host_root):
                 pass
 
 
@@ -258,7 +286,7 @@ def test_fix02_a2_dual_persistence_fault_and_storage_recovery_lifecycle(tmp_path
 
     def failing_dir_then_file_fsync(fd: int) -> None:
         if storage_broken:
-            rec = json.loads((sb.state_root / boot.ACTIVATION_RECORD).read_bytes())
+            rec = json.loads((sb.state_root / trial_startup_contract.ACTIVATION_RECORD).read_bytes())
             if rec.get("trial") is not None:
                 mode = os.fstat(fd).st_mode
                 if not faults and stat.S_ISDIR(mode):
@@ -269,19 +297,19 @@ def test_fix02_a2_dual_persistence_fault_and_storage_recovery_lifecycle(tmp_path
                     raise OSError(errno.EIO, "injected compensating revoke file fsync failure")
         real_sync(fd)
 
-    fn = boot.issue_trial_systemd_guarded if via_guarded else boot.issue_trial
-    opts: dict = {"host_root": sb.host_root, "ttl_seconds": 45, "now_monotonic": 1000}
+    fn = trial_self_update.issue_trial_systemd_guarded if via_guarded else trial_self_update.issue_trial
+    original_expiry = int(time.time()) + 3600
+    auth_sha = _stage_grant(sb, _sha("m-a2"), expiry=original_expiry)
+    opts: dict = {"host_root": sb.host_root, "now_monotonic": 1000}
     if via_guarded:
         opts.update(query_runner=_review_query("normal"), allow_self_activate_unit=True)
 
-    # 1. Dual persistence fault: primary dir_fsync EIO + compensating revoke file_fsync EIO.
-    # Compensating file_fsync fails BEFORE os.replace, naturally preserving visible remaining_attempts=1
-    # on disk without any manual file tampering!
+    # A second fault is armed but must never fire. No compensating write.
     with (
         patch.object(os, "fsync", failing_dir_then_file_fsync),
-        patch.object(boot.HostRuntime, "restart_ipc", side_effect=lambda self: active_restarts.append("restart")),
+        patch.object(trial_systemd.HostRuntime, "restart_ipc", side_effect=lambda self: active_restarts.append("restart")),
     ):
-        with pytest.raises(boot.BootstrapError) as exc_info:
+        with pytest.raises(trial_startup_contract.BootstrapError) as exc_info:
             fn(
                 sb.state_root,
                 sb.releases,
@@ -289,24 +317,24 @@ def test_fix02_a2_dual_persistence_fault_and_storage_recovery_lifecycle(tmp_path
                 candidate_version="1.1.0",
                 candidate_expected_sha256=sb.slots["1.1.0"][1],
                 manifest_sha256=_sha("m-a2"),
-                authorization_sha256=_sha("a-a2"),
+                authorization_sha256=auth_sha,
                 **opts,
             )
         err = exc_info.value
-        assert err.code == "updater_persist_uncertain_dir_fsync_and_revoke_failed"
-        assert err.details["primary_error"] == "updater_persist_failed_dir_fsync"
-        assert err.details["compensating_error"] == "updater_persist_failed_file_fsync"
-        assert err.details["persistence_uncertain"] is True
-        assert err.details["restart_forbidden"] is True
-        assert faults == ["dir", "file"]
+        assert err.code == "updater_persist_failed_dir_fsync"
+        assert err.details == {
+            "stage": "dir_fsync", "errno": errno.EIO, "file": trial_startup_contract.ACTIVATION_RECORD,
+            "transaction_id": "tx-a2-dual-0001", "restart_forbidden": True,
+        }
+        assert faults == ["dir"]
         # Failing flow MUST NOT trigger active restart.
         assert active_restarts == []
 
-        # Natural on-disk state preserves remaining_attempts=1 & original deadline=1045 (NO manual rewrite!).
-        cur = json.loads((sb.state_root / boot.ACTIVATION_RECORD).read_bytes())
+        # Natural on-disk state preserves remaining_attempts=1 & original deadline=1300 (NO manual rewrite!).
+        cur = json.loads((sb.state_root / trial_startup_contract.ACTIVATION_RECORD).read_bytes())
         assert cur["trial"]["remaining_attempts"] == 1
-        assert cur["trial"]["deadline_monotonic"] == 1045
-        assert (sb.state_root / boot.TRIAL_AUTHORIZATION_RECORD).is_file()
+        assert cur["trial"]["deadline_monotonic"] == 1300
+        assert (sb.state_root / trial_startup_contract.TRIAL_AUTHORIZATION_RECORD).is_file()
 
         # 2. While storage remains broken: candidate starts = 0, business writes = 0!
         def failing_all_fsync(fd: int) -> None:
@@ -315,40 +343,31 @@ def test_fix02_a2_dual_persistence_fault_and_storage_recovery_lifecycle(tmp_path
             real_sync(fd)
 
         with patch.object(os, "fsync", failing_all_fsync):
-            with pytest.raises(boot.BootstrapError, match="updater_persist_failed_file_fsync"):
+            with pytest.raises(trial_startup_contract.BootstrapError, match="updater_trial_handoff_missing"):
                 boot.select_updater_with_context(sb.state_root, sb.releases, ipc=True, now=1010)
             with V2StateStore(sb.state_root, releases_root=sb.releases).lock():
                 with pytest.raises(UpdaterV2Error, match="updater_maintenance_active"):
                     V2StateStore(sb.state_root, releases_root=sb.releases).require_idle()
 
-    # 3. Storage recovers: independent formal IPC start encounters intact visible valid ticket
-    # (remaining_attempts=1), re-verifies persisted authorization binding inside lock, persists
-    # 1->0 durably with dir_fsync, and allows AT MOST ONE read-only trial within original deadline!
+    # Recovery of storage cannot retrospectively acknowledge an issuance.
     storage_broken = False
-    first = boot.select_updater_with_context(sb.state_root, sb.releases, ipc=True, now=1020)
-    assert first["role"] == "candidate"
-    assert first["path"] == sb.slots["1.1.0"][0]
-    assert first["deadline_monotonic"] == 1045  # Original deadline preserved, NEVER renewed!
-
-    # During trial: business writes MUST remain 0.
+    for now in (1020, 1025):
+        with pytest.raises(trial_startup_contract.BootstrapError, match="updater_trial_handoff_missing"):
+            boot.select_updater_with_context(sb.state_root, sb.releases, ipc=True, now=now)
+        assert boot.readonly_inspect_state(sb.state_root)["trial"] == cur["trial"]
     with V2StateStore(sb.state_root, releases_root=sb.releases).lock():
         with pytest.raises(UpdaterV2Error, match="updater_maintenance_active"):
             V2StateStore(sb.state_root, releases_root=sb.releases).require_idle()
 
-    # Second IPC start MUST select accepted (candidate launches never exceed 1).
-    second = boot.select_updater_with_context(sb.state_root, sb.releases, ipc=True, now=1025)
-    assert second["role"] == "accepted"
-    assert second["path"] == sb.slots["1.0.0"][0]
-
-    # 4. Expiry triggers independent recovery back to accepted (watermark & consumed auth kept; grant cleaned!).
+    # 4. Expiry triggers independent recovery back to accepted (watermark & consumed auth kept; grant preserved!).
     restarts: list[Path] = []
 
-    class StubRuntime:
+    class StubRuntime(_RecoveryRuntime):
         def verify_slot(self, path):
             return {}
 
         def restart_ipc(self):
-            p, _ = boot.select_updater(sb.state_root, sb.releases, ipc=True, now=1050)
+            p, _ = boot.select_updater(sb.state_root, sb.releases, ipc=True, now=1305)
             restarts.append(p)
 
         def verify_ipc(self, path):
@@ -358,111 +377,113 @@ def test_fix02_a2_dual_persistence_fault_and_storage_recovery_lifecycle(tmp_path
             assert path == identity
 
     # Periodic recovery BEFORE expiry does not preempt live trial.
-    early = boot.resume_recovery(sb.state_root, sb.releases, StubRuntime(), force=False, now=1030, expected_unit=None)
+    early = _recover(sb, StubRuntime(), now=1030)
     assert early["recovery_required"] is True
     assert restarts == []
 
-    # Periodic recovery AFTER expiry restores accepted cleanly and cleans up bound grant file.
-    recovered = boot.resume_recovery(sb.state_root, sb.releases, StubRuntime(), force=False, now=1050, expected_unit=None)
-    assert recovered["phase"] == "ROLLED_BACK"
-    assert recovered["logical_state"] == boot.STATE_NORMAL
+    # Periodic recovery AFTER expiry restores accepted cleanly and preserves the external grant.
+    recovered = _recover(sb, StubRuntime(), now=1305)
+    assert recovered["outcome"] == "ROLLED_BACK"
+    assert recovered["logical_state"] == trial_startup_contract.STATE_NORMAL
     assert recovered["recovery_required"] is False
     assert restarts == [sb.slots["1.0.0"][0]]
-    assert not (sb.state_root / boot.TRIAL_AUTHORIZATION_RECORD).exists()
+    _assert_grant_preserved(sb)
 
     # Watermark MUST NOT drop and consumed authorization MUST NOT be replayable.
-    installed = json.loads((sb.state_root / boot.INSTALLED_RECORD).read_bytes())
+    installed = json.loads((sb.state_root / trial_startup_contract.INSTALLED_RECORD).read_bytes())
     assert installed["highest_accepted_version"] == "1.1.0"
-    with pytest.raises(boot.BootstrapError, match="updater_release_replay_or_downgrade"):
-        boot.issue_trial(
+    with pytest.raises(trial_startup_contract.BootstrapError, match="updater_release_replay_or_downgrade"):
+        trial_self_update.issue_trial(
             sb.state_root,
             sb.releases,
             transaction_id="tx-a2-replay-1",
             candidate_version="1.1.0",
             candidate_expected_sha256=sb.slots["1.1.0"][1],
             manifest_sha256=_sha("m-a2"),
-            authorization_sha256=_sha("a-a2-new"),
+            authorization_sha256=_stage_grant(sb, _sha("m-a2"), expiry=int(time.time()) + 7200),
             host_root=sb.host_root,
         )
-    with pytest.raises(boot.BootstrapError, match="updater_authorization_replayed"):
-        boot.issue_trial(
+    assert _stage_grant(sb, _sha("m-a2"), expiry=original_expiry) == auth_sha
+    with pytest.raises(trial_startup_contract.BootstrapError, match="updater_authorization_replayed"):
+        trial_self_update.issue_trial(
             sb.state_root,
             sb.releases,
             transaction_id="tx-a2-replay-2",
             candidate_version="1.2.0",
             candidate_expected_sha256=sb.slots["1.2.0"][1],
-            manifest_sha256=_sha("m-a2-12"),
-            authorization_sha256=_sha("a-a2"),
+            manifest_sha256=_sha("m-a2"),
+            authorization_sha256=auth_sha,
             host_root=sb.host_root,
         )
 
 
 # ---------------------------------------------------------------------------
-# FIX-03: Product default TTL (60s), strict bounds, expiry clamping, tx_id
+# FIX-03: Product default TTL (300s), strict bounds, expiry clamping, tx_id
 # ---------------------------------------------------------------------------
 
-def test_fix03_ttl_defaults_bounds_expiry_clamping_and_tx_validation(tmp_path):
-    assert boot.DEFAULT_TRIAL_TTL_SECONDS == 60
-    assert boot.MAX_TRIAL_TTL_SECONDS == 300
+def test_fix03_ttl_defaults_bounds_expiry_clamping_and_tx_validation(tmp_path, monkeypatch):
+    assert trial_self_update.DEFAULT_TRIAL_TTL_SECONDS == 300
+    assert trial_self_update.MIN_REMAINING_TRIAL_SECONDS == 265
+    assert trial_self_update.MAX_TRIAL_TTL_SECONDS == 300
     sb = _init_sandbox(tmp_path)
+    wall = 1800000000
+    monkeypatch.setattr(time, "time", lambda: wall)
+    grant_sha = _stage_grant(sb, _sha("m"))
 
     for bad_ttl in (0, -5, 301, True, False, "60", 60.5):
-        with pytest.raises(boot.BootstrapError, match="updater_ttl_invalid"):
-            boot.issue_trial(
+        with pytest.raises(trial_startup_contract.BootstrapError, match="updater_ttl_invalid"):
+            trial_self_update.issue_trial(
                 sb.state_root,
                 sb.releases,
                 transaction_id="tx-ttl-0001",
                 candidate_version="1.1.0",
                 candidate_expected_sha256=sb.slots["1.1.0"][1],
                 manifest_sha256=_sha("m"),
-                authorization_sha256=_sha("a"),
+                authorization_sha256=grant_sha,
                 ttl_seconds=bad_ttl,
                 host_root=sb.host_root,
             )
 
     for bad_tx in ("", "a", "../bad", "tx with spaces", 12345):
-        with pytest.raises(boot.BootstrapError, match="updater_tx_id_invalid"):
-            boot.issue_trial(
+        with pytest.raises(trial_startup_contract.BootstrapError, match="updater_tx_id_invalid"):
+            trial_self_update.issue_trial(
                 sb.state_root,
                 sb.releases,
                 transaction_id=bad_tx,
                 candidate_version="1.1.0",
                 candidate_expected_sha256=sb.slots["1.1.0"][1],
                 manifest_sha256=_sha("m"),
-                authorization_sha256=_sha("a"),
+                authorization_sha256=grant_sha,
                 host_root=sb.host_root,
             )
 
-    # Expired authorization rejected.
-    with pytest.raises(boot.BootstrapError, match="updater_trial_authorization_expired"):
-        boot.issue_trial(
-            sb.state_root,
-            sb.releases,
-            transaction_id="tx-exp-0001",
-            candidate_version="1.1.0",
+    # An expired package cannot be used with a still-live grant.
+    with pytest.raises(trial_startup_contract.BootstrapError, match="updater_trial_authorization_expired"):
+        trial_self_update.issue_trial(
+            sb.state_root, sb.releases, host_root=sb.host_root,
+            transaction_id="tx-exp-0001", candidate_version="1.1.0",
             candidate_expected_sha256=sb.slots["1.1.0"][1],
-            manifest_sha256=_sha("m"),
-            authorization_sha256=_sha("a"),
-            expires_at_unix=1000,
-            now_wall=1000.0,
-            host_root=sb.host_root,
+            manifest_sha256=_sha("m"), authorization_sha256=grant_sha,
+            expires_at_unix=wall,
         )
 
-    # Authorization shorter than product default (60s) MUST clamp effective deadline!
-    rec = boot.issue_trial(
-        sb.state_root,
-        sb.releases,
-        transaction_id="tx-clamp-0001",
-        candidate_version="1.1.0",
-        candidate_expected_sha256=sb.slots["1.1.0"][1],
-        manifest_sha256=_sha("m"),
-        authorization_sha256=_sha("a"),
-        expires_at_unix=2025,
-        now_wall=2000.0,
-        now_monotonic=500,
-        host_root=sb.host_root,
-    )
-    assert rec["trial"]["deadline_monotonic"] == 525  # min(60, 25) = 25s, not 60s or 300s!
+    # The grant itself constrains the deadline, even when the package lasts longer.
+    def issue(remaining):
+        return trial_self_update.issue_trial(
+            sb.state_root, sb.releases, host_root=sb.host_root,
+            transaction_id="tx-clamp-0001", candidate_version="1.1.0",
+            candidate_expected_sha256=sb.slots["1.1.0"][1],
+            manifest_sha256=_sha("m"),
+            authorization_sha256=_stage_grant(sb, _sha("m"), expiry=wall + remaining),
+            expires_at_unix=wall + 3600, now_monotonic=500,
+        )
+
+    for remaining in (0, 25, 264):
+        with pytest.raises(trial_startup_contract.BootstrapError, match="updater_trial_authorization_expired"):
+            issue(remaining)
+        assert boot.readonly_inspect_state(sb.state_root)["trial"] is None
+    rec = issue(265)
+    assert rec["trial"]["deadline_monotonic"] == 765
 
 
 # ---------------------------------------------------------------------------
@@ -487,33 +508,33 @@ def test_fix04_strict_systemd_state_and_pid_whitelist(ipc_out, rec_out, expected
             return subprocess.CompletedProcess(cmd, 0, ipc_out, "")
         return subprocess.CompletedProcess(cmd, 0, rec_out, "")
 
-    with pytest.raises(boot.BootstrapError, match=expected_code):
-        boot.query_systemd_switch_state(allow_self_activate_unit=True, query_runner=runner)
+    with pytest.raises(trial_startup_contract.BootstrapError, match=expected_code):
+        trial_self_update.query_systemd_switch_state(allow_self_activate_unit=True, query_runner=runner)
 
 
 def test_fix04_zero_systemctl_calls_allowed_inside_state_dir_lock(tmp_path):
     sb = _init_sandbox(tmp_path)
     audit_events: list[tuple[str, dict]] = []
-    boot.set_lock_audit_hook(lambda ev, data: audit_events.append((ev, data)))
+    trial_startup_contract.set_lock_audit_hook(lambda ev, data: audit_events.append((ev, data)))
     try:
         with boot._locked_state(sb.state_root):
-            with pytest.raises(boot.BootstrapError, match="forbidden_systemctl_inside_state_dir_lock"):
-                boot.run_systemctl(["list-jobs"], query_runner=_review_query("normal"))
+            with pytest.raises(trial_startup_contract.BootstrapError, match="forbidden_systemctl_inside_state_dir_lock"):
+                trial_systemd.run_systemctl(["list-jobs"], query_runner=_review_query("normal"))
 
         with V2StateStore(sb.state_root).lock():
-            with pytest.raises(boot.BootstrapError, match="forbidden_systemctl_inside_state_dir_lock"):
-                boot.run_systemctl(["show", boot.IPC_SERVICE], query_runner=_review_query("normal"))
+            with pytest.raises(trial_startup_contract.BootstrapError, match="forbidden_systemctl_inside_state_dir_lock"):
+                trial_systemd.run_systemctl(["show", boot.IPC_SERVICE], query_runner=_review_query("normal"))
 
         # Normal guarded issue_trial MUST have 0 systemctl calls while state_dir_lock is held!
         audit_events.clear()
-        boot.issue_trial_systemd_guarded(
+        trial_self_update.issue_trial_systemd_guarded(
             sb.state_root,
             sb.releases,
             transaction_id="tx-audit-0001",
             candidate_version="1.1.0",
             candidate_expected_sha256=sb.slots["1.1.0"][1],
             manifest_sha256=_sha("m-audit"),
-            authorization_sha256=_sha("a-audit"),
+            authorization_sha256=_stage_grant(sb, _sha("m-audit")),
             host_root=sb.host_root,
             allow_self_activate_unit=True,
             query_runner=_review_query("normal"),
@@ -524,7 +545,7 @@ def test_fix04_zero_systemctl_calls_allowed_inside_state_dir_lock(tmp_path):
         assert inside_lock_calls == []
         assert any(ev == "exec_systemctl" for ev, _ in audit_events)
     finally:
-        boot.set_lock_audit_hook(None)
+        trial_startup_contract.set_lock_audit_hook(None)
 
 
 # ---------------------------------------------------------------------------
@@ -533,15 +554,14 @@ def test_fix04_zero_systemctl_calls_allowed_inside_state_dir_lock(tmp_path):
 
 def test_fix_c_activator_killed_and_independent_recovery_under_wedged_maintenance_lock(tmp_path):
     sb = _init_sandbox(tmp_path)
-    boot.issue_trial(
+    trial_self_update.issue_trial(
         sb.state_root,
         sb.releases,
         transaction_id="tx-fixc-kill-0001",
         candidate_version="1.1.0",
         candidate_expected_sha256=sb.slots["1.1.0"][1],
         manifest_sha256=_sha("m-kill"),
-        authorization_sha256=_sha("a-kill"),
-        ttl_seconds=30,
+        authorization_sha256=_stage_grant(sb, _sha("m-kill")),
         now_monotonic=2000,
         host_root=sb.host_root,
     )
@@ -553,16 +573,16 @@ def test_fix_c_activator_killed_and_independent_recovery_under_wedged_maintenanc
     assert second["role"] == "accepted"
 
     # Simulate another process wedged holding .maintenance.lock indefinitely.
-    with boot.registered_maintenance_idle(sb.host_root):
+    with trial_self_update.registered_maintenance_idle(sb.host_root):
         # Independent recovery MUST NOT block on .maintenance.lock!
         restarts: list[Path] = []
 
-        class StubRuntime:
+        class StubRuntime(_RecoveryRuntime):
             def verify_slot(self, path):
                 return {}
 
             def restart_ipc(self):
-                p, _ = boot.select_updater(sb.state_root, sb.releases, ipc=True, now=2040)
+                p, _ = boot.select_updater(sb.state_root, sb.releases, ipc=True, now=2305)
                 restarts.append(p)
 
             def verify_ipc(self, path):
@@ -571,20 +591,20 @@ def test_fix_c_activator_killed_and_independent_recovery_under_wedged_maintenanc
             def require_same_process(self, path, identity):
                 assert path == identity
 
-        recovered = boot.resume_recovery(sb.state_root, sb.releases, StubRuntime(), force=False, now=2040, expected_unit=None)
-        assert recovered["phase"] == "ROLLED_BACK"
-        assert recovered["logical_state"] == boot.STATE_NORMAL
+        recovered = _recover(sb, StubRuntime(), now=2305)
+        assert recovered["outcome"] == "ROLLED_BACK"
+        assert recovered["logical_state"] == trial_startup_contract.STATE_NORMAL
         assert restarts == [sb.slots["1.0.0"][0]]
 
 
 # ---------------------------------------------------------------------------
-# Legacy v1 9-phase explicit recognition & safe recovery (never converted)
+# Legacy v1 rejection and in-place preservation (never converted)
 # ---------------------------------------------------------------------------
 
 def test_legacy_v1_unfinished_transaction_never_converts_and_recovers_safely(tmp_path):
     sb = _init_sandbox(tmp_path)
     legacy_v1 = {
-        "schema": boot.ACTIVATION_SCHEMA_V1,
+        "schema": "gh.n3w-t1-core-updater-activation/1",
         "phase": "SWITCHING",
         "accepted": {"version": "1.0.0", "pyz_sha256": sb.slots["1.0.0"][1]},
         "transaction": {
@@ -595,49 +615,37 @@ def test_legacy_v1_unfinished_transaction_never_converts_and_recovers_safely(tmp
             "deadline_monotonic": int(time.monotonic() + 60),
         },
     }
-    _write_json(sb.state_root / boot.INSTALLED_RECORD, {
-        "schema": boot.INSTALLED_SCHEMA,
+    _write_json(sb.state_root / trial_startup_contract.INSTALLED_RECORD, {
+        "schema": trial_startup_contract.INSTALLED_SCHEMA,
         "updater_version": "1.0.0",
         "updater_pyz_sha256": sb.slots["1.0.0"][1],
         "highest_accepted_version": "1.1.0",
     })
-    _write_json(sb.state_root / boot.ACTIVATION_RECORD, legacy_v1)
+    _write_json(sb.state_root / trial_startup_contract.ACTIVATION_RECORD, legacy_v1)
 
+    grant_sha = _stage_grant(sb, _sha("m12"))
+    before = {p: p.read_bytes() for p in sb.state_root.iterdir()}
     # Cannot issue new Option C trial on top of unfinished legacy v1.
-    with pytest.raises(boot.BootstrapError, match="updater_legacy_transaction_pending"):
-        boot.issue_trial(
+    with pytest.raises(trial_startup_contract.BootstrapError, match="updater_activation_record_invalid"):
+        trial_self_update.issue_trial(
             sb.state_root,
             sb.releases,
             transaction_id="tx-over-legacy-1",
             candidate_version="1.2.0",
             candidate_expected_sha256=sb.slots["1.2.0"][1],
             manifest_sha256=_sha("m12"),
-            authorization_sha256=_sha("a12"),
+            authorization_sha256=grant_sha,
             host_root=sb.host_root,
         )
 
-    # select_updater NEVER launches candidate on unfinished legacy v1; selects accepted -> RESTORING.
-    decision = boot.select_updater_with_context(sb.state_root, sb.releases, ipc=True)
-    assert decision["role"] == "accepted"
-    assert decision["state"] == "RESTORING"
-    assert json.loads((sb.state_root / boot.ACTIVATION_RECORD).read_bytes())["schema"] == boot.ACTIVATION_SCHEMA_V1
-
-    class StubRuntime:
-        def verify_slot(self, path):
-            return {}
-
-        def restart_ipc(self):
-            pass
-
-        def verify_ipc(self, path):
-            return path
-
-        def require_same_process(self, path, identity):
-            assert path == identity
-
-    res = boot.resume_recovery(sb.state_root, sb.releases, StubRuntime(), force=True, expected_unit=None)
-    assert res["phase"] == "ROLLED_BACK"
-    assert res["recovery_required"] is False
+    for check in (
+        lambda: boot.readonly_inspect_state(sb.state_root),
+        lambda: boot.select_updater_with_context(sb.state_root, sb.releases, ipc=True),
+        lambda: _recover(sb, _RecoveryRuntime(), force=True),
+    ):
+        with pytest.raises(trial_startup_contract.BootstrapError, match="updater_activation_record_invalid"):
+            check()
+    assert {p: p.read_bytes() for p in sb.state_root.iterdir()} == before
 
 
 # ---------------------------------------------------------------------------
@@ -647,15 +655,14 @@ def test_legacy_v1_unfinished_transaction_never_converts_and_recovers_safely(tmp
 def test_ipc_main_loop_sd_notify_watchdog_and_trial_timeout_nonzero_exit(tmp_path, monkeypatch):
     sb = _init_sandbox(tmp_path)
     # Create an active trial (uncommitted).
-    boot.issue_trial(
+    trial_self_update.issue_trial(
         sb.state_root,
         sb.releases,
         transaction_id="tx-notify-0001",
         candidate_version="1.1.0",
         candidate_expected_sha256=sb.slots["1.1.0"][1],
         manifest_sha256=_sha("m-n"),
-        authorization_sha256=_sha("a-n"),
-        ttl_seconds=60,
+        authorization_sha256=_stage_grant(sb, _sha("m-n")),
         host_root=sb.host_root,
     )
     boot.select_updater_with_context(sb.state_root, sb.releases, ipc=True)
@@ -740,12 +747,12 @@ def test_residual_stale_process_rejected_on_write_admission_after_commit(tmp_pat
 def test_fix01_arm_prepared_trial_shares_same_core_for_ttl_and_eio(tmp_path):
     """Verify arm_prepared_trial (used by arm_local_updater_trial) routes to _issue_trial_locked."""
     sb = _init_sandbox(tmp_path)
-    accepted = boot.Slot("1.0.0", sb.slots["1.0.0"][1])
-    target = boot.Slot("1.1.0", sb.slots["1.1.0"][1])
+    accepted = trial_startup_contract.Slot("1.0.0", sb.slots["1.0.0"][1])
+    target = trial_startup_contract.Slot("1.1.0", sb.slots["1.1.0"][1])
 
     # TTL > 300 rejected by the exact same core.
-    with pytest.raises(boot.BootstrapError, match="updater_ttl_invalid"):
-        boot.arm_prepared_trial(
+    with pytest.raises(trial_startup_contract.BootstrapError, match="updater_ttl_invalid"):
+        trial_self_update.arm_prepared_trial(
             sb.state_root,
             sb.releases,
             accepted,
@@ -759,8 +766,8 @@ def test_fix01_arm_prepared_trial_shares_same_core_for_ttl_and_eio(tmp_path):
     # R2-03: Missing pre-staged authorization MUST fail closed without raising watermark!
     manifest_eio = _sha("manifest-arm-eio")
     expiry_eio = int(time.time()) + 3600
-    with pytest.raises(boot.BootstrapError, match="updater_trial_authorization_missing"):
-        boot.arm_prepared_trial(
+    with pytest.raises(trial_startup_contract.BootstrapError, match="updater_trial_authorization_missing"):
+        trial_self_update.arm_prepared_trial(
             sb.state_root,
             sb.releases,
             accepted,
@@ -768,21 +775,20 @@ def test_fix01_arm_prepared_trial_shares_same_core_for_ttl_and_eio(tmp_path):
             authorization_sha256=_sha("auth-arm-missing"),
             manifest_sha256=manifest_eio,
             expires_at_unix=expiry_eio,
-            ttl_seconds=60,
         )
-    assert json.loads((sb.state_root / boot.INSTALLED_RECORD).read_bytes())["highest_accepted_version"] == "1.0.0"
+    assert json.loads((sb.state_root / trial_startup_contract.INSTALLED_RECORD).read_bytes())["highest_accepted_version"] == "1.0.0"
 
     # Pre-stage external 4-field grant matching arm_local_updater_trial contract.
-    grant_path = sb.state_root / boot.TRIAL_AUTHORIZATION_RECORD
+    grant_path = sb.state_root / trial_startup_contract.TRIAL_AUTHORIZATION_RECORD
     _write_json(grant_path, {
-        "schema": boot.TRIAL_AUTHORIZATION_SCHEMA,
+        "schema": trial_startup_contract.TRIAL_AUTHORIZATION_SCHEMA,
         "manifest_sha256": manifest_eio,
         "predecessor_pyz_sha256": accepted.pyz_sha256,
         "expires_at_unix": expiry_eio,
     })
     auth_eio_sha = hashlib.sha256(grant_path.read_bytes()).hexdigest()
 
-    # Single dir_fsync EIO compensated in-lock -> remaining_attempts=0, next launch selects accepted.
+    # Failed final sync leaves a visible ticket without execution authority.
     real_sync = os.fsync
     faults = 0
 
@@ -791,15 +797,15 @@ def test_fix01_arm_prepared_trial_shares_same_core_for_ttl_and_eio(tmp_path):
         if (
             not faults
             and stat.S_ISDIR(os.fstat(fd).st_mode)
-            and json.loads((sb.state_root / boot.ACTIVATION_RECORD).read_bytes()).get("trial") is not None
+            and json.loads((sb.state_root / trial_startup_contract.ACTIVATION_RECORD).read_bytes()).get("trial") is not None
         ):
             faults += 1
             raise OSError(errno.EIO, "injected transient dir_fsync EIO")
         real_sync(fd)
 
     with patch.object(os, "fsync", fail_once):
-        with pytest.raises(boot.BootstrapError, match="updater_persist_failed_dir_fsync"):
-            boot.arm_prepared_trial(
+        with pytest.raises(trial_startup_contract.BootstrapError, match="updater_persist_failed_dir_fsync"):
+            trial_self_update.arm_prepared_trial(
                 sb.state_root,
                 sb.releases,
                 accepted,
@@ -807,14 +813,13 @@ def test_fix01_arm_prepared_trial_shares_same_core_for_ttl_and_eio(tmp_path):
                 authorization_sha256=auth_eio_sha,
                 manifest_sha256=manifest_eio,
                 expires_at_unix=expiry_eio,
-                ttl_seconds=60,
             )
 
     assert faults == 1
     snap = boot.readonly_inspect_state(sb.state_root)
-    assert snap["trial"]["remaining_attempts"] == 0
-    decision = boot.select_updater_with_context(sb.state_root, sb.releases, ipc=True)
-    assert decision["role"] == "accepted"
+    assert snap["trial"]["remaining_attempts"] == 1
+    with pytest.raises(trial_startup_contract.BootstrapError, match="updater_trial_handoff_missing"):
+        boot.select_updater_with_context(sb.state_root, sb.releases, ipc=True)
 
 
 # ---------------------------------------------------------------------------
@@ -831,7 +836,7 @@ from test_n3w_t1_core_updater_self_update import (  # noqa: E402, F401
 
 
 def _issue_review_ticket(sb: SimpleNamespace, **kw) -> dict:
-    return boot.issue_trial_systemd_guarded(
+    return trial_self_update.issue_trial_systemd_guarded(
         sb.state_root,
         sb.releases,
         host_root=sb.host_root,
@@ -840,7 +845,7 @@ def _issue_review_ticket(sb: SimpleNamespace, **kw) -> dict:
         candidate_version="1.1.0",
         candidate_expected_sha256=sb.slots["1.1.0"][1],
         manifest_sha256=_sha("manifest-prodfix"),
-        authorization_sha256=_sha("auth-prodfix"),
+        authorization_sha256=_stage_grant(sb, _sha("manifest-prodfix")),
         **kw,
     )
 
@@ -855,8 +860,8 @@ def test_prod_fix01_foreign_controller_cgroup_rejected_before_state_or_restart(
     """PROD-FIX-01 (Review #1): Foreign cgroup controller is rejected before any state mutation or restart."""
     sb = _init_sandbox(tmp_path)
     _issue_review_ticket(sb)
-    before_act = (sb.state_root / boot.ACTIVATION_RECORD).read_bytes()
-    before_inst = (sb.state_root / boot.INSTALLED_RECORD).read_bytes()
+    before_act = (sb.state_root / trial_startup_contract.ACTIVATION_RECORD).read_bytes()
+    before_inst = (sb.state_root / trial_startup_contract.INSTALLED_RECORD).read_bytes()
     called: list[str] = []
 
     def fail_if_restart(self):
@@ -868,8 +873,8 @@ def test_prod_fix01_foreign_controller_cgroup_rejected_before_state_or_restart(
     with (
         patch.object(os, "geteuid", side_effect=lambda: next(answers)),
         patch.object(boot, "_current_process_cgroup", return_value="0::/other.service"),
-        patch.object(boot.HostRuntime, "verify_slot", return_value={}),
-        patch.object(boot.HostRuntime, "restart_ipc", fail_if_restart),
+        patch.object(trial_systemd.HostRuntime, "verify_slot", return_value={}),
+        patch.object(trial_systemd.HostRuntime, "restart_ipc", fail_if_restart),
     ):
         rc = boot.main([command], state_root=sb.state_root, releases=sb.releases)
 
@@ -877,8 +882,8 @@ def test_prod_fix01_foreign_controller_cgroup_rejected_before_state_or_restart(
     assert rc == 1
     assert err_out == "updater_controller_unit_mismatch"
     assert called == []
-    assert (sb.state_root / boot.ACTIVATION_RECORD).read_bytes() == before_act
-    assert (sb.state_root / boot.INSTALLED_RECORD).read_bytes() == before_inst
+    assert (sb.state_root / trial_startup_contract.ACTIVATION_RECORD).read_bytes() == before_act
+    assert (sb.state_root / trial_startup_contract.INSTALLED_RECORD).read_bytes() == before_inst
 
 
 @pytest.mark.parametrize(
@@ -898,7 +903,7 @@ def test_prod_fix01_manual_cli_delegates_to_controlled_unit(tmp_path, capsys, co
 
     with (
         patch.object(os, "geteuid", return_value=0),
-        patch.object(boot, "run_systemctl", side_effect=fake_systemctl),
+        patch.object(trial_systemd, "run_systemctl", side_effect=fake_systemctl),
     ):
         rc = boot.main([command], state_root=tmp_path, releases=tmp_path)
 
@@ -913,26 +918,26 @@ def test_prod_fix01_activation_failure_revokes_and_delegates_independent_recover
     _issue_review_ticket(sb)
     events: list[tuple[str, object]] = []
 
-    class DelegatingRuntime(boot.HostRuntime):
+    class DelegatingRuntime(trial_systemd.HostRuntime):
         def verify_slot(self, path: Path) -> dict:
             if path == sb.slots["1.1.0"][0]:
-                raise boot.BootstrapError("fixture_candidate_verify_failed")
+                raise trial_startup_contract.BootstrapError("fixture_candidate_verify_failed")
             return {}
 
-        def controlled_restart_ipc(self, state_root, *, caller_role, expected_tx_id, expected_unit=boot._DEFAULT_UNIT):
+        def controlled_restart_ipc(self, state_root, *, caller_role, expected_tx_id, expected_unit=trial_systemd._DEFAULT_UNIT):
             events.append(("controlled_restart", caller_role, expected_unit))
             raise AssertionError("activate unit must never call recovery restart inline")
 
         def trigger_recovery_unit(self) -> None:
             # Must be invoked strictly OUTSIDE state_dir_lock, after Step-1 revoke in-place!
-            assert not boot.is_state_dir_lock_held()
+            assert not trial_startup_contract.is_state_dir_lock_held()
             snap = boot.readonly_inspect_state(sb.state_root)
             assert snap["trial"] is not None
             assert snap["trial"]["remaining_attempts"] == 0
             events.append(("trigger_recovery_unit", self.recovery_unit))
             # Simulate independent recovery.service executing inside ITS OWN recovery cgroup.
             with patch.object(boot, "_current_process_cgroup", return_value=f"0::/{self.recovery_unit}"):
-                class RecoveryStub:
+                class RecoveryStub(_RecoveryRuntime):
                     recovery_unit = self.recovery_unit
 
                     def verify_slot(self, path):
@@ -948,17 +953,17 @@ def test_prod_fix01_activation_failure_revokes_and_delegates_independent_recover
                     def require_same_process(self, path, identity):
                         assert path == identity
 
-                res = boot.resume_recovery(
+                res = trial_controller.resume_recovery(
                     sb.state_root, sb.releases, RecoveryStub(), force=False, expected_unit=self.recovery_unit,
                 )
-                assert res["phase"] == "ROLLED_BACK"
+                assert res["outcome"] == "ROLLED_BACK"
 
     runtime = DelegatingRuntime()
     with patch.object(boot, "_current_process_cgroup", return_value=f"0::/{boot.ACTIVATE_SERVICE}"):
-        result = boot.activate_trial(sb.state_root, sb.releases, runtime, expected_unit=boot.ACTIVATE_SERVICE)
+        result = trial_controller.activate_trial(sb.state_root, sb.releases, runtime, expected_unit=boot.ACTIVATE_SERVICE)
 
-    assert result["phase"] == "ROLLED_BACK"
-    assert result["logical_state"] == boot.STATE_NORMAL
+    assert result["outcome"] == "ROLLED_BACK"
+    assert result["logical_state"] == trial_startup_contract.STATE_NORMAL
     assert result["recovery_required"] is False
     assert result["delegated_recovery"] is True
     assert events == [
@@ -966,7 +971,7 @@ def test_prod_fix01_activation_failure_revokes_and_delegates_independent_recover
         ("recovery_restart", sb.slots["1.0.0"][0]),
     ]
     assert boot.readonly_inspect_state(sb.state_root)["trial"] is None
-    assert not (sb.state_root / boot.TRIAL_AUTHORIZATION_RECORD).exists()
+    _assert_grant_preserved(sb)
 
 
 @pytest.mark.parametrize(
@@ -1029,6 +1034,7 @@ def test_prod_fix02_valid_socket_activation_consumes_once_and_launches_candidate
             with (
                 patch.dict(os.environ, env, clear=True),
                 patch.object(boot, "_current_process_cgroup", return_value=f"0::/{boot.IPC_SERVICE}"),
+                patch.object(boot, "_locked_state", wraps=boot._locked_state) as locks,
                 patch.object(os, "execve", side_effect=fake_execve),
             ):
                 # 1st formal launch consumes 1->0 and launches candidate.
@@ -1039,6 +1045,7 @@ def test_prod_fix02_valid_socket_activation_consumes_once_and_launches_candidate
                         releases=sb.releases,
                         ipc_socket=sock_path,
                     )
+                assert locks.call_count == 1  # no second lock between consumption and execve
                 # 2nd formal launch MUST select accepted (0 additional candidate launches).
                 with pytest.raises(ExecStop):
                     boot.main(
@@ -1075,13 +1082,13 @@ def test_prod_fix02_valid_socket_activation_consumes_once_and_launches_candidate
     ],
 )
 def test_prod_fix03_a2_dual_fault_arm_local_updater_trial_authority_verification(
-    offer, enrolled_host, mutation, expected_err,
+    offer, enrolled_host, mutation, expected_err, monkeypatch,
 ):
-    """PROD-FIX-03 (Review #3): Natural ['dir','file'] A2 dual fault via arm_local_updater_trial + authority re-verify."""
+    """PROD-FIX-03 (Review #3): A2 second fault armed but unreachable via arm_local_updater_trial + authority re-verify."""
     host, releases, _ = enrolled_host
     store = offer.state
-    act_path = store / boot.ACTIVATION_RECORD
-    grant_path = store / boot.TRIAL_AUTHORIZATION_RECORD
+    act_path = store / trial_startup_contract.ACTIVATION_RECORD
+    grant_path = store / trial_startup_contract.TRIAL_AUTHORIZATION_RECORD
     real_sync = os.fsync
     faults: list[str] = []
     restarts: list[str] = []
@@ -1099,8 +1106,8 @@ def test_prod_fix03_a2_dual_fault_arm_local_updater_trial_authority_verification
 
     with (
         patch.object(os, "fsync", once_each),
-        patch.object(boot.HostRuntime, "restart_ipc", side_effect=lambda self: restarts.append("restart")),
-        pytest.raises(UpdaterV2Error, match="updater_persist_uncertain_dir_fsync_and_revoke_failed"),
+        patch.object(trial_systemd.HostRuntime, "restart_ipc", side_effect=lambda self: restarts.append("restart")),
+        pytest.raises(UpdaterV2Error, match="updater_persist_failed_dir_fsync"),
     ):
         update.arm_local_updater_trial(
             offer.package,
@@ -1111,12 +1118,11 @@ def test_prod_fix03_a2_dual_fault_arm_local_updater_trial_authority_verification
             query_runner=_review_query("normal"),
         )
 
-    assert faults == ["dir", "file"]
+    assert faults == ["dir"]
     assert restarts == []
     assert json.loads(act_path.read_bytes())["trial"]["remaining_attempts"] == 1
     assert grant_path.is_file()
 
-    consume_kwargs: dict = {"ipc": True}
     if mutation == "manifest_tampered":
         doc = json.loads(grant_path.read_bytes())
         doc["manifest_sha256"] = "0" * 64
@@ -1128,7 +1134,7 @@ def test_prod_fix03_a2_dual_fault_arm_local_updater_trial_authority_verification
         grant_path.write_text(json.dumps(doc), encoding="utf-8")
         grant_path.chmod(0o600)
     elif mutation == "expired":
-        consume_kwargs["now_wall"] = 2147483648.0
+        monkeypatch.setattr(time, "time", lambda: 2147483648.0)
     elif mutation == "missing":
         grant_path.unlink()
     elif mutation == "revoked_consumed":
@@ -1138,15 +1144,13 @@ def test_prod_fix03_a2_dual_fault_arm_local_updater_trial_authority_verification
         act_path.chmod(0o600)
 
     if expected_err is None:
-        first = boot.select_updater_with_context(store, releases, **consume_kwargs)
-        assert first["role"] == "candidate"
-        assert first["slot"].version == "0.2.0"
-        second = boot.select_updater_with_context(store, releases, ipc=True)
-        assert second["role"] == "accepted"
-        assert second["slot"].version == "0.1.0"
+        for _ in range(2):
+            with pytest.raises(trial_startup_contract.BootstrapError, match="updater_trial_handoff_missing"):
+                boot.select_updater_with_context(store, releases, ipc=True)
+        assert json.loads(act_path.read_bytes())["trial"]["remaining_attempts"] == 1
     else:
-        with pytest.raises(boot.BootstrapError, match=expected_err):
-            boot.select_updater_with_context(store, releases, **consume_kwargs)
+        with pytest.raises(trial_startup_contract.BootstrapError, match=expected_err):
+            boot.select_updater_with_context(store, releases, ipc=True)
         if mutation != "revoked_consumed":
             assert json.loads(act_path.read_bytes())["trial"]["remaining_attempts"] == 1
 
@@ -1154,12 +1158,12 @@ def test_prod_fix03_a2_dual_fault_arm_local_updater_trial_authority_verification
 def test_prod_fix04_expiry_during_watermark_rejected_at_issue(tmp_path):
     """PROD-FIX-04 (Review #4a): Monotonic & wall deadline anchored before watermark; expiry during watermark rejects."""
     sb = _init_sandbox(tmp_path)
-    wall = [1000]
+    wall = [1800000000]
     orig_watermark = boot._raise_watermark
 
     def slow_watermark(*args, **kwargs):
         result = orig_watermark(*args, **kwargs)
-        wall[0] += 3
+        wall[0] += 301
         return result
 
     with (
@@ -1167,9 +1171,11 @@ def test_prod_fix04_expiry_during_watermark_rejected_at_issue(tmp_path):
         patch.object(boot.time, "monotonic", side_effect=lambda: wall[0] - 800),
         patch.object(boot, "_raise_watermark", slow_watermark),
     ):
-        with pytest.raises(boot.BootstrapError, match="updater_trial_authorization_expired"):
-            _issue_review_ticket(sb, expires_at_unix=1002)
+        with pytest.raises(trial_startup_contract.BootstrapError, match="updater_trial_authorization_expired"):
+            _issue_review_ticket(sb, expires_at_unix=wall[0] + 300)
 
+    assert wall[0] == 1800000301
+    assert json.loads((sb.state_root / trial_startup_contract.INSTALLED_RECORD).read_bytes())["highest_accepted_version"] == "1.1.0"
     assert boot.readonly_inspect_state(sb.state_root)["trial"] is None
 
 
@@ -1177,13 +1183,13 @@ def test_prod_fix04_consume_expiry_before_and_after_persist_never_launches_or_re
     """PROD-FIX-04 (Review #4b): Expiry during pre-write checks OR post-persist pre-execve forbids candidate & never restores."""
     # Case A: Expiry during _verified_pyz BEFORE 1->0 write -> revokes & returns accepted.
     sb_a = _init_sandbox(tmp_path / "case_a")
-    _issue_review_ticket(sb_a, now_monotonic=100, ttl_seconds=2)
+    _issue_review_ticket(sb_a, now_monotonic=100)
     ticks_a = [101]
     orig_pyz = boot._verified_pyz
 
     def delayed_pyz(*args, **kwargs):
         res = orig_pyz(*args, **kwargs)
-        ticks_a[0] = 103
+        ticks_a[0] = 401
         return res
 
     with (
@@ -1197,18 +1203,18 @@ def test_prod_fix04_consume_expiry_before_and_after_persist_never_launches_or_re
 
     # Case B: Expiry DURING/AFTER durable 1->0 write -> returns accepted, NEVER launches candidate, NEVER restores 1!
     sb_b = _init_sandbox(tmp_path / "case_b")
-    _issue_review_ticket(sb_b, now_monotonic=200, ttl_seconds=2)
+    _issue_review_ticket(sb_b, now_monotonic=200)
     ticks_b = [201]
-    orig_write = boot._write_record_staged
+    orig_write = trial_startup_contract._write_record_staged
 
-    def delayed_write(root, directory, name, doc):
-        orig_write(root, directory, name, doc)
-        if name == boot.ACTIVATION_RECORD and doc.get("trial", {}).get("remaining_attempts") == 0:
-            ticks_b[0] = 205
+    def delayed_write(root, directory, name, doc, *, pre_replace_check=None):
+        orig_write(root, directory, name, doc, pre_replace_check=pre_replace_check)
+        if name == trial_startup_contract.ACTIVATION_RECORD and doc.get("trial", {}).get("remaining_attempts") == 0:
+            ticks_b[0] = 505
 
     with (
         patch.object(boot.time, "monotonic", side_effect=lambda: ticks_b[0]),
-        patch.object(boot, "_write_record_staged", side_effect=delayed_write),
+        patch.object(trial_startup_contract, "_write_record_staged", side_effect=delayed_write),
     ):
         dec_b = boot.select_updater_with_context(sb_b.state_root, sb_b.releases, ipc=True)
 
@@ -1217,13 +1223,13 @@ def test_prod_fix04_consume_expiry_before_and_after_persist_never_launches_or_re
 
     # Case C: Expiry right between select_updater_with_context returning candidate and os.execve in main()!
     sb_c = _init_sandbox(tmp_path / "case_c")
-    _issue_review_ticket(sb_c, now_monotonic=300, ttl_seconds=2)
+    _issue_review_ticket(sb_c, now_monotonic=300)
     ticks_c = [301]
     orig_select = boot.select_updater_with_context
 
     def select_then_expire(*args, **kwargs):
         res = orig_select(*args, **kwargs)
-        ticks_c[0] = 305
+        ticks_c[0] = 605
         return res
 
     with (
@@ -1244,7 +1250,7 @@ def test_prod_fix05_missing_maintenance_dir_fails_closed_without_mkdir(tmp_path)
     sb = _init_sandbox(tmp_path)
     sb.maint_dir.rmdir()
     trace: list[str] = []
-    with pytest.raises(boot.BootstrapError, match="updater_registered_maintenance_missing"):
+    with pytest.raises(trial_startup_contract.BootstrapError, match="updater_registered_maintenance_missing"):
         _issue_review_ticket(sb, lock_trace=trace)
     assert not sb.maint_dir.exists()
     assert boot.readonly_inspect_state(sb.state_root)["trial"] is None
@@ -1260,7 +1266,7 @@ def test_prod_fix06_preflight_openssl_outside_state_lock_and_concurrent_recovery
     orig_verify = update.verify_signed_bytes
 
     def slow_verify(*args, **kwargs):
-        observed_lock_held.append(boot.is_state_dir_lock_held())
+        observed_lock_held.append(trial_startup_contract.is_state_dir_lock_held())
         verify_started.set()
         allow_verify_finish.wait(timeout=5.0)
         return orig_verify(*args, **kwargs)
@@ -1300,7 +1306,7 @@ def test_prod_fix06_preflight_openssl_outside_state_lock_and_concurrent_recovery
     assert observed_lock_held == [False]
     assert recovery_acquired_during_verify.is_set()
     assert armed["status"] == "TRIAL_ARMED"
-    assert (offer.state / boot.TRIAL_AUTHORIZATION_RECORD).is_file()
+    assert (offer.state / trial_startup_contract.TRIAL_AUTHORIZATION_RECORD).is_file()
 
 
 # ---------------------------------------------------------------------------
@@ -1314,19 +1320,24 @@ def test_r2_01_systemctl_timeouts_revoke_and_delegate_recovery(tmp_path, timeout
     _issue_review_ticket(sb)
     delegated: list[str] = []
 
+    injected = []
+
     def timeout_runner(cmd: list[str], secs: float) -> subprocess.CompletedProcess[str]:
         if timeout_stage == "start_socket" and cmd[1:3] == ["start", boot.IPC_SOCKET_UNIT]:
+            injected.append(timeout_stage)
             raise subprocess.TimeoutExpired(cmd, secs)
         if timeout_stage == "restart_ipc" and cmd[1:3] == ["restart", boot.IPC_SERVICE]:
+            injected.append(timeout_stage)
             raise subprocess.TimeoutExpired(cmd, secs)
         if timeout_stage == "show_mainpid" and cmd[1:4] == ["show", "-p", "MainPID"]:
+            injected.append(timeout_stage)
             raise subprocess.TimeoutExpired(cmd, secs)
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
-    runtime = boot.HostRuntime(query_runner=timeout_runner, verify_ipc_timeout_s=0.1)
+    runtime = trial_systemd.HostRuntime(query_runner=timeout_runner, verify_ipc_timeout_s=0.1)
 
     def fake_delegate() -> None:
-        assert not boot.is_state_dir_lock_held()
+        assert not trial_startup_contract.is_state_dir_lock_held()
         snap = boot.readonly_inspect_state(sb.state_root)
         # Step 1 MUST have revoked ticket in-place before delegating to independent recovery.service!
         assert snap["trial"] is not None
@@ -1338,8 +1349,9 @@ def test_r2_01_systemctl_timeouts_revoke_and_delegate_recovery(tmp_path, timeout
         patch.object(runtime, "verify_slot", return_value={}),
         patch.object(runtime, "trigger_recovery_unit", side_effect=fake_delegate),
     ):
-        res = boot.activate_trial(sb.state_root, sb.releases, runtime, expected_unit=boot.ACTIVATE_SERVICE)
+        res = trial_controller.activate_trial(sb.state_root, sb.releases, runtime, expected_unit=boot.ACTIVATE_SERVICE)
 
+    assert timeout_stage in injected
     assert delegated == [boot.RECOVERY_SERVICE]
     assert res["delegated_recovery"] is True
     assert boot.readonly_inspect_state(sb.state_root)["trial"]["remaining_attempts"] == 0
@@ -1351,15 +1363,15 @@ def test_r2_01_systemctl_timeouts_revoke_and_delegate_recovery(tmp_path, timeout
     def always_timeout(cmd: list[str], secs: float) -> subprocess.CompletedProcess[str]:
         raise subprocess.TimeoutExpired(cmd, secs)
 
-    with pytest.raises(boot.BootstrapError, match="updater_runtime_command_timeout"):
-        boot.HostRuntime(query_runner=always_timeout).trigger_recovery_unit()
+    with pytest.raises(trial_startup_contract.BootstrapError, match="updater_runtime_command_timeout"):
+        trial_systemd.HostRuntime(query_runner=always_timeout).trigger_recovery_unit()
     with patch.object(os, "geteuid", return_value=0), pytest.raises(
-        boot.BootstrapError, match="updater_runtime_command_timeout",
+        trial_startup_contract.BootstrapError, match="updater_runtime_command_timeout",
     ):
-        boot.delegate_controlled_unit(boot.ACTIVATE_SERVICE, query_runner=always_timeout)
+        trial_controller.delegate_controlled_unit(boot.ACTIVATE_SERVICE, query_runner=always_timeout)
     # Preserve existing query_systemd_switch_state timeout error code!
-    with pytest.raises(boot.BootstrapError, match="updater_systemd_query_timeout"):
-        boot.query_systemd_switch_state(query_runner=always_timeout)
+    with pytest.raises(trial_startup_contract.BootstrapError, match="updater_systemd_query_timeout"):
+        trial_self_update.query_systemd_switch_state(query_runner=always_timeout)
 
 
 @pytest.mark.parametrize("late_kind", ["pending_job", "transitional_state", "query_timeout"])
@@ -1386,13 +1398,13 @@ def test_r2_01_late_systemd_job_prevents_recovery_from_skipping_restart(tmp_path
             )
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
-    class RecoveryRuntime(boot.HostRuntime):
+    class RecoveryRuntime(trial_systemd.HostRuntime):
         def is_ipc_already_healthy(self, path: Path):
             events.append("is_ipc_already_healthy_called")
             return path  # Would have wrongly skipped restart if late-job check were absent!
 
         def restart_ipc(self) -> None:
-            assert not boot.is_state_dir_lock_held()
+            assert not trial_startup_contract.is_state_dir_lock_held()
             events.append("controlled_restart_ipc")
 
         def verify_slot(self, path: Path) -> dict:
@@ -1406,12 +1418,12 @@ def test_r2_01_late_systemd_job_prevents_recovery_from_skipping_restart(tmp_path
 
     runtime = RecoveryRuntime(query_runner=query_runner)
     with patch.object(boot, "_current_process_cgroup", return_value=f"0::/{boot.RECOVERY_SERVICE}"):
-        out = boot.resume_recovery(
+        out = trial_controller.resume_recovery(
             sb.state_root, sb.releases, runtime, force=True, expected_unit=boot.RECOVERY_SERVICE,
         )
 
-    assert out["phase"] == "ROLLED_BACK"
-    assert out["logical_state"] == boot.STATE_NORMAL
+    assert out["outcome"] == "ROLLED_BACK"
+    assert out["logical_state"] == trial_startup_contract.STATE_NORMAL
     assert events == ["controlled_restart_ipc"]
     assert boot.readonly_inspect_state(sb.state_root)["trial"] is None
 
@@ -1472,16 +1484,16 @@ def test_r2_02_unlinked_or_rebound_listening_socket_rejected_without_consuming(t
 def test_r2_03_prepared_authorization_never_auto_rebuilt_and_rejects_auto_generated(offer, enrolled_host):
     """R2-03: Formal arm_local_updater_trial/arm_prepared_trial never auto-rebuild missing grants or accept auto_generated."""
     host, releases, _ = enrolled_host
-    grant = offer.state / boot.TRIAL_AUTHORIZATION_RECORD
-    orig_ensure = boot._ensure_trial_authorization_binding_locked
+    grant = offer.state / trial_startup_contract.TRIAL_AUTHORIZATION_RECORD
+    original_issue = trial_self_update._issue_trial_locked
 
     def disappear_under_lock(*args, **kwargs):
-        assert boot.is_state_dir_lock_held()
+        assert trial_startup_contract.is_state_dir_lock_held()
         grant.unlink()
-        return orig_ensure(*args, **kwargs)
+        return original_issue(*args, **kwargs)
 
     with (
-        patch.object(boot, "_ensure_trial_authorization_binding_locked", disappear_under_lock),
+        patch.object(trial_self_update, "_issue_trial_locked", disappear_under_lock),
         pytest.raises(UpdaterV2Error, match="updater_trial_authorization_missing"),
     ):
         update.arm_local_updater_trial(
@@ -1495,12 +1507,12 @@ def test_r2_03_prepared_authorization_never_auto_rebuilt_and_rejects_auto_genera
 
     assert not grant.exists()
     assert boot.readonly_inspect_state(offer.state)["trial"] is None
-    assert json.loads((offer.state / boot.INSTALLED_RECORD).read_bytes())["highest_accepted_version"] == "0.1.0"
+    assert json.loads((offer.state / trial_startup_contract.INSTALLED_RECORD).read_bytes())["highest_accepted_version"] == "0.1.0"
 
     # Also verify formal arm_prepared_trial rejects an auto_generated=True file without deleting it!
     manifest_sha = hashlib.sha256((offer.package / update.RELEASE_MANIFEST).read_bytes()).hexdigest()
     auto_doc = {
-        "schema": boot.TRIAL_AUTHORIZATION_SCHEMA,
+        "schema": trial_startup_contract.TRIAL_AUTHORIZATION_SCHEMA,
         "manifest_sha256": manifest_sha,
         "predecessor_pyz_sha256": offer.installed_record["updater_pyz_sha256"],
         "expires_at_unix": int(time.time()) + 3600,
@@ -1508,16 +1520,16 @@ def test_r2_03_prepared_authorization_never_auto_rebuilt_and_rejects_auto_genera
     }
     _write_json(grant, auto_doc)
     auto_sha = hashlib.sha256(grant.read_bytes()).hexdigest()
-    accepted = boot.Slot("0.1.0", offer.installed_record["updater_pyz_sha256"])
+    accepted = trial_startup_contract.Slot("0.1.0", offer.installed_record["updater_pyz_sha256"])
     cand_dir = releases / "0.2.0"
     cand_dir.mkdir(parents=True, exist_ok=True)
     cand_path = cand_dir / "ha-recovery.pyz"
     cand_path.write_bytes(offer.members["ha-recovery.pyz"])
     cand_path.chmod(0o644)
-    target = boot.Slot("0.2.0", offer.document["updater_pyz_sha256"])
+    target = trial_startup_contract.Slot("0.2.0", offer.document["updater_pyz_sha256"])
 
-    with pytest.raises(boot.BootstrapError, match="updater_trial_authorization_invalid"):
-        boot.arm_prepared_trial(
+    with pytest.raises(trial_startup_contract.BootstrapError, match="updater_trial_authorization_invalid"):
+        trial_self_update.arm_prepared_trial(
             offer.state,
             releases,
             accepted,
@@ -1527,82 +1539,93 @@ def test_r2_03_prepared_authorization_never_auto_rebuilt_and_rejects_auto_genera
             expires_at_unix=int(time.time()) + 3600,
         )
     assert grant.is_file()
-    assert json.loads((offer.state / boot.INSTALLED_RECORD).read_bytes())["highest_accepted_version"] == "0.1.0"
+    assert hashlib.sha256(grant.read_bytes()).hexdigest() == auto_sha
+    assert json.loads((offer.state / trial_startup_contract.INSTALLED_RECORD).read_bytes())["highest_accepted_version"] == "0.1.0"
 
 
 def test_r2_03_programmatic_orphan_cleanup_on_abort_sigkill_and_external_preservation(tmp_path):
-    """R2-03: Programmatic issuance cleans up unreferenced auto-grants on abort/SIGKILL, never deletes external grants."""
-    # Case 1: Ordinary exception after watermark raise & before ACTIVATION_RECORD replace -> cleans up grant, keeps watermark!
+    """Neither aborted publication nor a stale orphan lets the updater replace an external grant."""
+    # Ordinary exception after watermark raise, before ticket publication.
     sb1 = _init_sandbox(tmp_path / "abort")
-    orig_write = boot._write_record_staged
+    orig_write = trial_startup_contract._write_record_staged
+    external = sb1.state_root / trial_startup_contract.TRIAL_AUTHORIZATION_RECORD
+    auth_sha = _stage_grant(sb1, _sha("m110"))
+    identity = external.stat()
 
-    def abort_before_ticket(root, directory, name, doc):
-        if name == boot.ACTIVATION_RECORD:
+    def abort_before_ticket(root, directory, name, doc, *, pre_replace_check=None):
+        if name == trial_startup_contract.ACTIVATION_RECORD:
             raise InterruptedError("simulated abort before publishing ticket")
-        orig_write(root, directory, name, doc)
+        orig_write(root, directory, name, doc, pre_replace_check=pre_replace_check)
 
-    with patch.object(boot, "_write_record_staged", abort_before_ticket), pytest.raises(InterruptedError):
-        boot.issue_trial(
+    with patch.object(trial_startup_contract, "_write_record_staged", abort_before_ticket), pytest.raises(InterruptedError):
+        trial_self_update.issue_trial(
             sb1.state_root, sb1.releases, host_root=sb1.host_root,
             transaction_id="tx-r203-110", candidate_version="1.1.0",
             candidate_expected_sha256=sb1.slots["1.1.0"][1],
-            manifest_sha256=_sha("m110"), authorization_sha256=_sha("a110"),
+            manifest_sha256=_sha("m110"), authorization_sha256=auth_sha,
         )
     assert boot.readonly_inspect_state(sb1.state_root)["trial"] is None
-    assert not (sb1.state_root / boot.TRIAL_AUTHORIZATION_RECORD).exists()
-    assert json.loads((sb1.state_root / boot.INSTALLED_RECORD).read_bytes())["highest_accepted_version"] == "1.1.0"
+    assert os.path.samestat(identity, external.stat())
+    assert external.stat().st_mtime_ns == identity.st_mtime_ns
+    assert hashlib.sha256(external.read_bytes()).hexdigest() == auth_sha
+    assert json.loads((sb1.state_root / trial_startup_contract.INSTALLED_RECORD).read_bytes())["highest_accepted_version"] == "1.1.0"
 
-    # Retrying with 1.2.0 succeeds cleanly!
-    issued = boot.issue_trial(
+    # After an external issuer provisions a new grant, retrying with 1.2.0 succeeds cleanly!
+    issued = trial_self_update.issue_trial(
         sb1.state_root, sb1.releases, host_root=sb1.host_root,
         transaction_id="tx-r203-120", candidate_version="1.2.0",
         candidate_expected_sha256=sb1.slots["1.2.0"][1],
-        manifest_sha256=_sha("m120"), authorization_sha256=_sha("a120"),
+        manifest_sha256=_sha("m120"), authorization_sha256=_stage_grant(sb1, _sha("m120")),
     )
     assert issued["trial"]["remaining_attempts"] == 1
     assert boot.select_updater_with_context(sb1.state_root, sb1.releases, ipc=True)["role"] == "candidate"
 
-    # Case 2: Simulated SIGKILL leaving orphan auto_generated=True file on disk with trial=None -> safely replaced on retry!
+    # Case 2: Simulated SIGKILL leaving orphan auto_generated=True file on disk with trial=None -> refuse without replacement.
     sb2 = _init_sandbox(tmp_path / "sigkill")
-    orphan_grant = sb2.state_root / boot.TRIAL_AUTHORIZATION_RECORD
+    orphan_grant = sb2.state_root / trial_startup_contract.TRIAL_AUTHORIZATION_RECORD
     _write_json(orphan_grant, {
-        "schema": boot.TRIAL_AUTHORIZATION_SCHEMA,
+        "schema": trial_startup_contract.TRIAL_AUTHORIZATION_SCHEMA,
         "manifest_sha256": _sha("m-old-sigkill"),
         "predecessor_pyz_sha256": sb2.slots["1.0.0"][1],
         "expires_at_unix": int(time.time()) + 3600,
         "auto_generated": True,
     })
-    _write_json(sb2.state_root / boot.INSTALLED_RECORD, {
-        "schema": boot.INSTALLED_SCHEMA,
+    _write_json(sb2.state_root / trial_startup_contract.INSTALLED_RECORD, {
+        "schema": trial_startup_contract.INSTALLED_SCHEMA,
         "updater_version": "1.0.0",
         "updater_pyz_sha256": sb2.slots["1.0.0"][1],
         "highest_accepted_version": "1.1.0",
     })
-    retried = boot.issue_trial(
-        sb2.state_root, sb2.releases, host_root=sb2.host_root,
-        transaction_id="tx-r203-sigkill-120", candidate_version="1.2.0",
-        candidate_expected_sha256=sb2.slots["1.2.0"][1],
-        manifest_sha256=_sha("m120-sk"), authorization_sha256=_sha("a120-sk"),
-    )
-    assert retried["trial"]["remaining_attempts"] == 1
-    assert json.loads((sb2.state_root / boot.INSTALLED_RECORD).read_bytes())["highest_accepted_version"] == "1.2.0"
+    orphan_bytes = orphan_grant.read_bytes()
+    identity = orphan_grant.stat()
+    with pytest.raises(trial_startup_contract.BootstrapError, match="updater_trial_authorization_invalid"):
+        trial_self_update.issue_trial(
+            sb2.state_root, sb2.releases, host_root=sb2.host_root,
+            transaction_id="tx-r203-sigkill-120", candidate_version="1.2.0",
+            candidate_expected_sha256=sb2.slots["1.2.0"][1],
+            manifest_sha256=_sha("m120-sk"), authorization_sha256=hashlib.sha256(orphan_bytes).hexdigest(),
+        )
+    assert os.path.samestat(identity, orphan_grant.stat())
+    assert orphan_grant.read_bytes() == orphan_bytes
+    assert boot.readonly_inspect_state(sb2.state_root)["trial"] is None
+    assert json.loads((sb2.state_root / trial_startup_contract.INSTALLED_RECORD).read_bytes())["highest_accepted_version"] == "1.1.0"
 
     # Case 3: Unmarked external 4-field pre-staged file that mismatches -> MUST reject and NEVER delete!
     sb3 = _init_sandbox(tmp_path / "external")
-    ext_grant = sb3.state_root / boot.TRIAL_AUTHORIZATION_RECORD
+    ext_grant = sb3.state_root / trial_startup_contract.TRIAL_AUTHORIZATION_RECORD
     _write_json(ext_grant, {
-        "schema": boot.TRIAL_AUTHORIZATION_SCHEMA,
+        "schema": trial_startup_contract.TRIAL_AUTHORIZATION_SCHEMA,
         "manifest_sha256": _sha("m-external-other"),
         "predecessor_pyz_sha256": sb3.slots["1.0.0"][1],
         "expires_at_unix": int(time.time()) + 3600,
     })
     ext_bytes = ext_grant.read_bytes()
-    with pytest.raises(boot.BootstrapError, match="updater_trial_authorization_mismatch"):
-        boot.issue_trial(
+    with pytest.raises(trial_startup_contract.BootstrapError, match="updater_trial_authorization_mismatch"):
+        trial_self_update.issue_trial(
             sb3.state_root, sb3.releases, host_root=sb3.host_root,
             transaction_id="tx-r203-ext", candidate_version="1.1.0",
             candidate_expected_sha256=sb3.slots["1.1.0"][1],
-            manifest_sha256=_sha("m-different"), authorization_sha256=_sha("a-different"),
+            manifest_sha256=_sha("m-different"), authorization_sha256=hashlib.sha256(ext_bytes).hexdigest(),
         )
     assert ext_grant.read_bytes() == ext_bytes
 
@@ -1610,13 +1633,13 @@ def test_r2_03_programmatic_orphan_cleanup_on_abort_sigkill_and_external_preserv
 def test_r2_04_final_clock_adjacent_to_execve_blocks_expiry_during_env_copy(tmp_path, capsys):
     """R2-04: Clock expiring during os.environ.copy() is caught immediately before os.execve(); attempts stay 0."""
     sb = _init_sandbox(tmp_path)
-    _issue_review_ticket(sb, now_monotonic=100, ttl_seconds=2)
-    tick = [101.99]
+    _issue_review_ticket(sb, now_monotonic=100)
+    tick = [399.99]
     orig_copy = os.environ.copy
 
     def slow_copy():
         env = orig_copy()
-        tick[0] = 102.01
+        tick[0] = 400.01
         return env
 
     with (
@@ -1637,15 +1660,14 @@ def test_r2_04_final_clock_adjacent_to_execve_blocks_expiry_during_env_copy(tmp_
 def test_r2_04_candidate_ipc_expired_at_entry_never_emits_ready_or_watchdog(tmp_path, monkeypatch, wd_enabled):
     """R2-04: Candidate IPC already expired at entry exits 75 BEFORE READY=1, WATCHDOG=1, or any dispatch."""
     sb = _init_sandbox(tmp_path)
-    boot.issue_trial(
+    trial_self_update.issue_trial(
         sb.state_root,
         sb.releases,
         transaction_id="tx-r204-entry",
         candidate_version="1.1.0",
         candidate_expected_sha256=sb.slots["1.1.0"][1],
         manifest_sha256=_sha("m-r204-entry"),
-        authorization_sha256=_sha("a-r204-entry"),
-        ttl_seconds=60,
+        authorization_sha256=_stage_grant(sb, _sha("m-r204-entry")),
         host_root=sb.host_root,
     )
     boot.select_updater_with_context(sb.state_root, sb.releases, ipc=True)
@@ -1702,17 +1724,16 @@ def test_r2_04_candidate_ipc_expired_at_entry_never_emits_ready_or_watchdog(tmp_
 
 
 def test_p1_r2_01_normal_commit_before_deadline_succeeds_without_rehash(tmp_path):
-    """P1-R2-01 Case 1: Normal commit before deadline succeeds, cleans grant, 0 delegations, no .pyz re-hash inside pre_replace_check."""
+    """P1-R2-01 Case 1: Normal commit before deadline succeeds, preserves grant, 0 delegations, no .pyz re-hash inside pre_replace_check."""
     sb = _init_sandbox(tmp_path)
-    issued = boot.issue_trial(
+    issued = trial_self_update.issue_trial(
         sb.state_root,
         sb.releases,
         transaction_id="tx-p1r201-normal",
         candidate_version="1.1.0",
         candidate_expected_sha256=sb.slots["1.1.0"][1],
         manifest_sha256=_sha("m-p1r201-normal"),
-        authorization_sha256=_sha("a-p1r201-normal"),
-        ttl_seconds=10,
+        authorization_sha256=_stage_grant(sb, _sha("m-p1r201-normal")),
         host_root=sb.host_root,
     )
     deadline = issued["trial"]["deadline_monotonic"]
@@ -1720,13 +1741,14 @@ def test_p1_r2_01_normal_commit_before_deadline_succeeds_without_rehash(tmp_path
     replace_offsets: list[float] = []
     rehash_during_staged: list[int] = []
     in_terminal_staged = [False]
-    orig_write_staged = boot._write_record_staged
+    orig_write_staged = trial_startup_contract._write_record_staged
     orig_verified_pyz = boot._verified_pyz
     orig_replace = os.replace
 
     def wrapped_write_staged(root, directory, name, record, *, pre_replace_check=None):
-        is_terminal = name == boot.ACTIVATION_RECORD and record.get("trial") is None
+        is_terminal = name == trial_startup_contract.ACTIVATION_RECORD and record.get("trial") is None
         if is_terminal:
+            assert callable(pre_replace_check)
             in_terminal_staged[0] = True
         try:
             return orig_write_staged(root, directory, name, record, pre_replace_check=pre_replace_check)
@@ -1740,13 +1762,13 @@ def test_p1_r2_01_normal_commit_before_deadline_succeeds_without_rehash(tmp_path
         return orig_verified_pyz(releases, slot)
 
     def observe_replace(src, dst, **kwargs):
-        if dst == boot.ACTIVATION_RECORD:
+        if dst == trial_startup_contract.ACTIVATION_RECORD:
             data = json.loads((sb.state_root / src).read_bytes())
             if data.get("trial") is None:
                 replace_offsets.append(time.monotonic() - deadline)
         return orig_replace(src, dst, **kwargs)
 
-    class Runtime(boot.HostRuntime):
+    class Runtime(trial_systemd.HostRuntime):
         def verify_slot(self, path):
             return {}
 
@@ -1764,17 +1786,17 @@ def test_p1_r2_01_normal_commit_before_deadline_succeeds_without_rehash(tmp_path
 
     with (
         patch.object(boot, "_current_process_cgroup", return_value=f"0::/{boot.ACTIVATE_SERVICE}"),
-        patch.object(boot, "_write_record_staged", side_effect=wrapped_write_staged),
+        patch.object(trial_startup_contract, "_write_record_staged", side_effect=wrapped_write_staged),
         patch.object(boot, "_verified_pyz", side_effect=wrapped_verified_pyz),
         patch.object(os, "replace", side_effect=observe_replace),
     ):
-        outcome = boot.activate_trial(sb.state_root, sb.releases, Runtime())
+        outcome = trial_controller.activate_trial(sb.state_root, sb.releases, Runtime())
 
     snap = boot.readonly_inspect_state(sb.state_root)
-    assert outcome["phase"] == "COMMITTED"
+    assert outcome["outcome"] == "COMMITTED"
     assert snap["accepted"]["version"] == "1.1.0"
     assert snap["trial"] is None
-    assert not (sb.state_root / boot.TRIAL_AUTHORIZATION_RECORD).exists()
+    _assert_grant_preserved(sb)
     assert delegations == []
     assert len(replace_offsets) == 1 and replace_offsets[0] < 0
     assert rehash_during_staged == []
@@ -1783,15 +1805,16 @@ def test_p1_r2_01_normal_commit_before_deadline_succeeds_without_rehash(tmp_path
 def test_p1_r2_01_terminal_fsync_crossing_deadline_blocks_replace_and_rolls_back(tmp_path):
     """P1-R2-01 Case 2: Crossing deadline during terminal ACTIVATION_RECORD temp fsync aborts replace, cleans temp, preserves watermark, and recovers to 1.0.0."""
     sb = _init_sandbox(tmp_path)
-    issued = boot.issue_trial(
+    issued = trial_self_update.issue_trial(
         sb.state_root,
         sb.releases,
         transaction_id="tx-p1r201-stall",
         candidate_version="1.1.0",
         candidate_expected_sha256=sb.slots["1.1.0"][1],
         manifest_sha256=_sha("m-p1r201-stall"),
-        authorization_sha256=_sha("a-p1r201-stall"),
-        ttl_seconds=2,
+        authorization_sha256=_stage_grant(sb, _sha("m-p1r201-stall")),
+        # Simulate elapsed trial time at entry without shortening the admission window.
+        now_monotonic=int(time.monotonic()) - trial_self_update.DEFAULT_TRIAL_TTL_SECONDS + 3,
         host_root=sb.host_root,
     )
     deadline = issued["trial"]["deadline_monotonic"]
@@ -1806,18 +1829,18 @@ def test_p1_r2_01_terminal_fsync_crossing_deadline_blocks_replace_and_rolls_back
             return
         doc = json.loads(Path(f"/proc/self/fd/{fd}").read_bytes())
         if "trial" in doc and doc["trial"] is None and doc["accepted"]["version"] == "1.1.0":
-            assert boot.is_state_dir_lock_held()
+            assert trial_startup_contract.is_state_dir_lock_held()
             assert time.monotonic() < deadline
             time.sleep(max(0.0, deadline - time.monotonic()) + 0.15)
 
     def observe_replace(src, dst, **kwargs):
-        if dst == boot.ACTIVATION_RECORD:
+        if dst == trial_startup_contract.ACTIVATION_RECORD:
             data = json.loads((sb.state_root / src).read_bytes())
             if data.get("trial") is None and data["accepted"]["version"] == "1.1.0":
                 terminal_replaces.append(time.monotonic() - deadline)
         return orig_replace(src, dst, **kwargs)
 
-    class RecoveryRuntime(boot.HostRuntime):
+    class RecoveryRuntime(trial_systemd.HostRuntime):
         def verify_slot(self, path):
             return {}
 
@@ -1833,7 +1856,7 @@ def test_p1_r2_01_terminal_fsync_crossing_deadline_blocks_replace_and_rolls_back
         def require_same_process(self, path, identity):
             assert path == identity
 
-    class ActivateRuntime(boot.HostRuntime):
+    class ActivateRuntime(trial_systemd.HostRuntime):
         def verify_slot(self, path):
             return {}
 
@@ -1847,7 +1870,7 @@ def test_p1_r2_01_terminal_fsync_crossing_deadline_blocks_replace_and_rolls_back
             assert path == identity
 
         def trigger_recovery_unit(self):
-            assert not boot.is_state_dir_lock_held()
+            assert not trial_startup_contract.is_state_dir_lock_held()
             delegations.append("recovery")
             # Before recovery completes, remaining_attempts MUST stay 0 (never restored to 1)
             # and no unpublished temp file may remain on disk.
@@ -1856,19 +1879,19 @@ def test_p1_r2_01_terminal_fsync_crossing_deadline_blocks_replace_and_rolls_back
             assert mid["trial"]["remaining_attempts"] == 0
             assert not list(sb.state_root.glob(".updater-activation-*"))
             with patch.object(boot, "_current_process_cgroup", return_value=f"0::/{boot.RECOVERY_SERVICE}"):
-                rec = boot.resume_recovery(sb.state_root, sb.releases, RecoveryRuntime())
-                assert rec["phase"] == "ROLLED_BACK"
+                rec = trial_controller.resume_recovery(sb.state_root, sb.releases, RecoveryRuntime())
+                assert rec["outcome"] == "ROLLED_BACK"
 
     with (
         patch.object(boot, "_current_process_cgroup", return_value=f"0::/{boot.ACTIVATE_SERVICE}"),
         patch.object(os, "fsync", side_effect=stalled_fsync),
         patch.object(os, "replace", side_effect=observe_replace),
     ):
-        outcome = boot.activate_trial(sb.state_root, sb.releases, ActivateRuntime())
+        outcome = trial_controller.activate_trial(sb.state_root, sb.releases, ActivateRuntime())
 
     snap = boot.readonly_inspect_state(sb.state_root)
-    installed = json.loads((sb.state_root / boot.INSTALLED_RECORD).read_text(encoding="utf-8"))
-    assert outcome["phase"] == "ROLLED_BACK"
+    installed = json.loads((sb.state_root / trial_startup_contract.INSTALLED_RECORD).read_text(encoding="utf-8"))
+    assert outcome["outcome"] == "ROLLED_BACK" and outcome["reason"] == "updater_trial_expired"
     assert terminal_replaces == []
     assert delegations == ["recovery"]
     assert snap["accepted"]["version"] == "1.0.0"
@@ -1876,7 +1899,7 @@ def test_p1_r2_01_terminal_fsync_crossing_deadline_blocks_replace_and_rolls_back
     assert len(snap["consumed_authorizations"]) == 1
     assert installed["updater_version"] == "1.0.0"
     assert installed["highest_accepted_version"] == "1.1.0"
-    assert not (sb.state_root / boot.TRIAL_AUTHORIZATION_RECORD).exists()
+    _assert_grant_preserved(sb)
     assert not list(sb.state_root.glob(".updater-activation-*"))
 
 
@@ -1885,15 +1908,16 @@ def test_p1_r2_01_expired_real_ipc_child_exiting_75_during_terminal_fsync_cannot
     import selectors
 
     sb = _init_sandbox(tmp_path)
-    issued = boot.issue_trial(
+    issued = trial_self_update.issue_trial(
         sb.state_root,
         sb.releases,
         transaction_id="tx-p1r201-child75",
         candidate_version="1.1.0",
         candidate_expected_sha256=sb.slots["1.1.0"][1],
         manifest_sha256=_sha("m-p1r201-child75"),
-        authorization_sha256=_sha("a-p1r201-child75"),
-        ttl_seconds=3,
+        authorization_sha256=_stage_grant(sb, _sha("m-p1r201-child75")),
+        # Simulate elapsed trial time at entry without shortening the admission window.
+        now_monotonic=int(time.monotonic()) - trial_self_update.DEFAULT_TRIAL_TTL_SECONDS + 3,
         host_root=sb.host_root,
     )
     deadline = issued["trial"]["deadline_monotonic"]
@@ -1921,7 +1945,7 @@ def test_p1_r2_01_expired_real_ipc_child_exiting_75_during_terminal_fsync_cannot
         "    raise SystemExit(app.serve_activated(listener))\n"
     )
 
-    class Runtime(boot.HostRuntime):
+    class Runtime(trial_systemd.HostRuntime):
         proc: subprocess.Popen[str] | None = None
 
         def verify_slot(self, path):
@@ -1958,10 +1982,10 @@ def test_p1_r2_01_expired_real_ipc_child_exiting_75_during_terminal_fsync_cannot
         def require_same_process(self, path, identity):
             assert self.proc is not None
             if self.proc.poll() is not None or identity != self.proc.pid:
-                raise boot.BootstrapError("updater_ipc_process_changed")
+                raise trial_startup_contract.BootstrapError("updater_ipc_process_changed")
 
         def trigger_recovery_unit(self):
-            assert not boot.is_state_dir_lock_held()
+            assert not trial_startup_contract.is_state_dir_lock_held()
             delegations.append("recovery")
 
     runtime = Runtime()
@@ -1976,9 +2000,10 @@ def test_p1_r2_01_expired_real_ipc_child_exiting_75_during_terminal_fsync_cannot
         assert runtime.proc is not None
         assert time.monotonic() < deadline
         assert runtime.proc.wait(timeout=6) == ha_ipc.TRIAL_TIMEOUT_EXIT_CODE == 75
+        assert time.monotonic() >= deadline
 
     def observe_replace(src, dst, **kwargs):
-        if dst == boot.ACTIVATION_RECORD:
+        if dst == trial_startup_contract.ACTIVATION_RECORD:
             data = json.loads((sb.state_root / src).read_bytes())
             if data.get("trial") is None:
                 terminal_replaces.append(time.monotonic() - deadline)
@@ -1990,7 +2015,7 @@ def test_p1_r2_01_expired_real_ipc_child_exiting_75_during_terminal_fsync_cannot
             patch.object(os, "fsync", side_effect=wait_child_exit_during_fsync),
             patch.object(os, "replace", side_effect=observe_replace),
         ):
-            outcome = boot.activate_trial(sb.state_root, sb.releases, runtime)
+            outcome = trial_controller.activate_trial(sb.state_root, sb.releases, runtime)
     finally:
         if runtime.proc is not None:
             if runtime.proc.poll() is None:
@@ -2000,7 +2025,7 @@ def test_p1_r2_01_expired_real_ipc_child_exiting_75_during_terminal_fsync_cannot
                 runtime.proc.stdout.close()
 
     snap = boot.readonly_inspect_state(sb.state_root)
-    assert outcome["phase"] != "COMMITTED"
+    assert outcome["outcome"] != "COMMITTED"
     assert terminal_replaces == []
     assert delegations == ["recovery"]
     assert snap["accepted"]["version"] == "1.0.0"
@@ -2012,15 +2037,14 @@ def test_p1_r2_01_expired_real_ipc_child_exiting_75_during_terminal_fsync_cannot
 def test_p1_r2_01_post_replace_dir_fsync_failure_preserves_existing_persistence_semantics(tmp_path):
     """P1-R2-01 Case 4: Terminal os.replace() succeeds before deadline then parent dir_fsync fails -> raises updater_persist_failed_dir_fsync without rollback masking."""
     sb = _init_sandbox(tmp_path)
-    boot.issue_trial(
+    trial_self_update.issue_trial(
         sb.state_root,
         sb.releases,
         transaction_id="tx-p1r201-dirfsync",
         candidate_version="1.1.0",
         candidate_expected_sha256=sb.slots["1.1.0"][1],
         manifest_sha256=_sha("m-p1r201-dirfsync"),
-        authorization_sha256=_sha("a-p1r201-dirfsync"),
-        ttl_seconds=10,
+        authorization_sha256=_stage_grant(sb, _sha("m-p1r201-dirfsync")),
         host_root=sb.host_root,
     )
     orig_fsync = os.fsync
@@ -2029,7 +2053,7 @@ def test_p1_r2_01_post_replace_dir_fsync_failure_preserves_existing_persistence_
     delegations: list[str] = []
 
     def track_replace(src, dst, **kwargs):
-        if dst == boot.ACTIVATION_RECORD:
+        if dst == trial_startup_contract.ACTIVATION_RECORD:
             data = json.loads((sb.state_root / src).read_bytes())
             if data.get("trial") is None and data["accepted"]["version"] == "1.1.0":
                 terminal_replaced[0] = True
@@ -2040,7 +2064,7 @@ def test_p1_r2_01_post_replace_dir_fsync_failure_preserves_existing_persistence_
             raise OSError(errno.EIO, "injected terminal commit dir_fsync EIO")
         return orig_fsync(fd)
 
-    class Runtime(boot.HostRuntime):
+    class Runtime(trial_systemd.HostRuntime):
         def verify_slot(self, path):
             return {}
 
@@ -2061,8 +2085,8 @@ def test_p1_r2_01_post_replace_dir_fsync_failure_preserves_existing_persistence_
         patch.object(os, "replace", side_effect=track_replace),
         patch.object(os, "fsync", side_effect=fail_dir_fsync_after_terminal_replace),
     ):
-        with pytest.raises(boot.BootstrapError) as exc_info:
-            boot.activate_trial(sb.state_root, sb.releases, Runtime())
+        with pytest.raises(trial_startup_contract.BootstrapError) as exc_info:
+            trial_controller.activate_trial(sb.state_root, sb.releases, Runtime())
 
     assert exc_info.value.code == "updater_persist_failed_dir_fsync"
     assert delegations == []

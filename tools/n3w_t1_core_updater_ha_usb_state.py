@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from n3w_t1_core_updater_artifact_contract import HA_USB_TX_SCHEMA
 from n3w_t1_core_updater_common import IMAGE_ID
 from n3w_t1_core_updater_ha_acceptance import (
     HA_ACCEPTANCE_ATTEMPTS, HA_ACCEPTANCE_CHECKS, HA_ACCEPTANCE_RULE, MONITORING_METHODS,
@@ -37,7 +38,6 @@ from n3w_t1_core_updater_v2_state import STATE_ROOT_V2, V2StateStore
 from n3w_t1_portable_image_identity import PortableImageIdentityError, identity_from_dict
 
 
-HA_USB_TX_SCHEMA = "gh.n3w-t1-core-updater-homeassistant-usb-transaction/1"
 HA_USB_ACTIVE_FILE = "homeassistant-usb-upgrade.json"
 HA_USB_TERMINAL_STATUSES = frozenset({"COMMITTED", "ROLLED_BACK"})
 HA_USB_STATUSES = frozenset(

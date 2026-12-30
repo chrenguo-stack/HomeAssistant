@@ -36,18 +36,12 @@ from n3w_t1_core_updater_ha_usb_state import (
     new_transaction,
     replaceable_capacity_blocked_preparation,
 )
-from n3w_t1_core_updater_ha_mounted_media import observe_bound_usb_mounts, observe_bound_usb_presence
-from n3w_t1_core_updater_host import LocalHost
-from n3w_t1_core_updater_product_status import (
-    PRODUCT_STATUS_HISTORY_REQUEST_SCHEMA,
-    PRODUCT_STATUS_LATEST_REQUEST_SCHEMA,
-    PRODUCT_STATUS_MEDIA_REQUEST_SCHEMA,
-    PRODUCT_STATUS_MOUNT_REQUEST_SCHEMA,
-    PRODUCT_STATUS_REQUEST_SCHEMA,
-    read_product_status,
+from n3w_t1_core_updater_artifact_contract import (
+    APPROVED_MANIFEST_SCHEMA, IPC_SERVICE_UNIT, IPC_SOCKET_UNIT as IPC_SOCKET_UNIT,
+    read_local_release_input, reject_duplicate_fields,
 )
 from n3w_t1_core_updater_v2_common import ComponentTarget, UpdaterV2Error, sha256_bytes
-from n3w_t1_core_updater_v2_state import V2StateStore
+from n3w_t1_core_updater_v2_state import V2StateStore, business_window
 
 REQUEST_SCHEMA = "gh.n3w-t1-ha-ota-ipc-request/1"
 RESPONSE_SCHEMA = "gh.n3w-t1-ha-ota-ipc-response/1"
@@ -56,19 +50,20 @@ VERSIONED_STATUS_OPERATION = "status_with_version"
 MAX_FRAME_BYTES = 8192
 DEFAULT_SOCKET_MODE = 0o660
 IPC_SOCKET = Path("/run/n3w/t1-ota/ha-ota.sock")
-IPC_SOCKET_UNIT = "n3w-t1-ha-ota-ipc.socket"
-IPC_SERVICE_UNIT = "n3w-t1-ha-ota-ipc.service"
 MANAGER_PEER_UID = 999
 APPROVED_MANIFEST = "approved-homeassistant.json"
 RELEASE_PIN = "ha-release-pin.json"
 RELEASE_PIN_SCHEMA = "gh.n3w-t1-ha-release-pin/1"
 SIGNED_INDEX_STATE = "ha-signed-index.json"
-APPROVED_MANIFEST_SCHEMA = "gh.n3w-t1-ota-approved-manifest/1"
 
 _RELEASE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{2,127}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _PUBLIC_CODE_RE = re.compile(r"^[a-z0-9_]{3,96}$")
 _HA_IMAGE_VERSION = re.compile(r"local/n3w-homeassistant:([0-9]{4}\.[0-9]{1,2}\.[0-9]{1,3})-[0-9a-f]{8,64}")
+
+
+def require_ha_writes() -> None:
+    raise UpdaterV2Error("ha_image_update_disabled")
 
 
 def ha_image_version(reference: object) -> str | None:
@@ -137,30 +132,6 @@ class HostOtaAdmissionResolver(Protocol):
         release_identity: str,
     ) -> HostOtaAdmission:
         """Independently resolve approved target and current runtime authority."""
-
-
-def read_local_release_input(path: Path, *, limit: int, private: bool) -> bytes:
-    reason = "ha_ota_ipc_release_input_unavailable"
-    try:
-        if path.resolve(strict=True) != path:
-            raise UpdaterV2Error(reason)
-        parent = path.parent.stat()
-        if parent.st_uid != os.geteuid() or parent.st_mode & 0o022:
-            raise UpdaterV2Error(reason)
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as stream:
-            entry = os.fstat(stream.fileno())
-            if (
-                not stat.S_ISREG(entry.st_mode) or entry.st_uid != os.geteuid() or entry.st_mode & 0o022
-                or (private and stat.S_IMODE(entry.st_mode) != 0o600) or entry.st_size > limit
-            ):
-                raise UpdaterV2Error(reason)
-            value = stream.read(limit + 1)
-    except OSError as error:
-        raise UpdaterV2Error(reason) from error
-    if not value or len(value) > limit:
-        raise UpdaterV2Error(reason)
-    return value
 
 
 def valid_signed_index(value: object) -> bool:
@@ -389,15 +360,12 @@ class HaUsbIpcExecutor:
                 raise UpdaterV2Error("ha_ota_ipc_admission_drift")
 
     def submit(self, action: str, release_identity: str) -> dict[str, object]:
+        if action in ("PREPARE", "INSTALL", "EJECT"):
+            require_ha_writes()
         if action not in {"PREPARE", "INSTALL"}:
             raise UpdaterV2Error("ha_ota_ipc_action_invalid")
-        from n3w_t1_core_updater_bootstrap import (
-            ACTIVATION_RECORD,
-            BootstrapError,
-            reverify_official_ipc_instance_local,
-            verify_official_ipc_instance_outside_lock,
-        )
-        from n3w_t1_core_updater_product_intent import ProductIntents
+        from n3w_t1_core_updater_startup_contract import ACTIVATION_RECORD, BootstrapError
+        from n3w_t1_core_updater_bootstrap import reverify_official_ipc_instance_local, verify_official_ipc_instance_outside_lock
 
         socket_activated = (
             os.environ.get("LISTEN_PID") == str(os.getpid())
@@ -418,7 +386,7 @@ class HaUsbIpcExecutor:
             except BootstrapError as error:
                 raise UpdaterV2Error(str(error)) from error
 
-        with self.store.lock():
+        with business_window(self.store.root), self.store.lock():
             if official_identity is not None:
                 try:
                     reverify_official_ipc_instance_local(
@@ -430,7 +398,7 @@ class HaUsbIpcExecutor:
                     raise UpdaterV2Error(str(error)) from error
             shared_store = V2StateStore(self.store.root)
             shared_store.require_updater_idle()
-            if ProductIntents(shared_store).pending():
+            if shared_store.read_intent_journal()["active"] is not None:
                 raise UpdaterV2Error("product_intent_pending")
             admission = self.check_release(release_identity)
             if action == "PREPARE":
@@ -461,15 +429,6 @@ class HaUsbIpcExecutor:
         if action == "INSTALL" and self.install_ready is not None:
             self.install_ready.set()
         return self.status()
-
-
-def reject_duplicate_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise UpdaterV2Error("ha_ota_ipc_duplicate_field")
-        result[key] = value
-    return result
 
 
 def _read_frame(connection: socket.socket) -> bytes:
@@ -510,7 +469,8 @@ def _public_code(error: Exception) -> str:
 
 
 class HaUsbIpcDispatcher:
-    def __init__(self, executor: HaUsbIpcExecutor) -> None:
+    def __init__(self, executor: HaUsbIpcExecutor, *, product_handler: Callable | None = None) -> None:
+        self.product_handler = product_handler
         self.executor = executor
 
     def _response(
@@ -558,54 +518,10 @@ class HaUsbIpcDispatcher:
                 raise UpdaterV2Error("ha_ota_ipc_request_invalid") from error
             if not isinstance(document, dict):
                 raise UpdaterV2Error("ha_ota_ipc_request_invalid")
-            schema = document.get("schema")
-            from n3w_t1_core_updater_product_intent import REQUEST_SCHEMA as PRODUCT_INTENT_REQUEST_SCHEMA, ProductIntents
-            if schema == PRODUCT_INTENT_REQUEST_SCHEMA:
-                from n3w_t1_core_updater_bootstrap import (
-                    ACTIVATION_RECORD,
-                    BootstrapError,
-                    verify_official_ipc_instance_outside_lock,
-                )
-
-                if (
-                    document.get("operation") != "status"
-                    and os.environ.get("LISTEN_PID") == str(os.getpid())
-                    and os.environ.get("LISTEN_FDS") == "1"
-                    and (
-                        bool(os.environ.get("INVOCATION_ID"))
-                        or os.path.lexists(self.executor.store.root / ACTIVATION_RECORD)
-                    )
-                ):
-                    try:
-                        verify_official_ipc_instance_outside_lock(
-                            ipc_unit=IPC_SERVICE_UNIT,
-                            ipc_socket=IPC_SOCKET,
-                            require_cgroup=True,
-                        )
-                    except BootstrapError as error:
-                        raise UpdaterV2Error(str(error)) from error
-                result = ProductIntents(V2StateStore(self.executor.store.root)).handle(document)
-                return json.dumps(result, sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\n"
-            if schema in (
-                PRODUCT_STATUS_REQUEST_SCHEMA, PRODUCT_STATUS_HISTORY_REQUEST_SCHEMA,
-                PRODUCT_STATUS_MEDIA_REQUEST_SCHEMA, PRODUCT_STATUS_MOUNT_REQUEST_SCHEMA,
-                PRODUCT_STATUS_LATEST_REQUEST_SCHEMA,
-            ):
-                if document != {"schema": schema, "operation": "status"}:
-                    raise UpdaterV2Error("ha_ota_ipc_request_fields_invalid")
-                with_latest = schema == PRODUCT_STATUS_LATEST_REQUEST_SCHEMA
-                status = read_product_status(
-                    V2StateStore(self.executor.store.root), LocalHost().running_component_images,
-                    include_history=schema == PRODUCT_STATUS_HISTORY_REQUEST_SCHEMA,
-                    observe_bound_media=observe_bound_usb_presence if schema == PRODUCT_STATUS_MEDIA_REQUEST_SCHEMA else None,
-                    observe_bound_mounts=(
-                        observe_bound_usb_mounts
-                        if schema in (PRODUCT_STATUS_MOUNT_REQUEST_SCHEMA, PRODUCT_STATUS_LATEST_REQUEST_SCHEMA)
-                        else None
-                    ),
-                    include_latest=with_latest,
-                )
-                return json.dumps(status, sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\n"
+            if self.product_handler is not None:
+                response = self.product_handler(self.executor, document)
+                if response is not None:
+                    return response
             if document.get("schema") != REQUEST_SCHEMA:
                 raise UpdaterV2Error("ha_ota_ipc_request_invalid")
             operation = document.get("operation")
@@ -826,12 +742,18 @@ class UnixSocketHaOtaServer:
         try:
             from n3w_t1_core_updater_bootstrap import readonly_inspect_state
 
+            from n3w_t1_core_updater_startup_contract import pending_handoff
+
             snap = readonly_inspect_state(self.state_root)
             if (
                 snap["trial"] is None
                 and self.self_slot_sha256 is not None
                 and snap["accepted"]["pyz_sha256"] == self.self_slot_sha256
             ):
+                # A pending transaction is not a confirmed commit. The original
+                # trial still expires. A fresh IPC instance can only serve reads.
+                if pending_handoff(self.state_root) is not None:
+                    return True
                 self.trial_tx_id = None
                 self.trial_deadline_monotonic = None
                 return False
@@ -896,13 +818,17 @@ class UnixSocketHaOtaServer:
                     connection.sendall(response)
 
 
-def serve_activated_ha_ipc(store: HaUsbStateStore, read_current: Callable[[], dict[str, Any]]) -> None:
+def serve_activated_ha_ipc(
+    store: HaUsbStateStore, read_current: Callable[[], dict[str, Any]], *, product_handler: Callable,
+) -> None:
     if os.environ.get("LISTEN_PID") != str(os.getpid()) or os.environ.get("LISTEN_FDS") != "1":
         raise UpdaterV2Error("ha_ota_ipc_socket_activation_required")
     trial_tx_id, trial_deadline, slot_sha = _trial_deadline_from_env()
     resolver = LocalApprovedHaRelease(store.root / RELEASE_PIN, IPC_SOCKET.with_name(APPROVED_MANIFEST), read_current)
     server = UnixSocketHaOtaServer(
-        dispatcher=HaUsbIpcDispatcher(HaUsbIpcExecutor(store=store, admission_resolver=resolver)),
+        dispatcher=HaUsbIpcDispatcher(
+            HaUsbIpcExecutor(store=store, admission_resolver=resolver), product_handler=product_handler,
+        ),
         path=IPC_SOCKET,
         expected_peer_uid=MANAGER_PEER_UID,
         state_root=store.root,

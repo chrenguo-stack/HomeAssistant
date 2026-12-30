@@ -1146,14 +1146,15 @@ class LocalHost:
         if N3L_ROOT in _compose_data_binds(self.render_compose()["services"]["manager"]):
             # Probe the verified accepted program directly under the maintenance lock.
             # Existing fixed launchers do not know this new probe.
+            import n3w_t1_core_updater_startup_contract as trial_startup_contract
             import n3w_t1_core_updater_bootstrap as boot
             from n3w_t1_core_updater_manager_data import N3L_CAPABILITY
             from n3w_t1_core_updater_self_update import _verify_bootstrap_enrollment
 
             program = archive
-            if os.path.lexists(boot.STATE_ROOT / boot.ACTIVATION_RECORD):
-                _verify_bootstrap_enrollment(boot.STATE_ROOT, Path("/"))
-                _, slot = boot.read_accepted_slot(boot.STATE_ROOT, boot.RELEASES_ROOT)
+            if os.path.lexists(trial_startup_contract.STATE_ROOT / trial_startup_contract.ACTIVATION_RECORD):
+                _verify_bootstrap_enrollment(trial_startup_contract.STATE_ROOT, Path("/"))
+                _, slot = boot.read_accepted_slot(trial_startup_contract.STATE_ROOT, trial_startup_contract.RELEASES_ROOT)
                 program = str(slot)
             probe = self._run(("/usr/bin/python3", "-I", program, "--manager-n3l-capability"), check=False)
             if probe.returncode or probe.stdout.strip() != N3L_CAPABILITY.encode():

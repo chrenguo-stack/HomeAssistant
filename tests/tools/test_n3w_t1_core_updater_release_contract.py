@@ -16,6 +16,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 
+import n3w_t1_core_updater_product_entry as product_callbacks
 from n3w_t1_core_stack_release import canonical, canonical_sha256, make_release, release_material
 from n3w_t1_core_updater import main
 from n3w_t1_core_updater_release_contract import (
@@ -642,6 +643,8 @@ def test_broker_product_prepare_and_install_recheck_signed_material(signer, tmp_
 def test_product_intents_use_signed_offer_and_host_owned_install_grant(
     signer, tmp_path, monkeypatch, capsys, component,
 ):
+    # Exercise the frozen engine behind the first-release write policy.
+    monkeypatch.setattr("n3w_t1_core_updater_ha_ipc.require_ha_writes", lambda: None)
     import n3w_t1_core_updater_ha_recovery_startup as startup
     import n3w_t1_core_updater_product_intent as product
     import n3w_t1_core_updater_v2 as core
@@ -690,13 +693,13 @@ def test_product_intents_use_signed_offer_and_host_owned_install_grant(
     write_private(path, offer)
     worker = product.ProductIntents(V2StateStore(root))
     ha = HaUsbIpcExecutor(store=HaUsbStateStore(root), admission_resolver=object())
-    server = HaUsbIpcDispatcher(ha)
+    server = HaUsbIpcDispatcher(ha, product_handler=product_callbacks.handle_ipc)
     monkeypatch.setattr(startup, "HaUsbStateStore", lambda: ha.store)
     monkeypatch.setattr(startup, "LocalHaPredecessorRuntime", lambda: host)
     monkeypatch.setattr(startup, "LocalHost", lambda **_: host)
 
     def tick(expected):
-        assert startup.main(pending_only=True) == 0
+        assert startup.main(products=product_callbacks, pending_only=True) == 0
         assert json.loads(capsys.readouterr().out) == {"status": "PRODUCT_INTENT_" + expected}
 
     def submit(action, **extra):
@@ -891,13 +894,13 @@ def test_product_one_click_from_signed_distribution(component, scenario, tmp_pat
 
     worker = product.ProductIntents(V2StateStore(root))
     ha = HaUsbIpcExecutor(store=HaUsbStateStore(root), admission_resolver=object())
-    server = HaUsbIpcDispatcher(ha)
+    server = HaUsbIpcDispatcher(ha, product_handler=product_callbacks.handle_ipc)
     monkeypatch.setattr(startup, "HaUsbStateStore", lambda: ha.store)
     monkeypatch.setattr(startup, "LocalHaPredecessorRuntime", lambda: host)
     monkeypatch.setattr(startup, "LocalHost", lambda **_: host)
 
     def tick(expected):
-        assert startup.main(pending_only=True) == 0
+        assert startup.main(products=product_callbacks, pending_only=True) == 0
         assert json.loads(capsys.readouterr().out) == {"status": "PRODUCT_INTENT_" + expected}
 
     def panel():
@@ -950,28 +953,28 @@ def test_product_one_click_from_signed_distribution(component, scenario, tmp_pat
         with monkeypatch.context() as patch:
             patch.setattr(product.ProductIntents, "_product_authorization", interrupt)
             with pytest.raises(KeyboardInterrupt):
-                startup.main(pending_only=True)
+                startup.main(products=product_callbacks, pending_only=True)
         assert quiesce_count() == 0
     if scenario == "interrupted_during_install":
         with monkeypatch.context() as patch:
             patch.setattr(host, "quiesce_component", interrupt)
             with pytest.raises(KeyboardInterrupt):
-                startup.main(pending_only=True)
+                startup.main(products=product_callbacks, pending_only=True)
         assert worker.store.read()["authorization_consumed"]
-        assert startup.main(pending_only=True) == 0
+        assert startup.main(products=product_callbacks, pending_only=True) == 0
         assert json.loads(capsys.readouterr().out)["status"] == "MANAGER_ROLLED_BACK"
     if scenario == "interrupted_after_install":
         with monkeypatch.context() as patch:
             patch.setattr(product.ProductIntents, "_project_commit", interrupt)
             with pytest.raises(KeyboardInterrupt):
-                startup.main(pending_only=True)
+                startup.main(products=product_callbacks, pending_only=True)
         assert worker.store.read()["status"] == "COMMITTED"
         assert accepted_path.read_bytes() == accepted_before
     if scenario in {"interrupted_after_prepare", "revoked_after_prepare"}:
         with monkeypatch.context() as patch:
             patch.setattr(product.ProductIntents, "_product_authorization", interrupt)
             with pytest.raises(KeyboardInterrupt):
-                startup.main(pending_only=True)
+                startup.main(products=product_callbacks, pending_only=True)
         prepared = worker.store.read_broker_guard()
         assert prepared["phase"] == product.B3 and not prepared["authorization_consumed"]
         if scenario == "revoked_after_prepare":
@@ -1000,7 +1003,7 @@ def test_product_one_click_from_signed_distribution(component, scenario, tmp_pat
         assert panel()["offers"][component]["next_action"] is None
 
         now[0] = record["manager_data"]["target_acceptance"]["next_attempt_at_unix"]
-        assert startup.main(pending_only=True) == 0
+        assert startup.main(products=product_callbacks, pending_only=True) == 0
         assert json.loads(capsys.readouterr().out)["status"] == "MANAGER_COMMITTED"
         assert worker.store.read()["authorization_id_sha256"] == bound_authorization
         assert quiesce_count() == 1 and missing == [True]
@@ -1041,6 +1044,8 @@ def test_product_one_click_from_signed_distribution(component, scenario, tmp_pat
 
 @pytest.mark.parametrize("scenario", ["timer_retry", "prepare_pending", "peer_drift", "superseded", "legacy"])
 def test_signed_ha_commit_reconciles_the_next_install_baseline(tmp_path, signer, monkeypatch, capsys, scenario):
+    # Exercise the frozen engine behind the first-release write policy.
+    monkeypatch.setattr("n3w_t1_core_updater_ha_ipc.require_ha_writes", lambda: None)
     from dataclasses import asdict
     from types import SimpleNamespace
 
@@ -1114,13 +1119,13 @@ def test_signed_ha_commit_reconciles_the_next_install_baseline(tmp_path, signer,
     elif scenario == "timer_retry":
         with pytest.raises(UpdaterV2Error, match="signed_release_accepted_predecessor_drift"):
             installed_runtime_sha256(root, snapshot)
-        assert startup.main(pending_only=True) == 0
+        assert startup.main(products=product_callbacks, pending_only=True) == 0
         assert capsys.readouterr().out == ""
         assert accepted.read_bytes() == canonical(after)
         assert installed_runtime_sha256(root, snapshot)
-        assert startup.main(pending_only=True) == 0
+        assert startup.main(products=product_callbacks, pending_only=True) == 0
         assert accepted.read_bytes() == canonical(after)
     else:
-        assert startup.main(pending_only=True) == (1 if scenario == "peer_drift" else 0)
+        assert startup.main(products=product_callbacks, pending_only=True) == (1 if scenario == "peer_drift" else 0)
         assert accepted.read_bytes() == before
     assert terminal == intact

@@ -17,6 +17,7 @@ import pytest
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "tools"))
 
+import n3w_t1_core_updater_candidate_runtime as candidate_runtime
 import n3w_t1_core_updater_ha_recovery_deploy as deploy
 from n3w_t1_core_updater_common import UpdaterError, sha256_bytes
 from n3w_t1_core_updater_ha_ipc import (
@@ -79,6 +80,9 @@ class Systemd:
 @pytest.mark.parametrize("component", ["manager", "homeassistant", "broker"])
 @pytest.mark.parametrize("action", ["check", "prepare", "install", "status"])
 def test_bundle_product_entry_delegates_a_single_component(component, action, tmp_path, monkeypatch, capsys):
+    # Exercise the frozen engine behind the first-release write policy.
+    if component == "homeassistant":
+        monkeypatch.setattr("n3w_t1_core_updater_ha_ipc.require_ha_writes", lambda: None)
     import n3w_t1_core_updater_product_entry as entry
 
     root = tmp_path / "private-state"
@@ -148,13 +152,14 @@ def test_bundle_product_entry_delegates_a_single_component(component, action, tm
     monkeypatch.setattr(entry, "BrokerStateStore", lambda path: SimpleNamespace(root=path))
     monkeypatch.setattr(entry, "BrokerOtaEngine", broker)
     monkeypatch.setattr(entry, "MultiComponentCoreUpdater", manager)
-    monkeypatch.setattr(entry.ComponentTarget, "load", load_target)
+    monkeypatch.setattr(entry, "_load_target", load_target)
+    monkeypatch.setattr(entry, "_require_business_review", lambda *_: None)
     monkeypatch.setattr(entry.UpgradeBaseline, "load", load_baseline)
     monkeypatch.setattr(host, "inspect_v2", dict, raising=False)
     monkeypatch.setattr(entry.LocalComponentInstall, "read", lambda *_: SimpleNamespace(verify_prepare=verify_candidate))
     monkeypatch.setattr(entry, "LocalApprovedHaRelease", resolver)
     monkeypatch.setattr(entry, "HaUsbIpcExecutor", ha_executor)
-    monkeypatch.setattr(entry, "read_product_status", lambda *_args, **_kwargs: {
+    monkeypatch.setattr(entry, "project_status", lambda *_args, **_kwargs: {
         "active_component": "broker", "transaction_state_available": True,
         "components": {component: {"transaction_status": "IDLE"}},
     })
@@ -170,7 +175,8 @@ def test_bundle_product_entry_delegates_a_single_component(component, action, tm
                 args += ["--authorization-id", authorization_id]
                 args += ["--transaction-id", transaction_id] if component == "broker" else ["--release-id", candidate_id]
     monkeypatch.setattr(sys, "argv", args)
-    assert deploy.bundle_main() == 0
+    from n3w_t1_core_updater_slot_entry import main
+    assert main() == 0
     output = capsys.readouterr().out
     result = json.loads(output)
     assert result["component"] == component and result["action"] == action
@@ -206,7 +212,7 @@ def test_product_entry_rejects_multi_component_and_foreign_manifest(monkeypatch,
     with pytest.raises(SystemExit) as error:
         entry.cli(["manager", "broker", "install"])
     assert error.value.code == 2
-    monkeypatch.setattr(entry.ComponentTarget, "load", lambda _: SimpleNamespace(component="broker"))
+    monkeypatch.setattr(entry, "_load_target", lambda _: SimpleNamespace(component="broker"))
     monkeypatch.setattr(entry.UpgradeBaseline, "load", lambda _: pytest.fail("cross-component candidate"))
     assert entry.cli(["manager", "prepare", "--target-manifest", "target", "--baseline-manifest", "baseline"]) == 2
     assert json.loads(capsys.readouterr().out)["reason"] == "product_update_component_mismatch"
@@ -246,7 +252,7 @@ def test_exact_package_installs_and_executes_self_contained_recovery(package, tm
     product_help = subprocess.check_output(
         (sys.executable, "-I", installed, "product-update", "--help"), cwd=tmp_path, text=True,
     )
-    assert "{manager,homeassistant,broker}" in product_help
+    assert "{updater,manager,homeassistant,broker}" in product_help
     capability = subprocess.check_output(
         (sys.executable, "-I", installed, "--manager-recovery-capability"), cwd=tmp_path, text=True,
     )
@@ -370,9 +376,9 @@ def test_runtime_candidate_preserves_production_hybrid_binding_contract(tmp_path
     )
     assert "GH_BROKER_IMAGE=" not in env_file.read_text()
 
-    monkeypatch.setattr(deploy, "DOCKER_BIN", docker_bin)
-    monkeypatch.setattr(deploy, "COMPOSE", active)
-    monkeypatch.setattr(deploy, "COMPOSE_ENV", env_file)
+    monkeypatch.setattr(candidate_runtime, "DOCKER_BIN", docker_bin)
+    monkeypatch.setattr(candidate_runtime, "COMPOSE", active)
+    monkeypatch.setattr(candidate_runtime, "COMPOSE_ENV", env_file)
 
     before = deploy._render_candidate_compose(active)
     candidate.write_bytes(deploy._candidate_compose(active.read_bytes()))
@@ -479,13 +485,27 @@ def test_candidate_runtime_activation_is_transaction_idle_and_self_tested(packag
         "bind": {"create_host_path": False},
     })
 
-    monkeypatch.setattr(deploy, "check_candidate_activation", lambda *a, **k: {
-        "source_head": head,
-        "status": "CANDIDATE_ACTIVATION_PREFLIGHT_PASS",
-        "predecessor_version": "2026.10.0",
-        "manager_monitoring_self_test_available": True,
-        "monitoring_mode": "natural_with_self_test_fallback",
-    })
+    from n3w_t1_core_updater_startup_contract import is_state_dir_lock_held
+    socket_path = root / IPC_SOCKET.relative_to("/")
+    socket_path.parent.mkdir(parents=True, mode=0o755)
+    socket_path.touch()
+    original_lstat = Path.lstat
+
+    def lstat(path):
+        if path == socket_path:
+            return SimpleNamespace(st_mode=stat.S_IFSOCK | 0o660, st_uid=os.geteuid(), st_gid=deploy.MANAGER_PEER_UID)
+        return original_lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", lstat)
+    config = root / deploy.ACTIVE_HA_CONFIG.removeprefix("/")
+    config.parent.mkdir(parents=True)
+    config.write_bytes((REPO / deploy.BASE_HA_CONFIG).read_bytes())
+    config.chmod(0o644)
+    calls = []
+
+    def unit_status(*args):
+        calls.append((args[0], is_state_dir_lock_held()))
+        return {"is-enabled": "enabled", "show": "listening"}[args[0]]
 
     actions = []
     binding = {"images": {
@@ -495,7 +515,11 @@ def test_candidate_runtime_activation_is_transaction_idle_and_self_tested(packag
     }}
 
     class Runtime:
+        def image_binding_modes_v2(self):
+            return {"homeassistant": "dynamic"}
+
         def candidate_manager_monitoring_self_test_available(self):
+            assert not is_state_dir_lock_held()
             return True
 
         def _runtime(self, name):
@@ -503,13 +527,16 @@ def test_candidate_runtime_activation_is_transaction_idle_and_self_tested(packag
             return {"image_ref": ref, "image_id": "sha256:" + "c" * 64}
 
         def capture_start_binding(self, document):
+            assert not is_state_dir_lock_held()
             assert document["current_image_ref"] == ref
             return copy.deepcopy(binding)
 
         def stop_services(self):
+            assert not is_state_dir_lock_held()
             actions.append("stop")
 
         def start_services(self, *, readiness_timeout):
+            assert not is_state_dir_lock_held()
             assert readiness_timeout == deploy.HOMEASSISTANT_SERVICES_READINESS_TIMEOUT_SECONDS
             actions.append("start")
 
@@ -519,19 +546,23 @@ def test_candidate_runtime_activation_is_transaction_idle_and_self_tested(packag
             return sha256_bytes(payload)
 
         def acceptance_observer(self):
+            assert not is_state_dir_lock_held()
             return SimpleNamespace(
                 run_monitoring_self_test=lambda: SimpleNamespace(verdict="PASS", sha256="a" * 64)
             )
 
     def render(path, *, predecessor_version=None):
+        assert not is_state_dir_lock_held()
         if "GH_N3W_T1_OTA_ENABLED" in path.read_text():
             return copy.deepcopy(proposed)
         return copy.deepcopy(active)
 
+    (root / "var/lib/n3w-t1-maintenance").mkdir(mode=0o700, exist_ok=True)
     result = deploy.activate_candidate_runtime(
         staged, digest, root=root, runtime=Runtime(),
-        systemctl=lambda *a, **k: "", render=render,
+        systemctl=unit_status, render=render,
     )
+    assert calls == [("is-enabled", False), ("show", False)]
     assert result["status"] == "CANDIDATE_RUNTIME_ACTIVATED"
     assert result["source_head"] == head
     assert result["monitoring_self_test_sha256"] == "a" * 64
@@ -568,6 +599,8 @@ def test_activation_preflight_is_read_only(package, tmp_path, monkeypatch, fault
     monkeypatch.setattr(Path, "lstat", lstat)
 
     def unit_status(*args):
+        from n3w_t1_core_updater_startup_contract import is_state_dir_lock_held
+        assert not is_state_dir_lock_held()
         if args[0] == "is-enabled":
             return manager(*args)
         assert args == ("show", "--property=SubState", "--value", deploy.IPC_SOCKET_UNIT)
@@ -652,11 +685,11 @@ def test_activation_preflight_is_read_only(package, tmp_path, monkeypatch, fault
     changes = manager.changes[:]
     if fault in errors:
         with pytest.raises(UpdaterError, match=errors[fault]):
-            deploy.check_candidate_activation(
+            candidate_runtime.check_candidate_activation(
                 staged, digest, root=root, runtime=runtime, systemctl=unit_status, render=render,
             )
     else:
-        result = deploy.check_candidate_activation(
+        result = candidate_runtime.check_candidate_activation(
             staged, digest, root=root, runtime=runtime, systemctl=unit_status, render=render,
         )
         assert result == {
@@ -682,6 +715,8 @@ def test_activation_preflight_is_read_only(package, tmp_path, monkeypatch, fault
 
 @pytest.mark.parametrize("fault", [None, "manifest_digest", "archive_digest", "extra_tag", "interrupted_publication"])
 def test_materialize_candidate_is_bound_and_retryable(tmp_path, monkeypatch, fault):
+    # Exercise the frozen engine behind the first-release write policy.
+    monkeypatch.setattr("n3w_t1_core_updater_ha_ipc.require_ha_writes", lambda: None)
     target = json.loads((REPO / "infra/n3w-t1/upgrades/homeassistant-2026.10.4.json").read_bytes())
     source = tmp_path / "incoming.tar"
     layer = b"test layer"
@@ -742,7 +777,7 @@ def test_materialize_candidate_is_bound_and_retryable(tmp_path, monkeypatch, fau
             publish(path, content, mode)
 
         with monkeypatch.context() as patch:
-            patch.setattr(deploy, "_write_candidate_record", interrupt)
+            patch.setattr(candidate_runtime, "_write_candidate_record", interrupt)
             with pytest.raises(OSError, match="simulated public manifest interruption"):
                 materialize()
         with pytest.raises(UpdaterV2Error, match="release_digest_mismatch"):
@@ -837,14 +872,16 @@ def factory(tmp_path):
     return folder, policy, root, image
 
 
-@pytest.mark.parametrize("fault", ["swap", "missing", "source", "architecture", "version", "trust", "unsafe"])
+@pytest.mark.parametrize("fault", ["swap", "missing", "source", "architecture", "version", "trust", "unsafe", "installer"])
 def test_factory_rejects_unbound_material_before_write(factory, tmp_path, fault):
     folder, policy, root, _ = factory
     raw = json.loads(policy.read_bytes())
     machine = "aarch64"
     recovery = folder / "recovery/recovery.pyz"
     launcher = folder / "launcher/launcher.pyz"
-    if fault == "swap":
+    if fault == "installer":
+        (folder / "installer.pyz").write_bytes(b"changed")
+    elif fault == "swap":
         a, b = recovery.read_bytes(), launcher.read_bytes()
         recovery.write_bytes(b)
         launcher.write_bytes(a)
@@ -861,7 +898,7 @@ def test_factory_rejects_unbound_material_before_write(factory, tmp_path, fault)
     else:
         launcher.chmod(0o666)
     policy.write_text(json.dumps(raw))
-    from n3w_t1_core_updater_bootstrap import BootstrapError
+    from n3w_t1_core_updater_startup_contract import BootstrapError
     with pytest.raises((UpdaterError, UpdaterV2Error, BootstrapError)):
         deploy.install_factory(folder, policy, root=root, machine=machine)
     assert not list(root.iterdir())
@@ -869,16 +906,16 @@ def test_factory_rejects_unbound_material_before_write(factory, tmp_path, fault)
 
 @pytest.mark.parametrize("interrupted", [None, "updater-installed.json", "updater-activation.json", "updater-bootstrap.json"])
 def test_factory_enrollment_retry_and_watermark(factory, tmp_path, monkeypatch, interrupted):
-    import n3w_t1_core_updater_bootstrap as boot
+    import n3w_t1_core_updater_startup_contract as trial_startup_contract
 
     folder, policy, root, _ = factory
     work = tmp_path / "work"
     work.mkdir()
     binding, *inputs = deploy._factory_inputs(folder, policy, work, "aarch64")
-    state = root / boot.STATE_ROOT.relative_to("/")
+    state = root / trial_startup_contract.STATE_ROOT.relative_to("/")
     systemd = Systemd(root)
     if interrupted:
-        write = boot._write_record
+        write = trial_startup_contract._write_record
 
         def fail(path, fd, name, value):
             if name == interrupted:
@@ -886,7 +923,7 @@ def test_factory_enrollment_retry_and_watermark(factory, tmp_path, monkeypatch, 
             write(path, fd, name, value)
 
         with monkeypatch.context() as patch:
-            patch.setattr(boot, "_write_record", fail)
+            patch.setattr(trial_startup_contract, "_write_record", fail)
             with pytest.raises(OSError, match="interrupted"):
                 deploy._enroll_factory(root, *inputs)
         assert not systemd.enabled
@@ -895,7 +932,7 @@ def test_factory_enrollment_retry_and_watermark(factory, tmp_path, monkeypatch, 
     launcher = root / deploy.DESTINATIONS[deploy.ARCHIVE]
     assert launcher.read_bytes() == (folder / "launcher/launcher.pyz").read_bytes()
     deploy.install(work / "recovery", binding["recovery"], root=root, systemctl=systemd)
-    record = state / boot.INSTALLED_RECORD
+    record = state / trial_startup_contract.INSTALLED_RECORD
     installed = json.loads(record.read_bytes())
     installed["highest_accepted_version"] = "1.0.0"
     record.write_text(json.dumps(installed))
@@ -914,7 +951,7 @@ def test_factory_enrollment_retry_and_watermark(factory, tmp_path, monkeypatch, 
 def test_empty_factory_composes_and_retries_with_real_manager(factory, monkeypatch, failure):
     if not shutil.which("docker"):
         pytest.skip("Docker Compose unavailable")
-    import n3w_t1_core_updater_bootstrap as boot
+    import n3w_t1_core_updater_systemd as trial_systemd
     from greenhouse_manager.runtime import config
     from greenhouse_manager.runtime.n3w_manager_runtime_wiring import (
         build_t1_ota_manager,
@@ -1016,7 +1053,7 @@ def test_empty_factory_composes_and_retries_with_real_manager(factory, monkeypat
         assert expected == image and system_id == "fixture" and events[-1] == "probe"
         events.append("sync")
 
-    monkeypatch.setattr(boot.HostRuntime, "_run", staticmethod(probe))
+    monkeypatch.setattr(trial_systemd.HostRuntime, "_run", staticmethod(probe))
     monkeypatch.setattr(config, "_read_private_secret", lambda *args, **kwargs: "fixture")
     binding = {"images": {name: {"reference": spec["image"]}
                           for name, spec in render(active)["services"].items()}}

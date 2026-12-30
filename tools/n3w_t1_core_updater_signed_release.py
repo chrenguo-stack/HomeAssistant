@@ -3,32 +3,31 @@
 from __future__ import annotations
 
 import http.client
-import re
 import ssl
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
-from urllib.parse import urlsplit
+
+from n3w_t1_core_updater_artifact_contract import (
+    HA_CHECKER_CAPABILITIES as CHECKER_CAPABILITIES, _distribution_policy,
+)
 
 from n3w_t1_core_stack_release import StackReleaseError, parse_semver
 from n3w_t1_core_updater_ha_ipc import (
-    HostOtaAdmission, candidate_admission, read_local_release_input,
+    HostOtaAdmission, candidate_admission,
 )
 from n3w_t1_core_updater_release_contract import (
     CHECKER_CAPABILITIES as COMPONENT_CAPABILITIES, CHECKER_VERSION as COMPONENT_CHECKER_VERSION,
-    INDEX_LIMIT, RELEASE_LIMIT, TRUST_SCHEMA, ComponentRelease, SignedMetadata, component_index_entries,
+    INDEX_LIMIT, RELEASE_LIMIT, TRUST_SCHEMA as TRUST_SCHEMA, ComponentRelease, SignedMetadata, component_index_entries,
     predecessor_images, relative_path, require_sha256, require_unexpired, signed_object,
-    single_component_plan, trust_key, verify_component_index, verify_component_release, verify_signed_bytes,
+    single_component_plan, verify_component_index, verify_component_release, verify_signed_bytes,
 )
 from n3w_t1_core_updater_v2_common import UpdaterV2Error, canonical, sha256_bytes
 
 INDEX_SCHEMA = "gh.n3w-t1-ota-release-index/1"
 DISTRIBUTION_SCHEMA = "gh.n3w-t1-ota-ha-release-distribution/1"
 CHECKER_VERSION = "0.1.0"
-CHECKER_CAPABILITIES = frozenset({"STACK_RELEASE_V1", "HA_IMAGE_UPGRADE_V1", "STACK_ROLLBACK_V1"})
-_HOST = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,25 +87,6 @@ def open_release_archive(host: str, path: str, size: int) -> Iterator[http.clien
             yield response
         except http.client.HTTPException as error:
             raise UpdaterV2Error("signed_release_archive_transfer_failed") from error
-
-
-def _distribution_policy(trust_policy: Path, *, private: bool) -> tuple[str, str, int, bytes]:
-    policy = signed_object(read_local_release_input(trust_policy, limit=4096, private=private), TRUST_SCHEMA, {
-        "base_url", "minimum_index_sequence", "public_key_der_base64",
-    })
-    base = policy["base_url"]
-    if not isinstance(base, str) or re.fullmatch(r"https://[A-Za-z0-9.-]+(/[A-Za-z0-9_.\-/]+)?", base) is None:
-        raise UpdaterV2Error("signed_release_origin_invalid")
-    location = urlsplit(base)
-    if _HOST.fullmatch(location.netloc) is None:
-        raise UpdaterV2Error("signed_release_origin_invalid")
-    prefix = location.path.rstrip("/")
-    if prefix:
-        relative_path(prefix[1:])
-    minimum = policy["minimum_index_sequence"]
-    if type(minimum) is not int or minimum <= 0:
-        raise UpdaterV2Error("signed_release_sequence_policy_invalid")
-    return location.netloc, prefix, minimum, trust_key(policy["public_key_der_base64"])
 
 
 def fetch_component_release(

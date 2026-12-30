@@ -6,6 +6,7 @@ OnFailure=n3w-t1-updater-recovery.service
 
 [Service]
 Type=oneshot
+SuccessExitStatus=10
 TimeoutStartSec=600s
 TimeoutStopSec=15s
 KillMode=control-group

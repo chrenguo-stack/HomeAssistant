@@ -15,7 +15,11 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 
+import n3w_t1_core_updater_self_update as trial_self_update
+import n3w_t1_core_updater_startup_contract as trial_startup_contract
+import n3w_t1_core_updater_systemd as trial_systemd
 import n3w_t1_core_updater_bootstrap as boot
+import n3w_t1_core_updater_candidate_runtime as candidate_runtime
 import n3w_t1_core_updater_ha_recovery_deploy as deploy
 import n3w_t1_core_updater_ha_recovery_startup as startup
 import n3w_t1_core_updater_host as host
@@ -40,7 +44,7 @@ def test_factory_retry_window_and_context_reset(monkeypatch):
         monotonic_ns=lambda: now[0],
         sleep=lambda seconds: now.__setitem__(0, now[0] + seconds * 10**9),
     )
-    monkeypatch.setattr(deploy, "time", clock)
+    monkeypatch.setattr(candidate_runtime, "time", clock)
     assert deploy._activation_monitoring_digest(runtime) == "a" * 64
     assert limits == [12 * 10**9, 25 * 10**9, 38 * 10**9]
     assert deadline.get() is None
@@ -123,7 +127,7 @@ def test_grant_before_watermark(tmp_path, seconds):
         path = releases / version / "ha-recovery.pyz"
         path.parent.mkdir(parents=True)
         path.write_bytes(version.encode())
-        return boot.Slot(version, hashlib.sha256(path.read_bytes()).hexdigest())
+        return trial_startup_contract.Slot(version, hashlib.sha256(path.read_bytes()).hexdigest())
 
     def put(name, data):
         path = root / name
@@ -132,23 +136,23 @@ def test_grant_before_watermark(tmp_path, seconds):
         return path
 
     old, new = slot("1.0.0"), slot("1.0.1")
-    record = put(boot.INSTALLED_RECORD, dict(
-        schema=boot.INSTALLED_SCHEMA, updater_version=old.version,
+    record = put(trial_startup_contract.INSTALLED_RECORD, dict(
+        schema=trial_startup_contract.INSTALLED_SCHEMA, updater_version=old.version,
         updater_pyz_sha256=old.pyz_sha256, highest_accepted_version=old.version))
-    ledger = put(boot.ACTIVATION_RECORD, boot.new_idle_activation_record(old, consumed_authorizations=[]))
+    ledger = put(trial_startup_contract.ACTIVATION_RECORD, trial_self_update.new_idle_activation_record(old, consumed_authorizations=[]))
     before = record.read_bytes(), ledger.read_bytes()
-    grant = put(boot.TRIAL_AUTHORIZATION_RECORD, dict(
-        schema=boot.TRIAL_AUTHORIZATION_SCHEMA, manifest_sha256="b" * 64,
+    grant = put(trial_startup_contract.TRIAL_AUTHORIZATION_RECORD, dict(
+        schema=trial_startup_contract.TRIAL_AUTHORIZATION_SCHEMA, manifest_sha256="b" * 64,
         predecessor_pyz_sha256=old.pyz_sha256, expires_at_unix=1000 + seconds))
-    with boot._locked_state(root) as fd:
+    with patch.object(trial_startup_contract, "_trusted_wall", return_value=1000), boot._locked_state(root) as fd:
         def issue():
-            boot._issue_trial_locked(
+            trial_self_update._issue_trial_locked(
                 root, fd, releases, accepted=old, target=new, transaction_id="offline-test",
                 authorization_sha256=hashlib.sha256(grant.read_bytes()).hexdigest(),
                 manifest_sha256="b" * 64, boot_sha256="c" * 64,
-                now_monotonic=100, now_wall=1000, expires_at_unix=1000 + seconds)
+                now_monotonic=100, expires_at_unix=1000 + seconds)
         if seconds == 264:
-            with pytest.raises(boot.BootstrapError, match="updater_trial_authorization_expired"):
+            with pytest.raises(trial_startup_contract.BootstrapError, match="updater_trial_authorization_expired"):
                 issue()
             assert before == (record.read_bytes(), ledger.read_bytes())
         else:
@@ -157,22 +161,22 @@ def test_grant_before_watermark(tmp_path, seconds):
 
 
 def test_nested_timeouts_and_guard_budget(monkeypatch):
-    assert (boot.SLOT_COMMAND_SECONDS, boot.SLOT_BUDGET_SECONDS) == (8, 51)
-    assert (boot.DEFAULT_TRIAL_TTL_SECONDS, boot.MIN_REMAINING_TRIAL_SECONDS) == (300, 265)
-    assert (boot.IPC_RESTART_SECONDS, boot.RECOVERY_WAIT_SECONDS, boot.CONTROLLER_WAIT_SECONDS) == (75, 300, 650)
+    assert (trial_systemd.SLOT_COMMAND_SECONDS, trial_systemd.SLOT_BUDGET_SECONDS) == (8, 51)
+    assert (trial_self_update.DEFAULT_TRIAL_TTL_SECONDS, trial_self_update.MIN_REMAINING_TRIAL_SECONDS) == (300, 265)
+    assert (trial_systemd.IPC_RESTART_SECONDS, trial_systemd.RECOVERY_WAIT_SECONDS, trial_systemd.CONTROLLER_WAIT_SECONDS) == (75, 300, 650)
     for service, limit in [("activate", 600), ("recovery", 260)]:
         unit = ROOT / "infra/n3w-t1/systemd" / f"n3w-t1-updater-{service}.service"
         assert f"TimeoutStartSec={limit}s" in unit.read_text().splitlines()
     assert "--help" in boot._GUARD_PROBES
-    runtime = boot.HostRuntime()
+    runtime = trial_systemd.HostRuntime()
     ticks = iter([0, 0, 44, 44])
-    monkeypatch.setattr(boot, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    monkeypatch.setattr(trial_systemd, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
     with patch.object(runtime, "_run", return_value=b"MANAGER_RECOVERY_GUARD_V2") as run:
-        with pytest.raises(boot.BootstrapError, match="updater_runtime_command_timeout"):
+        with pytest.raises(trial_startup_contract.BootstrapError, match="updater_runtime_command_timeout"):
             runtime.verify_slot(Path("slot"))
         assert run.call_count == 1
     with patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("probe", 8)) as child:
-        with pytest.raises(boot.BootstrapError, match="updater_runtime_command_failed"):
+        with pytest.raises(trial_startup_contract.BootstrapError, match="updater_runtime_command_failed"):
             runtime._run(("probe",))
         assert child.call_args.kwargs["timeout"] == 8
 
@@ -184,18 +188,18 @@ def test_probe_routing_and_ipc_preload():
     tree = ast.parse(inspect.getsource(deploy.build))
     entry = next(node.value for node in ast.walk(tree)
                  if isinstance(node, ast.Constant) and isinstance(node.value, bytes)
-                 and b"bundle_main" in node.value)
+                 and b"updater_slot_entry" in node.value)
 
     def invoke(action):
         with patch.object(sys, "argv", ["slot", action]), pytest.raises(SystemExit) as result:
             exec(entry, {})
         return result.value.code
 
-    with patch.object(startup, "cli", return_value=11), patch.object(deploy, "bundle_main", return_value=12):
+    with patch.object(startup, "cli", return_value=11):
         for action in (*boot._SLOT_GUARDS, "--product-status"):
             assert invoke(action) == 11
-        for action in ("--serve-ipc", "--manager-recovery-capabil"):
-            assert invoke(action) == 12
+        assert invoke("--serve-ipc") == 11
+        assert invoke("--manager-recovery-capabil") == 2
         for action, method in [("--manager-recovery-capability", "resume_manager_recovery"),
                                ("--manager-target-acceptance-capability", "_advance_manager_target")]:
             assert invoke(action) == 0
@@ -222,3 +226,18 @@ def test_ipc_ready_and_heartbeat_keep_preloaded_modules(monkeypatch):
     )
     server._serve(watchdog_interval=15, send_ready=True)
     assert events == ["READY=1", "WATCHDOG=1"]
+
+
+def test_l14_stable_catalog_and_child_mapping():
+    catalog = deploy.L14_ERRORS_V1
+    assert len(catalog) == 239
+    raw = "".join(code + "\n" for code in sorted(catalog)).encode()
+    assert hashlib.sha256(raw).hexdigest() == "f545a4b1b3bce76e68ed86b1f506524bbe9056e28578cf69784a214b257da682"
+    for code, policy in catalog.items():
+        assert policy.domain and type(policy.retryable) is bool
+        assert policy.severity in {"warning", "error", "critical"}
+        assert policy.equivalent is None or policy.equivalent in catalog
+        assert deploy._factory_error_code(Exception(code), "fallback") == code
+        assert deploy._factory_error_code(Exception("command_failed:python3:" + code), "fallback") == code
+    assert deploy._factory_error_code(Exception("unknown"), "fallback") == "fallback"
+    assert deploy._factory_error_code(Exception("command_failed:docker:unknown"), "fallback") == "factory_child_docker_failed"

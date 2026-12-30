@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 import fcntl
-import json
 import os
-import re
 import shutil
 import stat
 import subprocess
@@ -15,50 +13,67 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+import n3w_t1_core_updater_startup_contract as ledger
 from n3w_t1_core_updater_broker import BrokerOtaEngine
 from n3w_t1_core_updater_broker_state import B3, BrokerStateStore
 from n3w_t1_core_updater_common import UpdaterError
-from n3w_t1_core_updater_ha_ipc import read_local_release_input, reject_duplicate_fields
 from n3w_t1_core_updater_release_contract import (
-    AUTHORIZATION_SCHEMA, PREPARED_SCHEMA, LocalComponentInstall, ReleasePin, require_private_release_directory,
+    AUTHORIZATION_SCHEMA, PREPARED_SCHEMA, RELEASE_LIMIT, LocalComponentInstall, ReleasePin, require_private_release_directory,
     committed_component_release, frontend_install_authority, installed_runtime_sha256,
     local_compatibility_sha256, read_accepted_release, unprojected_ha_commit, verified_local_component_offer,
 )
 from n3w_t1_core_updater_signed_release import fetch_component_release, open_release_archive
 from n3w_t1_core_updater_v2 import MultiComponentCoreUpdater
 from n3w_t1_core_updater_v2_common import (
-    APPLY_CONFIRMATION_V2, AUTHORIZATION_ID, IMAGE_PREFIXES, SHA256, ComponentTarget,
+    APPLY_CONFIRMATION_V2, AUTHORIZATION_ID, IMAGE_PREFIXES, ComponentTarget,
     UpgradeBaseline, UpdaterV2Error, canonical, sha256_bytes,
 )
-from n3w_t1_core_updater_v2_state import V2StateStore
+from n3w_t1_core_updater_v2_state import (
+    ACTIONS, JOURNAL_FILE, JOURNAL_SCHEMA as JOURNAL_SCHEMA, MAX_OFFERS, STATES as STATES, V2StateStore,
+    intent_digest_valid as _sha, read_intent_document as _read,
+)
 
 REQUEST_SCHEMA = "gh.n3w-t1-ota-product-intent-request/1"
 RESPONSE_SCHEMA = "gh.n3w-t1-ota-product-intent/1"
 OFFER_SCHEMA = "gh.n3w-t1-ota-frontend-offer/1"
 GRANT_SCHEMA = "gh.n3w-t1-ota-frontend-install/1"
 APPROVAL_SCHEMA = "gh.n3w-t1-ota-product-release-approval/1"
-JOURNAL_SCHEMA = "gh.n3w-t1-ota-product-intent-journal/1"
-JOURNAL_FILE = "product-user-intent.json"
-COMPONENTS = ("manager", "broker")
-ACTIONS = ("CHECK", "PREPARE", "INSTALL", "UPGRADE")
-STATES = ("QUEUED", "RUNNING", "CHECKED", "PREPARED", "COMMITTED", "ROLLED_BACK", "NEEDS_RECOVERY",
-          "REJECTED", "OUTCOME_UNKNOWN")
-MAX_OFFERS = 128
+HOST_ROOT = Path("/")
+BUSINESS_COMPONENTS = ("manager", "broker")
+COMPONENTS = (*BUSINESS_COMPONENTS, "updater")
 _INPUT_ERRORS = (
     UpdaterV2Error, UpdaterError, OSError, ValueError, KeyError, TypeError, RecursionError, subprocess.SubprocessError,
 )
 
 
-def _read(path: Path, limit: int) -> tuple[dict[str, Any], str]:
-    raw = read_local_release_input(path, limit=limit, private=True)
-    document = json.loads(raw, object_pairs_hook=reject_duplicate_fields)
-    if not isinstance(document, dict):
-        raise UpdaterV2Error("product_intent_document_invalid")
-    return document, sha256_bytes(raw)
+def business_target(document: dict) -> ComponentTarget:
+    target = ComponentTarget.from_document(document)
+    if (
+        target.component not in BUSINESS_COMPONENTS or target.public() != document
+        or set(target.artifact_identity) != {"artifact_id", "artifact_name", "artifact_digest_sha256"}
+        or set(target.compatibility_evidence) != {
+            "schema", "mutation_profile", "peer_contracts_compatible", "persistent_schema_compatible",
+            "review_evidence_sha256",
+        }
+    ):
+        raise UpdaterV2Error("product_requires_unsupported_mutation")
+    return target
 
 
-def _sha(value: object) -> bool:
-    return isinstance(value, str) and SHA256.fullmatch(value) is not None
+def require_image_only_review(directory: Path, target: ComponentTarget) -> None:
+    # These review flags live outside the target document. Verify the bytes
+    # being interpreted against the same digest checked by signed admission.
+    review, _ = _read(directory / "compatibility.json", RELEASE_LIMIT)
+    payload = review.get("payload")
+    expected = target.compatibility_evidence["review_evidence_sha256"]
+    if not isinstance(payload, dict) or sha256_bytes(canonical(payload)) != expected:
+        raise UpdaterV2Error("signed_release_compatibility_unverified")
+    mandatory = {"database_migration_required", "config_migration_required", "runtime_template_change_required"}
+    if not mandatory <= payload.keys() or any(
+        value is not False for key, value in payload.items()
+        if key.endswith(("_change_required", "_migration_required", "_image_update_required"))
+    ):
+        raise UpdaterV2Error("product_requires_unsupported_mutation")
 
 
 def _current_expiry(value: object) -> bool:
@@ -113,7 +128,8 @@ class Offer:
 
 
 class ProductIntents:
-    def __init__(self, store: V2StateStore) -> None:
+    def __init__(self, store: V2StateStore, *, ipc_identity: tuple[int, bytes, str] | None = None) -> None:
+        self.ipc_identity = ipc_identity
         self.store = store
         self.path = store.root / JOURNAL_FILE
 
@@ -140,11 +156,14 @@ class ProductIntents:
             or not _sha(document["release_id"]) or not _current_expiry(document["expires_at_unix"])
         ):
             raise UpdaterV2Error("product_intent_offer_unavailable")
-        target = ComponentTarget.from_document(document["target"])
+        target = business_target(document["target"])
         baseline = UpgradeBaseline.from_document(document["baseline"])
         if target.component != component:
             raise UpdaterV2Error("product_intent_offer_unavailable")
         release = verified_local_component_offer(self.store.root, target, sha256_bytes(canonical(baseline.public())))
+        require_image_only_review(directory, target)
+        if local_compatibility_sha256(directory, target) != release.compatibility_sha256:
+            raise UpdaterV2Error("signed_release_compatibility_unverified")
         if release.pin.release_id != document["release_id"]:
             raise UpdaterV2Error("product_intent_offer_unavailable")
         approval = document.get("approval_sha256")
@@ -176,7 +195,7 @@ class ProductIntents:
                 return False
         except _INPUT_ERRORS:
             pass
-        target = ComponentTarget.from_document(approval["target"])
+        target = business_target(approval["target"])
         baseline = UpgradeBaseline.from_document(approval["baseline"])
         release, origin, archive_path, metadata, compatibility = fetch_component_release(
             root / "trust.json", component, approval["manifest_sha256"],
@@ -231,6 +250,7 @@ class ProductIntents:
                     stream.write(raw)
                     stream.flush()
                     os.fsync(stream.fileno())
+            require_image_only_review(stage, target)
             if local_compatibility_sha256(stage, target) != release.compatibility_sha256:
                 raise UpdaterV2Error("signed_release_compatibility_unverified")
             with self.store.lock():
@@ -255,28 +275,7 @@ class ProductIntents:
         return True
 
     def _journal(self) -> dict[str, Any]:
-        if not self.path.exists() and not self.path.is_symlink():
-            return {"schema": JOURNAL_SCHEMA, "active": None, "offers": {}}
-        self.store._validate_private_dir(self.store.root)
-        journal, _ = _read(self.path, 131072)
-        active = journal.get("active")
-        offers = journal.get("offers")
-        if (
-            set(journal) != {"schema", "active", "offers"} or journal["schema"] != JOURNAL_SCHEMA
-            or not isinstance(offers, dict) or len(offers) > MAX_OFFERS
-            or active is not None and (not isinstance(active, str) or active not in offers)
-        ):
-            raise UpdaterV2Error("product_intent_journal_invalid")
-        for key, entry in offers.items():
-            if (
-                re.fullmatch(r"(manager|broker):[0-9a-f]{64}", key) is None
-                or not isinstance(entry, dict) or set(entry) != {"digest", "action", "state", "transaction"}
-                or not _sha(entry["digest"]) or entry["action"] not in ACTIONS or entry["state"] not in STATES
-                or entry["transaction"] is not None and not _sha(entry["transaction"])
-                or (entry["state"] in ("QUEUED", "RUNNING")) != (key == active)
-            ):
-                raise UpdaterV2Error("product_intent_journal_invalid")
-        return journal
+        return self.store.read_intent_journal()
 
     def pending(self) -> bool:
         return self._journal()["active"] is not None
@@ -346,13 +345,11 @@ class ProductIntents:
         return None
 
     def panel(self) -> dict[str, Any]:
-        from n3w_t1_core_updater_ha_eject import read_eject_state
-
         offers = {}
         try:
             before = self._journal()
             _, owner = self.store.read_transaction_snapshot()
-            for component in COMPONENTS:
+            for component in BUSINESS_COMPONENTS:
                 try:
                     offer = self._offer(component)
                     entry = before["offers"].get(offer.key)
@@ -370,14 +367,158 @@ class ProductIntents:
                 offers = {}
         except _INPUT_ERRORS:
             offers = {}
-        return {"schema": RESPONSE_SCHEMA, "offers": offers, "usb_eject_state": read_eject_state(self.store)}
+        return {"schema": RESPONSE_SCHEMA, "offers": offers, "usb_eject_state": "NOT_BOUND"}
+
+    def _updater_offer(self):
+        import n3w_t1_core_updater_bootstrap as launcher
+        import n3w_t1_core_updater_self_update as update
+
+        root = self.store.root
+        accepted, installed = launcher.read_accepted_slot(root, self.store.releases_root or ledger.RELEASES_ROOT)
+        require_private_release_directory(root / "signed-releases")
+        release = update.verify_local_updater_release(
+            root / "signed-releases" / "updater", state_root=root, installed_pyz=installed,
+        )
+        digest = sha256_bytes(release.manifest)
+        _, auth = _read(root / ledger.TRIAL_AUTHORIZATION_RECORD, update._LOCAL_POLICY_LIMIT)
+        directory = launcher._private_directory(root)
+        try:
+            grant_expiry = ledger._bound_grant_expiry(directory, accepted, auth, digest)
+        finally:
+            os.close(directory)
+        expiry = min(grant_expiry, release.expires_at_unix)
+        if expiry - ledger._trusted_wall() < update.MIN_REMAINING_TRIAL_SECONDS:
+            raise UpdaterV2Error("updater_trial_authorization_expired")
+        return accepted, release, digest, auth, expiry
+
+    def _updater_request(self, request: dict) -> dict:
+        from n3w_t1_core_updater_product_status import read_updater_status
+
+        if request == {"schema": REQUEST_SCHEMA, "operation": "offers", "component": "updater"}:
+            try:
+                _, release, digest, _, expiry = self._updater_offer()
+            except (ledger.BootstrapError, *_INPUT_ERRORS):
+                return {"schema": RESPONSE_SCHEMA, "offers": {}}
+            return {"schema": RESPONSE_SCHEMA, "offers": {"updater": {
+                "target_version": release.updater_version, "manifest_sha256": digest, "expires_at_unix": expiry,
+            }}}
+        if request.get("schema") == REQUEST_SCHEMA and request.get("operation") == "status" and not (
+            request.keys() - {"schema", "component", "operation", "transaction_id"}
+        ):
+            tx = request.get("transaction_id")
+            if tx is not None and not _sha(tx):
+                raise UpdaterV2Error("product_intent_fields_invalid")
+            return {"schema": RESPONSE_SCHEMA, **read_updater_status(self.store, tx)}
+        if (
+            set(request) != {"schema", "operation", "component", "action", "request_id",
+                             "target_version", "manifest_sha256"}
+            or request["schema"] != REQUEST_SCHEMA or request["operation"] != "submit"
+            or request["action"] != "UPGRADE" or not _sha(request["request_id"])
+            or not _sha(request["manifest_sha256"])
+        ):
+            raise UpdaterV2Error("product_intent_fields_invalid")
+        try:
+            ledger._version(request["target_version"])
+            return self._submit_updater(request)
+        except ledger.BootstrapError as error:
+            raise UpdaterV2Error(str(error)) from error
+
+    def _submit_updater(self, request: dict) -> dict:
+        from n3w_t1_core_updater_artifact_contract import ARCHIVE, DESTINATIONS, _validate_path
+        import n3w_t1_core_updater_bootstrap as launcher
+        import n3w_t1_core_updater_self_update as update
+        import n3w_t1_core_updater_systemd as systemd
+
+        root = self.store.root
+        releases = self.store.releases_root or ledger.RELEASES_ROOT
+        tx = request["request_id"]
+        key = "updater:" + tx
+        reply = {"schema": RESPONSE_SCHEMA, "accepted": True, "transaction_id": tx,
+                 "outcome": "OUTCOME_UNKNOWN"}
+
+        def replay(journal):
+            previous = journal["offers"].get(key)
+            if previous is None:
+                if len(journal["offers"]) >= MAX_OFFERS:
+                    raise UpdaterV2Error("product_intent_journal_full")
+                return False
+            if (previous["digest"] != request["manifest_sha256"]
+                    or previous["target"]["version"] != request["target_version"]):
+                raise UpdaterV2Error("product_request_conflict")
+            if previous["state"] == "BOUND":
+                reply["outcome"] = "NEEDS_RECOVERY"
+            return True
+
+        # Reconnects do not need a still-present package, grant or unlocked worker.
+        if replay(self._journal()):
+            return reply
+        require_private_release_directory(root)
+        with update.registered_maintenance_idle(HOST_ROOT):
+            with self.store.lock():
+                if replay(self._journal()):
+                    return reply
+                self.store.require_idle_for_updater()
+            update.query_systemd_switch_state()
+            accepted, release, digest, auth, expiry = self._updater_offer()
+            target = ledger.Slot(release.updater_version, release.updater_pyz_sha256)
+            if digest != request["manifest_sha256"] or target.version != request["target_version"]:
+                raise UpdaterV2Error("product_updater_target_mismatch")
+            update._verify_bootstrap_enrollment(root, HOST_ROOT)
+            for name, path in DESTINATIONS.items():
+                if name != ARCHIVE and not _validate_path(HOST_ROOT, HOST_ROOT / path, release.payload[name]):
+                    raise UpdaterV2Error("updater_trial_non_pyz_payload_drift")
+            update._stage_trial_pyz(releases, target.version, release.payload[ARCHIVE])
+            with self.store.lock():
+                self.store.require_idle_for_updater()
+                journal = self._journal()
+                if replay(journal):
+                    return reply
+                if self.ipc_identity is not None:
+                    launcher.reverify_official_ipc_instance_local(*self.ipc_identity)
+                # Persist the request key BEFORE H/A. An interrupted issuance can be
+                # queried, but neither a client replay nor dispatch may issue it again.
+                entry = journal["offers"][key] = {
+                    "digest": digest, "transaction": tx, "action": "UPGRADE", "state": "BOUND",
+                    "target": asdict(target), "predecessor": asdict(accepted),
+                    "authorization_sha256": auth, "boot_sha256": launcher._boot_sha256(),
+                }
+                self._write(journal)
+                # The issuer rechecks A/I, both slots and the raw grant before publication.
+                record = update.arm_prepared_trial(
+                    root, releases, accepted, target, transaction_id=tx,
+                    manifest_sha256=digest, authorization_sha256=auth, expires_at_unix=expiry,
+                )
+                ledger.require_handoff(root, record)
+                entry.update(state="ISSUED", boot_sha256=record["trial"]["boot_sha256"])
+                self._write(journal)
+
+        # IPC itself may disappear immediately. Never wait for activation or retry.
+        try:
+            result = systemd.run_systemctl(["--no-block", "start", launcher.ACTIVATE_SERVICE], timeout_s=2)
+            if result.returncode:
+                reply["outcome"] = "NEEDS_RECOVERY"
+        except (OSError, subprocess.SubprocessError, ledger.BootstrapError):
+            reply["outcome"] = "NEEDS_RECOVERY"
+        return reply
 
     def handle(self, document: dict[str, Any]) -> dict[str, Any]:
+        if document.get("component") == "homeassistant" and document.get("operation") == "submit":
+            from n3w_t1_core_updater_ha_ipc import require_ha_writes
+            require_ha_writes()
+        if document.get("component") == "updater":
+            return self._updater_request(document)
+        if (set(document) == {"schema", "component", "operation", "offer_id"}
+                and document["schema"] == REQUEST_SCHEMA and document["operation"] == "status"
+                and document["component"] in BUSINESS_COMPONENTS and _sha(document["offer_id"])):
+            entry = self._journal()["offers"].get(f'{document["component"]}:{document["offer_id"]}')
+            if not entry:
+                raise UpdaterV2Error("product_request_unknown")
+            return {"schema": RESPONSE_SCHEMA, "transaction_id": entry["transaction"], "outcome": entry["state"]}
         if document == {"schema": REQUEST_SCHEMA, "operation": "offers"}:
             return self.panel()
         if (
             set(document) != {"schema", "operation", "component", "offer_id", "action"}
-            or document["schema"] != REQUEST_SCHEMA or document["operation"] != "submit" or document["component"] not in COMPONENTS
+            or document["schema"] != REQUEST_SCHEMA or document["operation"] != "submit" or document["component"] not in BUSINESS_COMPONENTS
             or document["action"] not in ACTIONS or not _sha(document["offer_id"])
         ):
             raise UpdaterV2Error("product_intent_fields_invalid")
@@ -386,7 +527,9 @@ class ProductIntents:
             key = f'{document["component"]}:{document["offer_id"]}'
             previous = journal["offers"].get(key)
             if document["action"] == "UPGRADE" and previous is not None and previous["action"] == "UPGRADE":
-                return {"schema": RESPONSE_SCHEMA, "accepted": True}
+                return {"schema": RESPONSE_SCHEMA, "accepted": True, "transaction_id": previous["transaction"]}
+            if previous is not None and previous["action"] == "UPGRADE":
+                raise UpdaterV2Error("product_request_conflict")
             self.store.require_updater_idle()
             offer = self._offer(document["component"])
             _, owner = self.store.read_transaction_snapshot()
@@ -405,6 +548,8 @@ class ProductIntents:
             }
             journal["active"] = offer.key
             self._write(journal)
+        if document["action"] == "UPGRADE":
+            return {"schema": RESPONSE_SCHEMA, "accepted": True, "transaction_id": transaction}
         return {"schema": RESPONSE_SCHEMA, "accepted": True}
 
     def _product_authorization(self, offer: Offer, transaction: str) -> str:
@@ -557,7 +702,7 @@ class ProductIntents:
     def dispatch(self, host: Any) -> str:
         if not self.path.exists() and not self.path.is_symlink() and not any(
             (self.store.root / "signed-releases" / f"{component}-product-approval.json").is_file()
-            for component in COMPONENTS
+            for component in BUSINESS_COMPONENTS
         ):
             return "NO_PENDING_RECOVERY"
         self.store._validate_private_dir(self.store.root)
@@ -586,7 +731,7 @@ class ProductIntents:
                     self._write(journal)
             if key is None:
                 if owner is None:
-                    for component in COMPONENTS:
+                    for component in BUSINESS_COMPONENTS:
                         try:
                             if self._refresh(component, host):
                                 return "PRODUCT_INTENT_CANDIDATE_READY"

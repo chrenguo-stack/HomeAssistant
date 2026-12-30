@@ -20,6 +20,9 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, BinaryIO
 
+from n3w_t1_core_updater_artifact_contract import (
+    RECOVERY_ARCHIVE, RECOVERY_RETRY_UNIT, RECOVERY_STARTUP_UNIT, RECOVERY_TIMER,
+)
 from n3w_t1_core_updater_common import (
     IMAGE_ID,
     SERVICES_UNIT,
@@ -68,11 +71,7 @@ PROTECTED_BINDS = {
     "homeassistant": {"/config"},
     "manager": {"/var/lib/greenhouse-manager/manager", "/var/lib/greenhouse-manager/n3w"},
 }
-RECOVERY_ARCHIVE = "/opt/n3w-t1-core-updater/ha-recovery.pyz"
 RECOVERY_COMMAND = f"/usr/bin/python3 -I {RECOVERY_ARCHIVE}"
-RECOVERY_STARTUP_UNIT = "n3w-t1-ha-recovery-startup.service"
-RECOVERY_RETRY_UNIT = "n3w-t1-ha-recovery-retry.service"
-RECOVERY_TIMER = "n3w-t1-ha-recovery-retry.timer"
 BOOT_CONDITION = f"ExecCondition={RECOVERY_COMMAND} --check-application-start"
 IMAGE_LOAD_TIMEOUT_SECONDS = 1800
 PREPARE_AUTHORITY_FILE = "ha-prepare-authority.json"
@@ -634,11 +633,6 @@ class LocalHaPredecessorRuntime(LocalHost):
             return self._install_worker_inputs(store, current)
 
         result = HaPredecessorRecovery(store, self, self).install_requested(configure)
-        if result["status"] == "COMMITTED":
-            from n3w_t1_core_updater_product_intent import ProductIntents
-            from n3w_t1_core_updater_v2_state import V2StateStore
-
-            ProductIntents(V2StateStore(store.root)).reconcile_committed_ha(self)
         return result["status"]
 
     def _install_worker_inputs(
@@ -1730,10 +1724,12 @@ def _resume_guard_stopped_services(
 
 
 def main(
-    *, application_condition: bool = False, pending_only: bool = False,
+    *, products=None, application_condition: bool = False, pending_only: bool = False,
     install_requested: bool = False, serve_ipc: bool = False,
     broker_condition: bool = False, broker_cert_condition: bool = False,
 ) -> int:
+    if products is None and (pending_only or install_requested or serve_ipc):
+        raise UpdaterV2Error("product_callbacks_missing")
     store = HaUsbStateStore()
     runtime = LocalHaPredecessorRuntime()
     manager_recovery = False
@@ -1759,10 +1755,12 @@ def main(
             engine = BrokerOtaEngine(host=runtime, store=BrokerStateStore(store.root))
             return 0 if engine.check_broker_start(application=True) else 1
         if serve_ipc:
-            serve_activated_ha_ipc(store, lambda: runtime._runtime("homeassistant"))
+            serve_activated_ha_ipc(store, lambda: runtime._runtime("homeassistant"), product_handler=products.handle_ipc)
             return 0
         if install_requested:
             status = runtime.install_requested(store)
+            if status == "COMMITTED":
+                products.reconcile(store.root, runtime)
             print(json.dumps({"status": status}))
             return 0
         from n3w_t1_core_updater_v2 import MultiComponentCoreUpdater
@@ -1804,9 +1802,7 @@ def main(
         if pending_only and status == "NO_PENDING_RECOVERY":
             status = _dispatch_pending_candidate(store, runtime)
         if pending_only and status in ("COMMITTED", "NO_PENDING_RECOVERY"):
-            from n3w_t1_core_updater_product_intent import ProductIntents
-
-            ProductIntents(manager_store).reconcile_committed_ha(runtime)
+            products.reconcile(store.root, runtime)
         startup_broker_idle = False
         if not pending_only and status == "NO_PRE_CUTOVER_RECOVERY":
             # The default boot entrypoint uses a different HA no-work status.
@@ -1822,8 +1818,7 @@ def main(
             if broker_result.get("status") != "NO_PENDING_RECOVERY":
                 status = f"BROKER_{broker_result.get('status')}"
         if pending_only and status == "NO_PENDING_RECOVERY":
-            from n3w_t1_core_updater_product_intent import ProductIntents
-            status = ProductIntents(manager_store).dispatch(LocalHost())
+            status = products.dispatch(manager_store, LocalHost())
             if status == "NO_PENDING_RECOVERY":
                 _resume_guard_stopped_services()
     except HaRecoveryMediaRequired:
@@ -1862,8 +1857,8 @@ def main(
     return 0
 
 
-def cli(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser()
+def cli(argv: Sequence[str] | None = None, *, products=None) -> int:
+    parser = argparse.ArgumentParser(allow_abbrev=False)
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--check-application-start", action="store_true")
     action.add_argument("--manager-recovery-capability", action="store_true")
@@ -1942,12 +1937,11 @@ def cli(argv: Sequence[str] | None = None) -> int:
     if args.release_identity is not None:
         parser.error("--release-identity requires --maintenance-submit-approved-release")
     if args.product_status or args.product_status_with_history or args.product_status_with_media or args.product_status_with_mounts:
-        from n3w_t1_core_updater_product_status import read_product_status
         from n3w_t1_core_updater_v2_state import V2StateStore
 
         if os.geteuid() != 0:
             parser.error("local product status requires root")
-        status = read_product_status(
+        status = products.read_product_status(
             V2StateStore(), LocalHost().running_component_images,
             include_history=args.product_status_with_history,
             observe_bound_media=observe_bound_usb_presence if args.product_status_with_media else None,
@@ -1973,6 +1967,7 @@ def cli(argv: Sequence[str] | None = None) -> int:
         print(json.dumps({"status": status}))
         return 0
     return main(
+        products=products,
         application_condition=args.check_application_start,
         pending_only=args.resume_pending,
         install_requested=args.install_requested,
@@ -1980,7 +1975,3 @@ def cli(argv: Sequence[str] | None = None) -> int:
         broker_condition=args.check_broker_start,
         broker_cert_condition=args.check_broker_cert_lifecycle,
     )
-
-
-if __name__ == "__main__":
-    raise SystemExit(cli())

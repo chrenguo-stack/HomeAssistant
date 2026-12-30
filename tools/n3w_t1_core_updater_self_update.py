@@ -7,20 +7,31 @@ import io
 import os
 import re
 import stat
+import subprocess
 import tempfile
+import time
 import zipfile
 import zlib
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from types import MappingProxyType
+from typing import Any
 
+import n3w_t1_core_updater_bootstrap as launcher
+import n3w_t1_core_updater_startup_contract as ledger
+import n3w_t1_core_updater_systemd as systemd
 from n3w_t1_core_stack_release import GIT_SHA, STACK_RELEASE_SCHEMA, StackReleaseError, parse_semver
+from n3w_t1_core_updater_artifact_contract import (
+    APPROVED_MANIFEST_SCHEMA,
+    HA_CHECKER_CAPABILITIES,
+    HA_USB_TX_SCHEMA,
+    _distribution_policy,
+    read_local_release_input,
+)
 from n3w_t1_core_updater_broker_state import BROKER_TX_SCHEMA
-from n3w_t1_core_updater_bootstrap import INSTALLED_RECORD, INSTALLED_SCHEMA, registered_maintenance_idle
 from n3w_t1_core_updater_common import TARGET_SCHEMA, TX_SCHEMA
-from n3w_t1_core_updater_ha_ipc import APPROVED_MANIFEST_SCHEMA, read_local_release_input
-from n3w_t1_core_updater_ha_usb_state import HA_USB_TX_SCHEMA
 from n3w_t1_core_updater_manager_data import MANAGER_RECOVERY_GUARD, MANAGER_TARGET_ACCEPTANCE_CAPABILITY
 from n3w_t1_core_updater_release_contract import (
     CHECKER_CAPABILITIES,
@@ -34,11 +45,502 @@ from n3w_t1_core_updater_release_contract import (
     trust_key,
     verify_signed_bytes,
 )
-from n3w_t1_core_updater_signed_release import (
-    CHECKER_CAPABILITIES as HA_CHECKER_CAPABILITIES,
-    _distribution_policy,
-)
+from n3w_t1_core_updater_startup_contract import INSTALLED_RECORD, INSTALLED_SCHEMA
 from n3w_t1_core_updater_v2_common import TARGET_SCHEMA_V2, TX_SCHEMA_V2, UpdaterV2Error, sha256_bytes
+
+# Admission covers activation through commit, not post-revocation recovery.
+DEFAULT_TRIAL_TTL_SECONDS = 300
+# Before raising H, both the local grant and the effective trial window must
+# have 265 seconds left. Internal callers requesting shorter TTLs are rejected.
+MIN_REMAINING_TRIAL_SECONDS = 265
+MAX_TRIAL_TTL_SECONDS = 300
+
+
+class MaintenanceLockBusy(ledger.BootstrapError):
+    """The maintenance lock (.maintenance.lock) is currently held."""
+
+
+def new_idle_activation_record(accepted: ledger.Slot, *, consumed_authorizations: list[str] | None = None) -> dict:
+    """Create a fresh Option C v2 idle record (logical state NORMAL, trial=None)."""
+    return {
+        "schema": ledger.ACTIVATION_SCHEMA_V2,
+        "accepted": asdict(accepted),
+        "consumed_authorizations": list(consumed_authorizations or []),
+        "trial": None,
+    }
+
+
+def _validate_ttl(ttl_seconds: object) -> int:
+    if type(ttl_seconds) is not int or not (1 <= ttl_seconds <= MAX_TRIAL_TTL_SECONDS):
+        raise ledger.BootstrapError("updater_ttl_invalid")
+    return ttl_seconds
+
+
+@contextmanager
+def registered_maintenance_idle(
+    host_root: Path,
+    *,
+    maint_dir: Path | None = None,
+    timeout_s: float = 0.0,
+    trace: list[str] | None = None,
+    allow_missing_on_blank_host: bool = False,
+):
+    """Acquire maintenance lock (Lock Class 1) and honor R10 maintenance registry.
+
+    Strict lock order invariant: maintenance_lock MUST be acquired BEFORE state_dir_lock.
+    PROD-FIX-05: Fail-closed when the maintenance directory is missing on any enrolled or
+    self-update path (never silently yields unlocked, never auto-mkdirs at runtime).
+    """
+    if ledger.is_state_dir_lock_held():
+        raise ledger.BootstrapError("updater_lock_order_violation")
+
+    from n3w_t1_maintenance_transaction import ACTIVE_STATES, MaintenanceTransactionError, TransactionStore
+
+    root = maint_dir if maint_dir is not None else host_root / "var/lib/n3w-t1-maintenance"
+    require_root_owner = maint_dir is None and host_root == Path("/")
+    try:
+        directory = launcher._private_directory(root)
+    except FileNotFoundError as error:
+        if os.path.lexists(root):
+            raise ledger.BootstrapError("updater_registered_maintenance_invalid") from None
+        if allow_missing_on_blank_host:
+            yield
+            return
+        raise ledger.BootstrapError("updater_registered_maintenance_missing") from error
+    try:
+        descriptor = os.open(
+            ".maintenance.lock",
+            os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+            0o600,
+            dir_fd=directory,
+        )
+        try:
+            entry = os.fstat(descriptor)
+            expected_uid = 0 if require_root_owner else os.geteuid()
+            expected_gid = 0 if require_root_owner else os.getegid()
+            if (
+                not stat.S_ISREG(entry.st_mode)
+                or stat.S_IMODE(entry.st_mode) != 0o600
+                or entry.st_uid != expected_uid
+                or entry.st_gid != expected_gid
+                or entry.st_nlink != 1
+            ):
+                raise ledger.BootstrapError("updater_registered_maintenance_invalid")
+            deadline = time.monotonic() + max(0.0, timeout_s)
+            while True:
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError as error:
+                    if timeout_s <= 0.0 or time.monotonic() >= deadline:
+                        raise MaintenanceLockBusy("updater_registered_maintenance_busy") from error
+                    time.sleep(0.01)
+            if trace is not None:
+                trace.append("acquire:maintenance_lock")
+            transactions = root / "transactions"
+            if os.path.lexists(transactions):
+                os.close(launcher._private_directory(transactions))
+                for path in sorted(transactions.glob("*.json")):
+                    try:
+                        transaction = TransactionStore(path).load()
+                    except MaintenanceTransactionError as error:
+                        raise ledger.BootstrapError("updater_registered_maintenance_invalid") from error
+                    if path.stem != transaction["transaction_id"]:
+                        raise ledger.BootstrapError("updater_registered_maintenance_invalid")
+                    if transaction["state"] in ACTIVE_STATES | {"BLOCKED"}:
+                        raise ledger.BootstrapError("updater_registered_maintenance_pending")
+            from n3w_t1_core_updater_v2_state import maintenance_owner
+            token = maintenance_owner.set(root)
+            try:
+                yield
+            finally:
+                maintenance_owner.reset(token)
+                if trace is not None:
+                    trace.append("release:maintenance_lock")
+        finally:
+            os.close(descriptor)
+    finally:
+        os.close(directory)
+
+
+def query_systemd_switch_state(
+    *,
+    ipc_unit: str = launcher.IPC_SERVICE,
+    recovery_unit: str = launcher.RECOVERY_SERVICE,
+    activate_unit: str = launcher.ACTIVATE_SERVICE,
+    allow_self_activate_unit: bool = False,
+    timeout_s: float = 5.0,
+    query_runner: Callable[[list[str], float], subprocess.CompletedProcess[str]] | None = None,
+) -> dict[str, Any]:
+    """Fail-closed systemd job-queue & unit-state check (MUST run outside state_dir_lock)."""
+    try:
+        jobs_proc = systemd.run_systemctl(
+            ["list-jobs", "--no-legend", "--no-pager"],
+            timeout_s=timeout_s,
+            query_runner=query_runner,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise ledger.BootstrapError("updater_systemd_query_timeout", details={"query": "list-jobs"}) from error
+    except OSError as error:
+        raise ledger.BootstrapError("updater_systemd_query_failed", details={"query": "list-jobs"}) from error
+    if jobs_proc.returncode != 0:
+        raise ledger.BootstrapError(
+            "updater_systemd_query_failed",
+            details={"query": "list-jobs", "rc": jobs_proc.returncode},
+        )
+    all_jobs = systemd.parse_list_jobs_strict(jobs_proc.stdout)
+    watched_units = {ipc_unit, recovery_unit}
+    if not allow_self_activate_unit:
+        watched_units.add(activate_unit)
+    blocking_jobs = [job for job in all_jobs if job["unit"] in watched_units]
+
+    try:
+        ipc_proc = systemd.run_systemctl(
+            ["show", "-p", "ActiveState", "-p", "SubState", "-p", "MainPID", ipc_unit],
+            timeout_s=timeout_s,
+            query_runner=query_runner,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise ledger.BootstrapError("updater_systemd_query_timeout", details={"query": "show-ipc"}) from error
+    except OSError as error:
+        raise ledger.BootstrapError("updater_systemd_query_failed", details={"query": "show-ipc"}) from error
+    if ipc_proc.returncode != 0:
+        raise ledger.BootstrapError(
+            "updater_systemd_query_failed",
+            details={"query": "show-ipc", "rc": ipc_proc.returncode},
+        )
+    ipc_props = systemd.parse_systemctl_show_strict(ipc_proc.stdout, ("ActiveState", "SubState", "MainPID"))
+    ipc_status = systemd.validate_unit_state_strict(ipc_unit, ipc_props, role="ipc")
+
+    extra_units = [recovery_unit] + ([] if allow_self_activate_unit else [activate_unit])
+    unit_states: dict[str, dict[str, str]] = {ipc_unit: ipc_props}
+    extra_busy = False
+    for unit in extra_units:
+        try:
+            u_proc = systemd.run_systemctl(
+                ["show", "-p", "ActiveState", "-p", "SubState", unit],
+                timeout_s=timeout_s,
+                query_runner=query_runner,
+            )
+        except subprocess.TimeoutExpired as error:
+            raise ledger.BootstrapError("updater_systemd_query_timeout", details={"query": f"show-{unit}"}) from error
+        except OSError as error:
+            raise ledger.BootstrapError("updater_systemd_query_failed", details={"query": f"show-{unit}"}) from error
+        if u_proc.returncode != 0:
+            raise ledger.BootstrapError(
+                "updater_systemd_query_failed",
+                details={"query": f"show-{unit}", "rc": u_proc.returncode},
+            )
+        props = systemd.parse_systemctl_show_strict(u_proc.stdout, ("ActiveState", "SubState"))
+        unit_states[unit] = props
+        if systemd.validate_unit_state_strict(unit, props, role="oneshot") == "busy":
+            extra_busy = True
+
+    if blocking_jobs or ipc_status == "busy" or extra_busy:
+        raise ledger.BootstrapError(
+            "updater_service_switch_in_progress",
+            details={"blocking_jobs": blocking_jobs, "unit_states": unit_states},
+        )
+    return {"blocking_jobs": blocking_jobs, "unit_states": unit_states}
+
+
+# ---------------------------------------------------------------------------
+# FIX-01 / FIX-02 / FIX-03: Single locked ticket-issuing core (NO duplication)
+# ---------------------------------------------------------------------------
+
+def _issue_trial_locked(
+    root: Path,
+    directory: int,
+    releases: Path,
+    *,
+    accepted: ledger.Slot,
+    target: ledger.Slot,
+    transaction_id: str,
+    authorization_sha256: str,
+    manifest_sha256: str,
+    ttl_seconds: int = DEFAULT_TRIAL_TTL_SECONDS,
+    expires_at_unix: int | None = None,
+    boot_sha256: str | None = None,
+    now_monotonic: int | None = None,
+    check_business_idle: Callable[[], None] | None = None,
+    trace: list[str] | None = None,
+) -> dict:
+    """Single authoritative locked ticket-issuing core shared by ALL issuing entrypoints.
+
+    Preconditions:
+    - Caller holds maintenance_lock (if applicable) and state_dir_lock (directory fd).
+    - Any systemd pre-checks have ALREADY completed OUTSIDE state_dir_lock.
+
+    No second write after a persistence error. Only a fully synced ticket
+    can be handed off to the fixed launcher under this same lock.
+    """
+    ledger._validate_tx_id(transaction_id)
+    validated_ttl = _validate_ttl(ttl_seconds)
+    auth_digest = ledger._digest(authorization_sha256, "updater_authorization_digest_invalid")
+    manifest_digest = ledger._digest(manifest_sha256, "updater_manifest_digest_invalid")
+    ledger.Slot.read(asdict(accepted))
+    ledger.Slot.read(asdict(target))
+
+    # PROD-FIX-04: Anchor wall & monotonic clocks immediately on authorization validation
+    # so subsequent file checks or watermark fsync NEVER shift the deadline forward.
+    anchor_wall = ledger._trusted_wall()
+    anchor_mono = time.monotonic() if now_monotonic is None else float(now_monotonic)
+
+    effective_ttl = validated_ttl
+    if expires_at_unix is not None:
+        if type(expires_at_unix) is not int or not 0 < expires_at_unix < 253402300800:
+            raise ledger.BootstrapError("updater_trial_authorization_expired")
+        remaining_auth = int(expires_at_unix - anchor_wall)
+        if remaining_auth < 1:
+            raise ledger.BootstrapError("updater_trial_authorization_expired")
+        effective_ttl = min(validated_ttl, remaining_auth)
+
+    deadline_monotonic = int(anchor_mono) + effective_ttl
+    if deadline_monotonic <= 0:
+        raise ledger.BootstrapError("updater_trial_authorization_expired")
+
+    record = ledger._read_activation(directory)
+    if record is None:
+        raise ledger.BootstrapError("updater_accepted_slot_unavailable")
+    if record["trial"] is not None:
+        raise ledger.BootstrapError("updater_trial_already_active")
+    ledger.require_settled(root)
+    consumed = list(record["consumed_authorizations"])
+
+    if ledger.Slot.read(record["accepted"]) != accepted:
+        raise ledger.BootstrapError("updater_accepted_slot_unavailable")
+
+    installed = launcher._validated_installation(directory, record)
+    if ledger._version(target.version) <= ledger._version(installed["highest_accepted_version"]):
+        raise ledger.BootstrapError("updater_release_replay_or_downgrade")
+    if auth_digest in consumed:
+        raise ledger.BootstrapError("updater_authorization_replayed")
+    if len(consumed) >= ledger.MAX_CONSUMED_AUTHORIZATIONS:
+        raise ledger.BootstrapError("updater_consumed_authorizations_limit_reached")
+
+    if check_business_idle is not None:
+        check_business_idle()
+
+    launcher._verified_pyz(releases, accepted)
+    launcher._verified_pyz(releases, target)
+
+    with ledger.writing(transaction_id):
+        effective_expiry = ledger._bound_grant_expiry(directory, accepted, auth_digest, manifest_digest, sync=True)
+    if expires_at_unix is not None:
+        effective_expiry = min(effective_expiry, expires_at_unix)
+    deadline_monotonic = min(deadline_monotonic, int(anchor_mono) + int(effective_expiry - anchor_wall))
+
+    # Reject an already inadequate grant before consuming the high-water mark.
+    current_mono = time.monotonic() if now_monotonic is None else float(now_monotonic)
+    current_wall = ledger._trusted_wall()
+    remaining = min(deadline_monotonic - current_mono, effective_expiry - current_wall)
+    if current_wall < anchor_wall or remaining < MIN_REMAINING_TRIAL_SECONDS:
+        raise ledger.BootstrapError("updater_trial_authorization_expired")
+
+    # Watermark MUST be persisted before exposing a ticket.
+    with ledger.writing(transaction_id):
+        launcher._raise_watermark(root, directory, installed, target)
+
+    boot = launcher._boot_sha256() if boot_sha256 is None else ledger._digest(boot_sha256)
+    new_record = {
+        "schema": ledger.ACTIVATION_SCHEMA_V2,
+        "accepted": asdict(accepted),
+        "consumed_authorizations": [*consumed, auth_digest],
+        "trial": {
+            "transaction_id": transaction_id,
+            "candidate": asdict(target),
+            "authorization_sha256": auth_digest,
+            "manifest_sha256": manifest_digest,
+            "boot_sha256": boot,
+            "deadline_monotonic": deadline_monotonic,
+            "remaining_attempts": 1,
+        },
+    }
+    ledger._validate_activation_v2(new_record)
+
+    def check_before_issue() -> None:
+        # Recheck after both watermark and temporary ticket fsync, before publishing.
+        ledger._verify_trial_authorization_binding_locked(directory, new_record, accepted)
+        post_wall = ledger._trusted_wall()
+        post_mono = time.monotonic() if now_monotonic is None else float(now_monotonic)
+        if post_mono >= deadline_monotonic or not current_wall <= post_wall < effective_expiry:
+            raise ledger.BootstrapError("updater_trial_authorization_expired")
+
+    with ledger.writing(transaction_id):
+        ledger._write_record_staged(root, directory, ledger.ACTIVATION_RECORD, new_record, pre_replace_check=check_before_issue)
+        ledger.publish_volatile(root, "handoff", ledger.credential(new_record))
+
+    if trace is not None:
+        trace.append("write_ticket:ok")
+    return new_record
+
+
+def arm_prepared_trial(
+    root: Path,
+    releases: Path,
+    accepted: ledger.Slot,
+    target: ledger.Slot,
+    *,
+    authorization_sha256: str,
+    manifest_sha256: str,
+    expires_at_unix: int,
+    transaction_id: str | None = None,
+    ttl_seconds: int = DEFAULT_TRIAL_TTL_SECONDS,
+    boot_sha256: str | None = None,
+    now_monotonic: int | None = None,
+) -> dict:
+    """Persist watermark & one-time trial ticket while caller holds maintenance -> state_dir_lock.
+
+    Requires an external grant bound to the manifest and predecessor.
+    """
+    tx_id = transaction_id or f"tx-{authorization_sha256[:16]}"
+    directory = launcher._private_directory(root)
+    try:
+        with ledger.state_dir_lock_guard():
+            return _issue_trial_locked(
+                root,
+                directory,
+                releases,
+                accepted=accepted,
+                target=target,
+                transaction_id=tx_id,
+                authorization_sha256=authorization_sha256,
+                manifest_sha256=manifest_sha256,
+                ttl_seconds=ttl_seconds,
+                expires_at_unix=expires_at_unix,
+                boot_sha256=boot_sha256,
+                now_monotonic=now_monotonic,
+            )
+    finally:
+        os.close(directory)
+
+
+def issue_trial(
+    state_root: Path,
+    releases: Path,
+    *,
+    transaction_id: str,
+    candidate_version: str,
+    candidate_expected_sha256: str,
+    manifest_sha256: str,
+    authorization_sha256: str,
+    ttl_seconds: int = DEFAULT_TRIAL_TTL_SECONDS,
+    expires_at_unix: int | None = None,
+    host_root: Path = Path("/"),
+    maint_dir: Path | None = None,
+    check_systemd: bool = False,
+    ipc_unit: str = launcher.IPC_SERVICE,
+    recovery_unit: str = launcher.RECOVERY_SERVICE,
+    activate_unit: str = launcher.ACTIVATE_SERVICE,
+    allow_self_activate_unit: bool = False,
+    query_runner: Callable[[list[str], float], subprocess.CompletedProcess[str]] | None = None,
+    check_business_idle: Callable[[], None] | None = None,
+    boot_sha256: str | None = None,
+    now_monotonic: int | None = None,
+    lock_timeout_s: float = 2.0,
+    lock_trace: list[str] | None = None,
+) -> dict:
+    """Unified product ticket-issuing entrypoint (FIX-01 / FIX-03 / FIX-04 / R2-03).
+
+    Acquires maintenance_lock ONCE continuously across optional systemd switch-state query
+    and state_dir_lock ticket write (zero self-deadlock, zero check-to-write gap, zero
+    systemctl calls inside state_dir_lock), delegating ticket creation to _issue_trial_locked.
+    """
+    ledger._validate_tx_id(transaction_id)
+    _validate_ttl(ttl_seconds)
+    target = ledger.Slot.read({"version": candidate_version, "pyz_sha256": candidate_expected_sha256})
+    ledger._digest(manifest_sha256, "updater_manifest_digest_invalid")
+    ledger._digest(authorization_sha256, "updater_authorization_digest_invalid")
+    # Pre-check candidate slot outside locks.
+    launcher._verified_pyz(releases, target)
+
+    with registered_maintenance_idle(
+        host_root, maint_dir=maint_dir, timeout_s=lock_timeout_s, trace=lock_trace,
+    ):
+        if check_systemd:
+            if lock_trace is not None:
+                lock_trace.append("systemd_check:start")
+            query_systemd_switch_state(
+                ipc_unit=ipc_unit,
+                recovery_unit=recovery_unit,
+                activate_unit=activate_unit,
+                allow_self_activate_unit=allow_self_activate_unit,
+                query_runner=query_runner,
+            )
+            if lock_trace is not None:
+                lock_trace.append("systemd_check:ok")
+
+        with launcher._locked_state(state_root, timeout_s=lock_timeout_s, trace=lock_trace) as directory:
+            current = launcher._required_activation(directory)
+            accepted = ledger.Slot.read(current["accepted"])
+            return _issue_trial_locked(
+                state_root,
+                directory,
+                releases,
+                accepted=accepted,
+                target=target,
+                transaction_id=transaction_id,
+                authorization_sha256=authorization_sha256,
+                manifest_sha256=manifest_sha256,
+                ttl_seconds=ttl_seconds,
+                expires_at_unix=expires_at_unix,
+                boot_sha256=boot_sha256,
+                now_monotonic=now_monotonic,
+                check_business_idle=check_business_idle,
+                trace=lock_trace,
+            )
+
+
+def issue_trial_systemd_guarded(
+    state_root: Path,
+    releases: Path,
+    *,
+    transaction_id: str,
+    candidate_version: str,
+    candidate_expected_sha256: str,
+    manifest_sha256: str,
+    authorization_sha256: str,
+    ttl_seconds: int = DEFAULT_TRIAL_TTL_SECONDS,
+    expires_at_unix: int | None = None,
+    host_root: Path = Path("/"),
+    maint_dir: Path | None = None,
+    ipc_unit: str = launcher.IPC_SERVICE,
+    recovery_unit: str = launcher.RECOVERY_SERVICE,
+    activate_unit: str = launcher.ACTIVATE_SERVICE,
+    allow_self_activate_unit: bool = False,
+    query_runner: Callable[[list[str], float], subprocess.CompletedProcess[str]] | None = None,
+    check_business_idle: Callable[[], None] | None = None,
+    boot_sha256: str | None = None,
+    now_monotonic: int | None = None,
+    lock_timeout_s: float = 2.0,
+    lock_trace: list[str] | None = None,
+) -> dict:
+    """Systemd-guarded ticket issuance sharing the exact single core (_issue_trial_locked)."""
+    return issue_trial(
+        state_root,
+        releases,
+        transaction_id=transaction_id,
+        candidate_version=candidate_version,
+        candidate_expected_sha256=candidate_expected_sha256,
+        manifest_sha256=manifest_sha256,
+        authorization_sha256=authorization_sha256,
+        ttl_seconds=ttl_seconds,
+        expires_at_unix=expires_at_unix,
+        host_root=host_root,
+        maint_dir=maint_dir,
+        check_systemd=True,
+        ipc_unit=ipc_unit,
+        recovery_unit=recovery_unit,
+        activate_unit=activate_unit,
+        allow_self_activate_unit=allow_self_activate_unit,
+        query_runner=query_runner,
+        check_business_idle=check_business_idle,
+        boot_sha256=boot_sha256,
+        now_monotonic=now_monotonic,
+        lock_timeout_s=lock_timeout_s,
+        lock_trace=lock_trace,
+    )
+
 
 RELEASE_SCHEMA = "gh.n3w-t1-core-updater-release/1"
 TRUST_SCHEMA = "gh.n3w-t1-core-updater-trust/1"
@@ -147,7 +649,7 @@ def _read_member(archive: zipfile.ZipFile, entry: zipfile.ZipInfo, limit: int) -
 
 
 def _verify_payload(package: Path, release: dict) -> dict[str, bytes]:
-    from n3w_t1_core_updater_ha_recovery_deploy import ARCHIVE, DESTINATIONS, MANIFEST, SCHEMA
+    from n3w_t1_core_updater_artifact_contract import ARCHIVE, DESTINATIONS, MANIFEST, SCHEMA
 
     raw = _read_local_file(package / RECOVERY_PACKAGE, MAX_ARCHIVE_BYTES)
     if len(raw) != release["artifact_size_bytes"] or sha256_bytes(raw) != release["artifact_digest_sha256"]:
@@ -263,7 +765,12 @@ def check_updater_release(
 
 
 def _verify_bootstrap_enrollment(state_root: Path, host_root: Path) -> None:
-    from n3w_t1_core_updater_ha_recovery_deploy import ARCHIVE, BOOTSTRAP_INSTALL_SCHEMA, BOOTSTRAP_UNITS, DESTINATIONS
+    from n3w_t1_core_updater_artifact_contract import (
+        ARCHIVE,
+        BOOTSTRAP_INSTALL_SCHEMA,
+        BOOTSTRAP_UNITS,
+        DESTINATIONS,
+    )
 
     manifest = signed_object(
         read_local_release_input(state_root / "updater-bootstrap.json", limit=_LOCAL_POLICY_LIMIT, private=True),
@@ -280,8 +787,8 @@ def _verify_bootstrap_enrollment(state_root: Path, host_root: Path) -> None:
 
 
 def _stage_trial_pyz(releases: Path, version: str, payload: bytes) -> None:
+    from n3w_t1_core_updater_artifact_contract import ARCHIVE, _publish, _sync_directory, _validate_path
     from n3w_t1_core_updater_common import UpdaterError
-    from n3w_t1_core_updater_ha_recovery_deploy import ARCHIVE, _publish, _sync_directory, _validate_path
 
     destination = releases / version
     try:
@@ -325,17 +832,9 @@ def arm_local_updater_trial(
     - Acquires state_dir_lock ONLY at the end for millisecond-short re-verification of idle
       state, accepted slot, authorization bytes, anchored deadline, and atomic ticket publish.
     """
-    from n3w_t1_core_updater_bootstrap import (
-        DEFAULT_TRIAL_TTL_SECONDS,
-        TRIAL_AUTHORIZATION_RECORD,
-        BootstrapError,
-        Slot,
-        arm_prepared_trial,
-        query_systemd_switch_state,
-        read_accepted_slot,
-    )
+    from n3w_t1_core_updater_artifact_contract import ARCHIVE, DESTINATIONS, _validate_path
     from n3w_t1_core_updater_common import UpdaterError
-    from n3w_t1_core_updater_ha_recovery_deploy import ARCHIVE, DESTINATIONS, _validate_path
+    from n3w_t1_core_updater_startup_contract import TRIAL_AUTHORIZATION_RECORD, BootstrapError, Slot
     from n3w_t1_core_updater_v2_state import V2StateStore
 
     requested_ttl = DEFAULT_TRIAL_TTL_SECONDS if ttl_seconds is None else ttl_seconds
@@ -354,7 +853,7 @@ def arm_local_updater_trial(
 
         # Heavy preflight, OpenSSL verification, and candidate staging OUTSIDE state_dir_lock.
         try:
-            accepted, installed_pyz = read_accepted_slot(state_root, releases)
+            accepted, installed_pyz = launcher.read_accepted_slot(state_root, releases)
         except BootstrapError as error:
             raise UpdaterV2Error(str(error)) from error
 
@@ -392,7 +891,7 @@ def arm_local_updater_trial(
         with store.lock():
             store.require_idle_for_updater()
             try:
-                current_accepted, _ = read_accepted_slot(state_root, releases)
+                current_accepted, _ = launcher.read_accepted_slot(state_root, releases)
             except BootstrapError as error:
                 raise UpdaterV2Error(str(error)) from error
             if current_accepted != accepted:
@@ -424,7 +923,7 @@ def arm_local_updater_trial(
 
 def archive_verified_updater_release(release: VerifiedUpdaterRelease, archive_root: Path) -> Path:
     """Publish the signed metadata once, or confirm a byte-identical retry."""
-    from n3w_t1_core_updater_ha_recovery_deploy import _publish, _sync_directory
+    from n3w_t1_core_updater_artifact_contract import _publish, _sync_directory
 
     _version(release.updater_version)
     destination = archive_root / release.updater_version

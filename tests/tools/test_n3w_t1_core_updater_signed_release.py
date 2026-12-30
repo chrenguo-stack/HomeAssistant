@@ -17,6 +17,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 
+import n3w_t1_core_updater_candidate_runtime as candidate_runtime
 import n3w_t1_core_updater_ha_recovery_deploy as deploy
 import n3w_t1_core_updater_ha_recovery_startup as startup
 import n3w_t1_core_updater_signed_release as signing
@@ -321,7 +322,7 @@ def test_signed_candidate_streams_verified_archive_and_admits_exact_intent(signe
         write_record(path, content, mode)
 
     with monkeypatch.context() as patch:
-        patch.setattr(deploy, "_write_candidate_record", interrupt)
+        patch.setattr(candidate_runtime, "_write_candidate_record", interrupt)
         with pytest.raises(OSError, match="simulated signed pin interruption"):
             materialize()
     with pytest.raises(UpdaterV2Error, match="signed_release_pin_invalid"):

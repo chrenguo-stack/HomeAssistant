@@ -22,6 +22,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 
+import n3w_t1_core_updater_slot_entry as slot_entry
+import n3w_t1_core_updater_product_entry as product_callbacks
 import n3w_t1_core_updater_ha_mounted_media as mounted_media
 import n3w_t1_core_updater_ha_recovery_startup as recovery_startup
 import n3w_t1_core_updater_ha_usb as ha_usb_mod
@@ -784,7 +786,7 @@ def test_release_and_boot_reconcile_exact_predecessor(tmp_path, monkeypatch, cap
             assert checkpoint["predecessor_health_pending"] is True and checkpoint["phase"] == U9
             assert "target_release_step" not in checkpoint
             pending.setattr(runtime, "observe_predecessor_released", lambda _: pytest.fail("replayed image removal"))
-            assert recovery_startup.main(pending_only=True) == 0
+            assert recovery_startup.main(products=product_callbacks, pending_only=True) == 0
             assert json.loads(capsys.readouterr().out) == {"status": "RECOVERY_PREDECESSOR_HEALTH_PENDING"}
             assert store.read() == checkpoint and runtime.starts == 1
 
@@ -830,7 +832,7 @@ def test_boot_entry_resumes_only_the_bound_predecessor(tmp_path, monkeypatch, ca
     assert document["authorization_consumed"] is False
     if drift is None:
         # A timer wake can close the orphaned transaction without boot or USB.
-        assert recovery_startup.main(pending_only=True) == 0
+        assert recovery_startup.main(products=product_callbacks, pending_only=True) == 0
         assert json.loads(capsys.readouterr().out)["status"] == "ROLLED_BACK"
         assert runtime.starts == 1
         assert store.read()["status"] == "ROLLED_BACK"
@@ -944,7 +946,7 @@ def test_boot_reconciles_selected_data_rollback_and_waits_for_health(tmp_path, m
         with monkeypatch.context() as health:
             health.setattr(runtime, "verify_published_predecessor_health", health_pending)
             for tick in range(12):
-                assert recovery_startup.main(pending_only=bool(tick % 2)) == 0
+                assert recovery_startup.main(products=product_callbacks, pending_only=bool(tick % 2)) == 0
                 assert json.loads(capsys.readouterr().out) == {"status": expected}
                 existing = store.read()
                 assert existing["predecessor_health_pending"] is True
@@ -1361,7 +1363,8 @@ def _exercise_target_import(tmp_path, monkeypatch, capsys, fault, *, single_imag
         monkeypatch.setattr(recovery_startup, "LocalApprovedHaRelease", lambda *_: SimpleNamespace(
             resolve_homeassistant_release=lambda _: admission,
         ))
-        assert recovery_startup.cli(["--install-requested"]) == 0
+        monkeypatch.setattr("n3w_t1_core_updater_ha_ipc.require_ha_writes", lambda: None)
+        assert slot_entry.recovery_cli(["--install-requested"]) == 0
         assert json.loads(capsys.readouterr().out)["status"] == "NO_ADMITTED_INSTALL_REQUEST"
         def submit(action):
             return json.loads(ipc.handle(json.dumps({
@@ -1372,7 +1375,7 @@ def _exercise_target_import(tmp_path, monkeypatch, capsys, fault, *, single_imag
         assert submit("PREPARE")["accepted"] is True
         pending = store.read()
         assert pending["phase"] == U1
-        assert recovery_startup.cli(["--resume-pending"]) == 0
+        assert slot_entry.recovery_cli(["--resume-pending"]) == 0
         assert capsys.readouterr().out == "" and store.read() == pending
 
         original_run = runtime._run
@@ -1422,7 +1425,7 @@ def _exercise_target_import(tmp_path, monkeypatch, capsys, fault, *, single_imag
         assert prepare_path.stat().st_mode & 0o777 == 0o600
         assert store.read() == pending and not exports
         target_path.write_bytes(b"X" + candidate_data[1:])
-        assert recovery_startup.cli(["--resume-pending"]) == 1
+        assert slot_entry.recovery_cli(["--resume-pending"]) == 1
         assert json.loads(capsys.readouterr().out)["status"] == "RECOVERY_STARTUP_NEEDS_REVIEW"
         directory = usb.root / "N3W-OTA" / pending["transaction_id_sha256"]
         assert store.read()["phase"] == U3
@@ -1440,9 +1443,9 @@ def _exercise_target_import(tmp_path, monkeypatch, capsys, fault, *, single_imag
             interruption.setattr(recovery_startup, "HaUsbStateStore", lambda: store)
             interruption.setattr(store, "write", fail_ready)
             with pytest.raises(InterruptedPower):
-                recovery_startup.cli(["--resume-pending"])
+                slot_entry.recovery_cli(["--resume-pending"])
         assert store.read()["phase"] == U3 and exports == [CURRENT, CURRENT]
-        assert recovery_startup.cli(["--resume-pending"]) == 0
+        assert slot_entry.recovery_cli(["--resume-pending"]) == 0
         assert json.loads(capsys.readouterr().out)["status"] == "READY_TO_INSTALL"
         assert store.read()["phase"] == U4 and exports == [CURRENT, CURRENT, CURRENT]
         assert (directory / "target.tar").read_bytes() == candidate_data
@@ -1450,12 +1453,12 @@ def _exercise_target_import(tmp_path, monkeypatch, capsys, fault, *, single_imag
         assert target_path.read_bytes() == candidate_data
         assert customer_file.read_bytes() == b"keep this file"
         assert not loads and runtime.starts == runtime.rewrites == 0
-        assert recovery_startup.cli(["--resume-pending"]) == 0
+        assert slot_entry.recovery_cli(["--resume-pending"]) == 0
         assert capsys.readouterr().out == "" and store.read()["phase"] == U4
         assert submit("INSTALL")["accepted"] is True
         requested = store.read()
         assert requested["phase"] == U5
-        assert recovery_startup.cli(["--resume-pending"]) == 0
+        assert slot_entry.recovery_cli(["--resume-pending"]) == 0
         assert capsys.readouterr().out == "" and store.read() == requested
         assert runtime.starts == runtime.rewrites == 0
 
@@ -1472,7 +1475,7 @@ def _exercise_target_import(tmp_path, monkeypatch, capsys, fault, *, single_imag
         ):
             grant_path.write_text(json.dumps({**grant, **wrong}))
             grant_path.chmod(0o600)
-            assert recovery_startup.cli(["--install-requested"]) == 1
+            assert slot_entry.recovery_cli(["--install-requested"]) == 1
             assert json.loads(capsys.readouterr().out)["status"] == "INSTALL_NEEDS_REVIEW"
             assert runtime.running == {"broker", "manager", "homeassistant"}
             if store.read()["phase"] == U4:
@@ -1510,7 +1513,7 @@ def _exercise_target_import(tmp_path, monkeypatch, capsys, fault, *, single_imag
         good_signature = signature.read_bytes()
         bad_signature = b"x" * len(good_signature)
         signature.write_bytes(bad_signature)
-        assert recovery_startup.cli(["--install-requested"]) == 1
+        assert slot_entry.recovery_cli(["--install-requested"]) == 1
         assert json.loads(capsys.readouterr().out)["status"] == "INSTALL_NEEDS_REVIEW"
         assert runtime.running == {"broker", "manager", "homeassistant"}
         assert not loads and not stops and not store.read()["authorization_consumed"]
@@ -1526,7 +1529,7 @@ def _exercise_target_import(tmp_path, monkeypatch, capsys, fault, *, single_imag
         assert submit("INSTALL")["accepted"] is True
         with monkeypatch.context() as late:
             late.setattr(observer, "capture_baseline", signature_changes_before_stop)
-            assert recovery_startup.cli(["--install-requested"]) == 1
+            assert slot_entry.recovery_cli(["--install-requested"]) == 1
         assert json.loads(capsys.readouterr().out)["status"] == "INSTALL_NEEDS_REVIEW"
         refused = store.read()
         assert refused["phase"] == U4 and "predecessor_start" not in refused
@@ -1543,7 +1546,7 @@ def _exercise_target_import(tmp_path, monkeypatch, capsys, fault, *, single_imag
         assert submit("INSTALL")["accepted"] is True
         with monkeypatch.context() as late:
             late.setattr(observer, "capture_baseline", peer_drifts_before_stop)
-            assert recovery_startup.cli(["--install-requested"]) == 1
+            assert slot_entry.recovery_cli(["--install-requested"]) == 1
         assert json.loads(capsys.readouterr().out)["status"] == "INSTALL_NEEDS_REVIEW"
         refused = store.read()
         assert refused["phase"] == U4 and "predecessor_start" not in refused
@@ -1560,7 +1563,7 @@ def _exercise_target_import(tmp_path, monkeypatch, capsys, fault, *, single_imag
 
             assert submit("INSTALL")["accepted"] is True
             monkeypatch.setattr(provider, "create_consistent_backup", signature_changes_after_stop)
-            assert recovery_startup.cli(["--install-requested"]) == 1
+            assert slot_entry.recovery_cli(["--install-requested"]) == 1
             assert json.loads(capsys.readouterr().out)["status"] == "INSTALL_NEEDS_REVIEW"
             closed = store.read()
             assert closed["phase"] == U8 and closed["status"] == "ROLLED_BACK"
@@ -1571,13 +1574,13 @@ def _exercise_target_import(tmp_path, monkeypatch, capsys, fault, *, single_imag
             return
 
         assert submit("INSTALL")["accepted"] is True
-        assert recovery_startup.cli(["--resume-pending"]) == 0
+        assert slot_entry.recovery_cli(["--resume-pending"]) == 0
         assert json.loads(capsys.readouterr().out)["status"] == "COMMITTED"
         assert stops == [True]
         committed = store.read()
         assert committed["phase"] == U13A and committed["authorization_consumed"] is True
         assert loads == [TARGET] and target_starts == [U10]
-        assert recovery_startup.cli(["--install-requested"]) == 0
+        assert slot_entry.recovery_cli(["--install-requested"]) == 0
         assert json.loads(capsys.readouterr().out)["status"] == "NO_ADMITTED_INSTALL_REQUEST"
         assert store.read() == committed and loads == [TARGET]
         with store.lock():
@@ -1704,7 +1707,7 @@ def _exercise_target_import(tmp_path, monkeypatch, capsys, fault, *, single_imag
         return
     if fault == "after_target_observed":
         with store.lock():
-            assert recovery_startup.main(pending_only=True) == 0
+            assert recovery_startup.main(products=product_callbacks, pending_only=True) == 0
         assert capsys.readouterr().out == ""
         assert store.read() == started and runtime.starts == 1
 
@@ -1717,7 +1720,7 @@ def _exercise_target_import(tmp_path, monkeypatch, capsys, fault, *, single_imag
 
             patch.setattr(runtime, "mounted_recovery_provider", absent_media)
             patch.setattr(runtime, "mount_original_for_recovery", absent_media)
-            assert recovery_startup.main(pending_only=fault == "after_target_observed") == 0
+            assert recovery_startup.main(products=product_callbacks, pending_only=fault == "after_target_observed") == 0
             assert json.loads(capsys.readouterr().out) == {"status": "RECOVERY_MEDIA_REQUIRED"}
         if single_image:
             assert not target_releases and loaded_target is not None
@@ -1750,7 +1753,7 @@ def _exercise_target_import(tmp_path, monkeypatch, capsys, fault, *, single_imag
             with pytest.raises(InterruptedPower):
                 recovery_startup.main()
             monkeypatch.setattr(runtime, "mounted_recovery_provider", lambda *_a, **_kw: pytest.fail("old reload replayed"))
-        assert recovery_startup.main(pending_only=bool(store.read()["recovery_required"])) == 0
+        assert recovery_startup.main(products=product_callbacks, pending_only=bool(store.read()["recovery_required"])) == 0
         assert json.loads(capsys.readouterr().out) == {"status": "ROLLED_BACK"}
     assert store.read()["phase"] == U13B
     assert ("ha_data_restore" in store.read()) is data_rollback
@@ -1890,9 +1893,9 @@ def test_boot_restores_a_released_predecessor_from_bound_media(tmp_path, monkeyp
     assert runtime.starts == runtime.rewrites == 0
 
     with store.lock():
-        assert recovery_startup.main(pending_only=True) == 0
+        assert recovery_startup.main(products=product_callbacks, pending_only=True) == 0
         assert capsys.readouterr().out == ""
-    assert recovery_startup.main(pending_only=True) == 0
+    assert recovery_startup.main(products=product_callbacks, pending_only=True) == 0
     assert json.loads(capsys.readouterr().out) == {"status": "RECOVERY_MEDIA_REQUIRED"}
     assert not commands and store.read() == pending
     partition["uuid"] = USB_UUID
@@ -1907,7 +1910,7 @@ def test_boot_restores_a_released_predecessor_from_bound_media(tmp_path, monkeyp
         source.read()
 
     monkeypatch.setattr(runtime, "_load_ha_image", changed_after_precheck)
-    assert recovery_startup.main(pending_only=True) == 1
+    assert recovery_startup.main(products=product_callbacks, pending_only=True) == 1
     assert json.loads(capsys.readouterr().out) == {"status": "RECOVERY_STARTUP_NEEDS_REVIEW"}
     assert sent == [original[:mounted_media.ARCHIVE_BLOCK_BYTES]]
     load_intent = store.read()
@@ -1924,7 +1927,7 @@ def test_boot_restores_a_released_predecessor_from_bound_media(tmp_path, monkeyp
 
     monkeypatch.setattr(runtime, "_load_ha_image", load)
     with pytest.raises(InterruptedPower):
-        recovery_startup.main(pending_only=True)
+        recovery_startup.main(products=product_callbacks, pending_only=True)
     assert resident and store.read() == load_intent
     assert runtime.starts == runtime.rewrites == 0
     assert commands == ["mount", "umount"] * 2 and not mountpoint.exists()
@@ -1950,7 +1953,7 @@ def test_boot_restores_a_released_predecessor_from_bound_media(tmp_path, monkeyp
         assert unavailable["accepted"] is False and unavailable["code"] == "ota_host_rejected"
         assert unavailable["error_code"] == "ota_host_status_unavailable"
         assert store.read() == load_intent
-        assert recovery_startup.main(pending_only=True) == 0
+        assert recovery_startup.main(products=product_callbacks, pending_only=True) == 0
         assert json.loads(dispatcher.handle(request)) == unavailable
     assert json.loads(capsys.readouterr().out) == {"status": "ROLLED_BACK"}
     restored = json.loads(dispatcher.handle(request))
@@ -1959,7 +1962,7 @@ def test_boot_restores_a_released_predecessor_from_bound_media(tmp_path, monkeyp
     assert store.read()["status"] == "ROLLED_BACK"
     assert store.read()["authorization_id_sha256"] == cutover["authorization_id_sha256"]
     assert runtime.starts == runtime.rewrites == 1
-    assert recovery_startup.main(pending_only=True) == 0
+    assert recovery_startup.main(products=product_callbacks, pending_only=True) == 0
     assert capsys.readouterr().out == ""
     assert runtime.starts == runtime.rewrites == 1 and commands == ["mount", "umount"] * 2
 
@@ -2646,8 +2649,10 @@ class InstallMaterialFixture:
     ],
 )
 def test_ipc_install_request_reaches_qualified_recovery_point(
-    tmp_path, drift, expected, expected_phase
+    tmp_path, drift, expected, expected_phase, monkeypatch
 ):
+    # Exercise the frozen engine behind the first-release write policy.
+    monkeypatch.setattr("n3w_t1_core_updater_ha_ipc.require_ha_writes", lambda: None)
     current, media, docker, ha, target = prepare_to_u4(tmp_path)
     predecessor = docker.verify_predecessor(media, docker.export_predecessor(media))
     store = HaUsbStateStore(tmp_path / "state")
@@ -2669,7 +2674,7 @@ def test_ipc_install_request_reaches_qualified_recovery_point(
     executor = HaUsbIpcExecutor(
         store=store, admission_resolver=resolver, install_ready=install_ready
     )
-    dispatcher = HaUsbIpcDispatcher(executor)
+    dispatcher = HaUsbIpcDispatcher(executor, product_handler=product_callbacks.handle_ipc)
     response = json.loads(dispatcher.handle(json.dumps({
         "schema": REQUEST_SCHEMA, "operation": "submit", "action": "INSTALL",
         "target_release_id": release,
@@ -2991,7 +2996,7 @@ def test_status_publishes_committed_version_and_survives_next_prepare_interrupti
     )
     store = HaUsbStateStore(tmp_path / "projection-state")
     executor = HaUsbIpcExecutor(store=store, admission_resolver=None)
-    dispatcher = HaUsbIpcDispatcher(executor)
+    dispatcher = HaUsbIpcDispatcher(executor, product_handler=product_callbacks.handle_ipc)
 
     def status(operation=VERSIONED_STATUS_OPERATION):
         request = {"schema": REQUEST_SCHEMA, "operation": operation}
@@ -3384,7 +3389,7 @@ def test_u11_pending_acceptance_main_reentry_and_boot_takeover(
     if scenario == "wait_then_commit":
         # Before deadline: timer reentry must wait without rolling back or burning attempts.
         now[0] = retry_after - 1
-        assert recovery_startup.main(pending_only=True) == 0
+        assert recovery_startup.main(products=product_callbacks, pending_only=True) == 0
         captured = capsys.readouterr()
         assert json.loads(captured.out) == {"status": "TARGET_ACCEPTANCE_WAITING"}
         assert captured.err == ""
@@ -3394,7 +3399,7 @@ def test_u11_pending_acceptance_main_reentry_and_boot_takeover(
         # After deadline with healthy target: timer reentry completes Attempt 2 and commits U13A.
         now[0] = retry_after
         verdict_mode[0] = "pass"
-        assert recovery_startup.main(pending_only=True) == 0
+        assert recovery_startup.main(products=product_callbacks, pending_only=True) == 0
         captured = capsys.readouterr()
         assert json.loads(captured.out) == {"status": "COMMITTED"}
         assert captured.err == ""
@@ -3409,15 +3414,15 @@ def test_u11_pending_acceptance_main_reentry_and_boot_takeover(
         assert loads == [TARGET]
 
         # Idempotent subsequent timer & startup calls after commit.
-        assert recovery_startup.main(pending_only=True) == 0
+        assert recovery_startup.main(products=product_callbacks, pending_only=True) == 0
         assert capsys.readouterr().out == ""
-        assert recovery_startup.main(pending_only=False) == 0
+        assert recovery_startup.main(products=product_callbacks, pending_only=False) == 0
         assert store.read() == committed
         return
 
     if scenario == "retry_then_exhaust_rollback":
         now[0] = retry_after
-        assert recovery_startup.main(pending_only=True) == 0
+        assert recovery_startup.main(products=product_callbacks, pending_only=True) == 0
         captured = capsys.readouterr()
         assert json.loads(captured.out) == {"status": "TARGET_ACCEPTANCE_PENDING"}
         assert captured.err == ""
@@ -3430,7 +3435,7 @@ def test_u11_pending_acceptance_main_reentry_and_boot_takeover(
         assert retry_after_2 == now[0] + ha_usb_mod.HA_ACCEPTANCE_RETRY_SECONDS
 
         now[0] = retry_after_2
-        assert recovery_startup.main(pending_only=True) == 0
+        assert recovery_startup.main(products=product_callbacks, pending_only=True) == 0
         captured = capsys.readouterr()
         assert json.loads(captured.out) == {"status": "ROLLED_BACK"}
         assert captured.err == ""
@@ -3448,7 +3453,7 @@ def test_u11_pending_acceptance_main_reentry_and_boot_takeover(
     if scenario == "retry_then_proven_fail_rollback":
         now[0] = retry_after
         verdict_mode[0] = "proven_fail"
-        assert recovery_startup.main(pending_only=True) == 0
+        assert recovery_startup.main(products=product_callbacks, pending_only=True) == 0
         captured = capsys.readouterr()
         assert json.loads(captured.out) == {"status": "ROLLED_BACK"}
         assert captured.err == ""
@@ -3466,7 +3471,7 @@ def test_u11_pending_acceptance_main_reentry_and_boot_takeover(
     if scenario == "boot_takeover_rollback":
         # Power loss during U11 retry window: boot recovery (pending_only=False) must strip
         # retry_after_unix before writing recovery_required=True and cleanly roll back to U13B.
-        assert recovery_startup.main(pending_only=False) == 0
+        assert recovery_startup.main(products=product_callbacks, pending_only=False) == 0
         captured = capsys.readouterr()
         assert json.loads(captured.out) == {"status": "ROLLED_BACK"}
         assert captured.err == ""
@@ -3487,7 +3492,7 @@ def test_u11_pending_acceptance_main_reentry_and_boot_takeover(
 
             missing_usb.setattr(runtime, "mounted_recovery_provider", absent_media)
             missing_usb.setattr(runtime, "mount_original_for_recovery", absent_media)
-            assert recovery_startup.main(pending_only=False) == 0
+            assert recovery_startup.main(products=product_callbacks, pending_only=False) == 0
             captured = capsys.readouterr()
             assert json.loads(captured.out) == {"status": "RECOVERY_MEDIA_REQUIRED"}
             assert captured.err == ""
@@ -3500,7 +3505,7 @@ def test_u11_pending_acceptance_main_reentry_and_boot_takeover(
         # Once USB is reattached, timer reentry sees recovery_required=True and finishes rollback.
         now[0] = retry_after
         verdict_mode[0] = "pass"
-        assert recovery_startup.main(pending_only=True) == 0
+        assert recovery_startup.main(products=product_callbacks, pending_only=True) == 0
         captured = capsys.readouterr()
         assert json.loads(captured.out) == {"status": "ROLLED_BACK"}
         assert captured.err == ""
@@ -3520,7 +3525,7 @@ def test_u11_pending_acceptance_main_reentry_and_boot_takeover(
     store.write({**attempt1, "recovery_required": True, "target_acceptance": state_without_retry})
     now[0] = retry_after
     verdict_mode[0] = "pass"
-    assert recovery_startup.main(pending_only=True) == 0
+    assert recovery_startup.main(products=product_callbacks, pending_only=True) == 0
     captured = capsys.readouterr()
     assert json.loads(captured.out) == {"status": "ROLLED_BACK"}
     assert captured.err == ""
