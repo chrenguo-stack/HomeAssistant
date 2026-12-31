@@ -581,6 +581,9 @@ def activate_candidate_runtime(
     runtime: LocalHaPredecessorRuntime | None = None,
     systemctl=_systemctl,
     render=_render_candidate_compose,
+    before_cutover: Callable[[], None] | None = None,
+    after_start_check: Callable[[], None] | None = None,
+    after_rollback: Callable[[], None] | None = None,
 ) -> dict[str, object]:
     """Activate the exact monitoring/OTA runtime before a business HA transaction exists."""
     preflight = check_candidate_activation(
@@ -628,6 +631,9 @@ def activate_candidate_runtime(
             expected_runtime = copy.deepcopy(staged)
             _verify_candidate_delta(active, copy.deepcopy(staged), version)
 
+        if before_cutover is not None:
+            before_cutover()
+
         env_written = False
         candidate_written = False
         try:
@@ -662,6 +668,8 @@ def activate_candidate_runtime(
             })
             if after_binding["images"] != before_binding["images"]:
                 raise UpdaterError("ha_recovery_candidate_runtime_image_drift")
+            if after_start_check is not None:
+                after_start_check()
             if runtime.candidate_manager_monitoring_self_test_available() is not True:
                 raise UpdaterError("ha_recovery_candidate_manager_monitoring_self_test_unavailable")
             monitoring_digest = _activation_monitoring_digest(runtime)
@@ -695,6 +703,11 @@ def activate_candidate_runtime(
                         raise UpdaterError("ha_recovery_candidate_original_runtime_restore_drift")
             except Exception as restore_error:
                 raise UpdaterError("ha_recovery_candidate_activation_rollback_failed") from restore_error
+            if after_rollback is not None:
+                try:
+                    after_rollback()
+                except Exception as role_rollback_error:
+                    raise role_rollback_error from error
             raise error
 
     return {
@@ -1106,22 +1119,299 @@ def _installed_targets(root, payload):
     return targets
 
 
-def _sync_factory_roles(image: str, system_id: str) -> None:
+# Transient, non-secret per-activation rollback backup inside existing STATE_ROOT_V2
+# (0o700 dir, 0o600 file). This is NOT a new persistent authorization ledger:
+# - Relationship to existing deployment backup: activate_candidate_runtime() owns the
+#   local compose/env deployment backup and rollback; factory-ota-role-diff.json pairs with
+#   it for the remote broker DynSec role-mutation window by recording exact pre/post ACL
+#   sets (original_acls, existing_ota_acls, added_acls, expected_after_acls) before sync.
+# - Lifecycle: created only while a role mutation is active ("syncing" -> "applied"),
+#   deleted immediately after verified activation (CANDIDATE_RUNTIME_ACTIVATED /
+#   REGISTERED_RUNTIME_VERIFIED) or verified rollback ("rolling_back" -> unlink), and
+#   retained on disk only after a crash, interrupted run, failed monitoring on an
+#   already-enabled host, or external DynSec drift for fail-closed re-entry reconciliation.
+FACTORY_ROLE_DIFF_RECORD = "factory-ota-role-diff.json"
+FACTORY_ROLE_DIFF_RECORD_SCHEMA = "gh.n3w-t1-factory-role-diff-backup/1"
+OTA_ROLE_DIFF_SCHEMA = "gh.n3w.t1-ota-role-diff/1"
+FACTORY_ROLE_DIFF_PHASES = frozenset({"syncing", "applied", "rolling_back"})
+FACTORY_ROLE_SERVICES = ("manager", "homeassistant")
+_ROLE_DIFF_LIMIT = 262144
+
+
+def _validate_acl_list(value: object) -> set[tuple[str, str, bool, int]]:
+    if not isinstance(value, list):
+        raise UpdaterError("factory_role_diff_invalid")
+    entries: set[tuple[str, str, bool, int]] = set()
+    for item in value:
+        if not isinstance(item, dict) or set(item) != {"acltype", "topic", "allow", "priority"}:
+            raise UpdaterError("factory_role_diff_invalid")
+        acl_type = item["acltype"]
+        topic = item["topic"]
+        allow = item["allow"]
+        priority = item["priority"]
+        if (
+            not isinstance(acl_type, str)
+            or not isinstance(topic, str)
+            or not isinstance(allow, bool)
+            or not isinstance(priority, int)
+            or isinstance(priority, bool)
+        ):
+            raise UpdaterError("factory_role_diff_invalid")
+        entry = (acl_type, topic, allow, priority)
+        if entry in entries:
+            raise UpdaterError("factory_role_diff_invalid")
+        entries.add(entry)
+    return entries
+
+
+def _validate_ota_role_diff(role_diff: object, *, system_id: str) -> dict:
+    if (
+        not isinstance(role_diff, dict)
+        or role_diff.get("schema") != OTA_ROLE_DIFF_SCHEMA
+        or role_diff.get("system_id") != system_id
+        or role_diff.get("secret_values_included") is not False
+    ):
+        raise UpdaterError("factory_role_diff_invalid")
+    roles = role_diff.get("roles")
+    if not isinstance(roles, dict) or set(roles) != set(FACTORY_ROLE_SERVICES):
+        raise UpdaterError("factory_role_diff_invalid")
+    for service in FACTORY_ROLE_SERVICES:
+        entry = roles[service]
+        expected_role = f"gh-service-{system_id}-{service}"
+        if not isinstance(entry, dict) or entry.get("rolename") != expected_role:
+            raise UpdaterError("factory_role_diff_invalid")
+        original = _validate_acl_list(entry.get("original_acls"))
+        existing_ota = _validate_acl_list(entry.get("existing_ota_acls"))
+        added = _validate_acl_list(entry.get("added_acls"))
+        expected_after = _validate_acl_list(entry.get("expected_after_acls"))
+        if (
+            not original.isdisjoint(added)
+            or not existing_ota <= original
+            or expected_after != (original | added)
+        ):
+            raise UpdaterError("factory_role_diff_invalid")
+    return role_diff
+
+
+def _read_factory_role_diff(state: Path, *, system_id: str) -> dict | None:
+    import n3w_t1_core_updater_bootstrap as boot
+
+    if not os.path.lexists(state):
+        return None
+    try:
+        dir_fd = boot._private_directory(state)
+    except Exception as error:
+        raise UpdaterError("factory_role_diff_invalid") from error
+    fd = -1
+    try:
+        try:
+            fd = os.open(FACTORY_ROLE_DIFF_RECORD, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return None
+        except OSError as error:
+            raise UpdaterError("factory_role_diff_invalid") from error
+        entry = os.fstat(fd)
+        if (
+            not stat.S_ISREG(entry.st_mode)
+            or entry.st_nlink != 1
+            or entry.st_uid != os.geteuid()
+            or stat.S_IMODE(entry.st_mode) != 0o600
+            or entry.st_size > _ROLE_DIFF_LIMIT
+        ):
+            raise UpdaterError("factory_role_diff_invalid")
+        with os.fdopen(fd, "rb") as stream:
+            fd = -1
+            record = json.load(stream, object_pairs_hook=boot._unique_fields)
+    except UpdaterError:
+        raise
+    except Exception as error:
+        raise UpdaterError("factory_role_diff_invalid") from error
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        os.close(dir_fd)
+    if (
+        not isinstance(record, dict)
+        or record.get("schema") != FACTORY_ROLE_DIFF_RECORD_SCHEMA
+        or record.get("system_id") != system_id
+        or record.get("phase") not in FACTORY_ROLE_DIFF_PHASES
+        or record.get("secret_values_included") is not False
+    ):
+        raise UpdaterError("factory_role_diff_invalid")
+    _validate_ota_role_diff(record.get("role_diff"), system_id=system_id)
+    return record
+
+
+def _write_factory_role_diff(state: Path, *, system_id: str, phase: str, role_diff: dict) -> None:
+    import n3w_t1_core_updater_bootstrap as boot
+
+    if phase not in FACTORY_ROLE_DIFF_PHASES:
+        raise UpdaterError("factory_role_diff_invalid")
+    _validate_ota_role_diff(role_diff, system_id=system_id)
+    record = {
+        "schema": FACTORY_ROLE_DIFF_RECORD_SCHEMA,
+        "system_id": system_id,
+        "phase": phase,
+        "secret_values_included": False,
+        "role_diff": role_diff,
+    }
+    fd = boot._private_directory(state)
+    try:
+        boot._write_record(state, fd, FACTORY_ROLE_DIFF_RECORD, record)
+    finally:
+        os.close(fd)
+
+
+def _remove_factory_role_diff(state: Path) -> None:
+    import n3w_t1_core_updater_bootstrap as boot
+
+    if not os.path.lexists(state / FACTORY_ROLE_DIFF_RECORD):
+        return
+    fd = boot._private_directory(state)
+    try:
+        try:
+            os.unlink(FACTORY_ROLE_DIFF_RECORD, dir_fd=fd)
+        except FileNotFoundError:
+            pass
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _factory_role_docker_command(
+    image: str, script: str, *args: str, interactive: bool = False,
+) -> tuple[str, ...]:
     broker_host = os.environ.get("GH_BROKER_TLS_HOST")
-    command = (
-        DOCKER_BIN, "run", "--rm", "--pull=never", "--network=host",
+    return (
+        DOCKER_BIN, "run", "--rm",
+        *(["-i"] if interactive else []),
+        "--pull=never", "--network=host",
         *(["--env", f"GH_BROKER_TLS_HOST={broker_host}"] if broker_host else []),
         "--add-host=armbian:127.0.0.1", "--read-only", "--cap-drop=ALL", "--user=0:0",
         "--security-opt=no-new-privileges",
         "--mount=type=bind,src=/opt/greenhouse-secrets/broker/dynsec-admin-password,dst=/run/admin,readonly",
         "--mount=type=bind,src=/etc/n3wfc4/tls/ca.pem,dst=/run/ca.pem,readonly",
-        "--entrypoint=python", image, "-I", "-c",
-        ("import sys; from greenhouse_manager.bootstrap.fresh_broker import sync_factory_roles; "
-         "sync_factory_roles(sys.argv[1])"), system_id,
+        "--entrypoint=python", image, "-I", "-c", script, *args,
     )
-    completed = subprocess.run(command, check=False, timeout=120)
+
+
+def _plan_factory_roles(image: str, system_id: str) -> dict:
+    command = _factory_role_docker_command(
+        image,
+        ("import json, sys; from greenhouse_manager.bootstrap.fresh_broker import plan_factory_roles; "
+         "print(json.dumps(plan_factory_roles(sys.argv[1]), sort_keys=True))"),
+        system_id,
+    )
+    completed = subprocess.run(command, check=False, capture_output=True, text=True, timeout=120)
     if completed.returncode != 0:
         raise UpdaterError("factory_role_sync_failed")
+    try:
+        document = json.loads(completed.stdout)
+    except json.JSONDecodeError as error:
+        raise UpdaterError("factory_role_diff_invalid") from error
+    return _validate_ota_role_diff(document, system_id=system_id)
+
+
+def _extract_drift_report(stderr: str) -> dict | None:
+    lines = [line for line in stderr.strip().splitlines() if line.strip()]
+    if not lines:
+        return None
+    try:
+        payload = json.loads(lines[-1])
+    except json.JSONDecodeError:
+        return None
+    if isinstance(payload, dict) and isinstance(payload.get("report"), dict):
+        return payload["report"]
+    return None
+
+
+def _sync_factory_roles(image: str, system_id: str, *, expected_diff: dict | None = None) -> dict:
+    if expected_diff is None:
+        command = _factory_role_docker_command(
+            image,
+            ("import json, sys; from greenhouse_manager.bootstrap.fresh_broker import sync_factory_roles; "
+             "print(json.dumps(sync_factory_roles(sys.argv[1]), sort_keys=True))"),
+            system_id,
+        )
+        completed = subprocess.run(command, check=False, capture_output=True, text=True, timeout=120)
+    else:
+        _validate_ota_role_diff(expected_diff, system_id=system_id)
+        command = _factory_role_docker_command(
+            image,
+            ("import json, sys; from greenhouse_manager.bootstrap.fresh_broker import "
+             "OtaRoleRollbackDriftError, sync_factory_roles; "
+             "try:\n"
+             "    print(json.dumps(sync_factory_roles(sys.argv[1], expected_diff=json.load(sys.stdin)), sort_keys=True))\n"
+             "except OtaRoleRollbackDriftError as err:\n"
+             "    print(json.dumps({'error': err.code, 'report': err.report}, sort_keys=True), file=sys.stderr)\n"
+             "    raise SystemExit(3)\n"),
+            system_id,
+            interactive=True,
+        )
+        completed = subprocess.run(
+            command, input=json.dumps(expected_diff, sort_keys=True),
+            check=False, capture_output=True, text=True, timeout=120,
+        )
+    if completed.returncode != 0:
+        stderr = completed.stderr or ""
+        if completed.returncode == 3 or "ota_role_external_drift" in stderr:
+            error = UpdaterError("factory_role_external_drift")
+            report = _extract_drift_report(stderr)
+            if report is not None:
+                error.drift_report = report  # type: ignore[attr-defined]
+            raise error
+        raise UpdaterError("factory_role_sync_failed")
+    try:
+        document = json.loads(completed.stdout)
+    except json.JSONDecodeError as error:
+        raise UpdaterError("factory_role_diff_invalid") from error
+    return _validate_ota_role_diff(document, system_id=system_id)
+
+
+def _rollback_factory_roles(
+    image: str, system_id: str, role_diff: dict, *, allow_partial_applied: bool = False,
+) -> dict:
+    _validate_ota_role_diff(role_diff, system_id=system_id)
+    command = _factory_role_docker_command(
+        image,
+        ("import json, sys; from greenhouse_manager.bootstrap.fresh_broker import "
+         "FreshBrokerBootstrapError, OtaRoleRollbackDriftError, rollback_factory_roles; "
+         "allow_partial = sys.argv[2] == '1';\n"
+         "try:\n"
+         "    result = rollback_factory_roles(sys.argv[1], json.load(sys.stdin), allow_partial_applied=allow_partial)\n"
+         "except OtaRoleRollbackDriftError as err:\n"
+         "    print(json.dumps({'error': err.code, 'report': err.report}, sort_keys=True), file=sys.stderr)\n"
+         "    raise SystemExit(3)\n"
+         "except FreshBrokerBootstrapError as err:\n"
+         "    print(str(err), file=sys.stderr)\n"
+         "    raise SystemExit(2)\n"
+         "print(json.dumps(result, sort_keys=True))\n"),
+        system_id,
+        "1" if allow_partial_applied else "0",
+        interactive=True,
+    )
+    completed = subprocess.run(
+        command, input=json.dumps(role_diff, sort_keys=True),
+        check=False, capture_output=True, text=True, timeout=120,
+    )
+    if completed.returncode != 0:
+        stderr = completed.stderr or ""
+        if completed.returncode == 3 or "ota_role_external_drift" in stderr:
+            error = UpdaterError("factory_role_external_drift")
+            report = _extract_drift_report(stderr)
+            if report is not None:
+                error.drift_report = report  # type: ignore[attr-defined]
+            raise error
+        if "ota_role_rollback_unverified" in stderr:
+            raise UpdaterError("factory_role_rollback_unverified")
+        raise UpdaterError("factory_role_rollback_failed")
+    try:
+        result = json.loads(completed.stdout)
+    except json.JSONDecodeError as error:
+        raise UpdaterError("factory_role_rollback_unverified") from error
+    if not isinstance(result, dict) or result.get("restored") is not True or result.get("system_id") != system_id:
+        raise UpdaterError("factory_role_rollback_unverified")
+    return result
 
 
 def _factory_ready(systemctl):
@@ -1141,11 +1431,13 @@ def _factory_ready(systemctl):
 
 
 def install_factory(package, authority, *, root=Path("/"), systemctl=_systemctl, runtime=None,
-                    machine=None, render=_render_candidate_compose, sync_roles=_sync_factory_roles):
+                    machine=None, render=_render_candidate_compose, sync_roles=_sync_factory_roles,
+                    plan_roles=None, rollback_roles=None):
     import n3w_t1_core_updater_bootstrap as boot
 
     if runtime is None:
         runtime = LocalHaPredecessorRuntime(allow_pre_reboot_deferred_units=True)
+    state = root / STATE_ROOT_V2.relative_to("/")
     blank_host = not os.path.lexists(root / boot.STATE_ROOT.relative_to("/") / boot.ACTIVATION_RECORD)
     with boot.registered_maintenance_idle(root, allow_missing_on_blank_host=blank_host), tempfile.TemporaryDirectory(prefix="t1-factory-") as temp:
         work = Path(temp)
@@ -1162,6 +1454,57 @@ def install_factory(package, authority, *, root=Path("/"), systemctl=_systemctl,
                 or (enabled and not registered)
                 or (not enabled and manager["image_id"] != binding["manager_image_id"])):
             raise UpdaterError("factory_manager_binding_invalid")
+
+        use_default_roles = sync_roles is _sync_factory_roles
+        plan_fn = _plan_factory_roles if (plan_roles is None and use_default_roles) else plan_roles
+        rollback_fn = _rollback_factory_roles if (rollback_roles is None and use_default_roles) else rollback_roles
+
+        def _invoke_role_rollback(
+            role_diff: dict, *, allow_partial_applied: bool, primary_error: Exception | None = None,
+        ) -> None:
+            if rollback_fn is None:
+                raise UpdaterError("factory_role_rollback_failed") from primary_error
+            _write_factory_role_diff(state, system_id=system_id, phase="rolling_back", role_diff=role_diff)
+            try:
+                result = rollback_fn(
+                    binding["manager_image_id"],
+                    system_id,
+                    role_diff,
+                    allow_partial_applied=allow_partial_applied,
+                )
+            except UpdaterError as error:
+                if primary_error is not None and error.__cause__ is None:
+                    raise error from primary_error
+                raise
+            except Exception as error:
+                cause = primary_error or error
+                if getattr(error, "code", None) == "ota_role_external_drift" or "ota_role_external_drift" in str(error):
+                    wrapped = UpdaterError("factory_role_external_drift")
+                    if hasattr(error, "report"):
+                        wrapped.drift_report = error.report  # type: ignore[attr-defined]
+                    raise wrapped from cause
+                if "ota_role_rollback_unverified" in str(error):
+                    raise UpdaterError("factory_role_rollback_unverified") from cause
+                raise UpdaterError("factory_role_rollback_failed") from cause
+            if result is not None and (
+                not isinstance(result, dict)
+                or result.get("restored") is not True
+                or result.get("system_id") != system_id
+            ):
+                raise UpdaterError("factory_role_rollback_unverified") from primary_error
+            _remove_factory_role_diff(state)
+
+        pending_diff_record = _read_factory_role_diff(state, system_id=system_id)
+        if pending_diff_record is not None:
+            if not enabled:
+                _invoke_role_rollback(
+                    pending_diff_record["role_diff"],
+                    allow_partial_applied=pending_diff_record["phase"] != "applied",
+                )
+                pending_diff_record = None
+            elif pending_diff_record["phase"] != "applied":
+                raise UpdaterError("factory_role_diff_invalid")
+
         _enroll_factory(root, payload, files, manifest, slot, trust)
         recovery = work / "recovery"
         digest = binding["recovery"]
@@ -1174,34 +1517,151 @@ def install_factory(package, authority, *, root=Path("/"), systemctl=_systemctl,
                 raise UpdaterError("factory_unit_unverified")
         systemctl("start", IPC_SOCKET_UNIT, RECOVERY_TIMER, BOOTSTRAP_ENABLED_UNITS[1])
         _factory_ready(systemctl)
-        boot.HostRuntime._run(
-            (sys.executable, "-I", str(root / DESTINATIONS[ARCHIVE]), "--probe-updater-ipc"),
-            timeout=5, user=MANAGER_PEER_UID, group=MANAGER_PEER_UID, extra_groups=(),
-        )
 
-        def verify():
-            if enabled:
-                observed = render(active)["services"]
-                version = ha_image_version(runtime._runtime("homeassistant")["image_ref"])
-                if (not version or any(config.get(k) != v for k, v in _candidate_settings(version).items())
-                        or observed["homeassistant"]["environment"].get("GH_SYSTEM_ID") != system_id):
-                    raise UpdaterError("factory_environment_drift")
-                _matching_read_only_bind(observed["homeassistant"]["volumes"],
-                                         f"/{DESTINATIONS[MONITORING_CONFIG]}", HA_CONFIG_TARGET,
-                                         "factory_monitoring_config_invalid")
-                for service, target in (("manager", str(IPC_SOCKET.parent)), ("homeassistant", MONITORING_TARGET)):
-                    _matching_read_only_bind(observed[service]["volumes"], (
-                        str(IPC_SOCKET.parent) if service == "manager" else str(MONITORING_DESTINATION)
-                    ), target, "factory_mount_invalid")
+        def _probe_ipc() -> None:
+            boot.HostRuntime._run(
+                (sys.executable, "-I", str(root / DESTINATIONS[ARCHIVE]), "--probe-updater-ipc"),
+                timeout=5, user=MANAGER_PEER_UID, group=MANAGER_PEER_UID, extra_groups=(),
+            )
+
+        _probe_ipc()
+
+        def _sync_roles_with_backup() -> dict | None:
+            if plan_fn is not None:
+                planned = _validate_ota_role_diff(
+                    plan_fn(binding["manager_image_id"], system_id),
+                    system_id=system_id,
+                )
+                _write_factory_role_diff(state, system_id=system_id, phase="syncing", role_diff=planned)
+                try:
+                    if sync_roles is _sync_factory_roles:
+                        returned = sync_roles(binding["manager_image_id"], system_id, expected_diff=planned)
+                    else:
+                        returned = sync_roles(binding["manager_image_id"], system_id)
+                except Exception as sync_error:
+                    if rollback_fn is not None:
+                        _invoke_role_rollback(planned, allow_partial_applied=True, primary_error=sync_error)
+                    raise
+                if returned is not None:
+                    _validate_ota_role_diff(returned, system_id=system_id)
+                    if returned != planned:
+                        if rollback_fn is not None:
+                            _invoke_role_rollback(planned, allow_partial_applied=True)
+                        raise UpdaterError("factory_role_external_drift")
+                _write_factory_role_diff(state, system_id=system_id, phase="applied", role_diff=planned)
+                return planned
+            returned = sync_roles(binding["manager_image_id"], system_id)
+            if returned is not None:
+                validated = _validate_ota_role_diff(returned, system_id=system_id)
+                _write_factory_role_diff(state, system_id=system_id, phase="applied", role_diff=validated)
+                return validated
+            return None
+
+        def _verify_enabled_pending_role_diff(pending_diff: dict) -> None:
+            if plan_fn is None:
+                raise UpdaterError("factory_role_external_drift")
+            live_plan = _validate_ota_role_diff(
+                plan_fn(binding["manager_image_id"], system_id),
+                system_id=system_id,
+            )
+            drifted_roles: dict[str, dict] = {}
+            for service in FACTORY_ROLE_SERVICES:
+                live_entry = live_plan["roles"][service]
+                pending_entry = pending_diff["roles"][service]
+                live_acls = _validate_acl_list(live_entry["original_acls"])
+                live_added = _validate_acl_list(live_entry["added_acls"])
+                pending_original = _validate_acl_list(pending_entry["original_acls"])
+                pending_added = _validate_acl_list(pending_entry["added_acls"])
+                pending_expected = _validate_acl_list(pending_entry["expected_after_acls"])
+                if live_acls != pending_expected or live_added:
+                    drifted_roles[service] = {
+                        "rolename": pending_entry["rolename"],
+                        "missing_original": [
+                            {"acltype": k, "topic": t, "allow": a, "priority": p}
+                            for k, t, a, p in sorted(pending_original - live_acls)
+                        ],
+                        "missing_added": [
+                            {"acltype": k, "topic": t, "allow": a, "priority": p}
+                            for k, t, a, p in sorted(pending_added - live_acls)
+                        ],
+                        "unexpected_extra": [
+                            {"acltype": k, "topic": t, "allow": a, "priority": p}
+                            for k, t, a, p in sorted(live_acls - pending_expected)
+                        ],
+                        "still_missing_ota": [
+                            {"acltype": k, "topic": t, "allow": a, "priority": p}
+                            for k, t, a, p in sorted(live_added)
+                        ],
+                    }
+            if drifted_roles:
+                error = UpdaterError("factory_role_external_drift")
+                error.drift_report = {  # type: ignore[attr-defined]
+                    "schema": "gh.n3w.t1-ota-role-drift/1",
+                    "system_id": system_id,
+                    "secret_values_included": False,
+                    "roles": drifted_roles,
+                }
+                raise error
+
+        if enabled:
+            observed = render(active)["services"]
+            version = ha_image_version(runtime._runtime("homeassistant")["image_ref"])
+            if (not version or any(config.get(k) != v for k, v in _candidate_settings(version).items())
+                    or observed["homeassistant"]["environment"].get("GH_SYSTEM_ID") != system_id):
+                raise UpdaterError("factory_environment_drift")
+            _matching_read_only_bind(observed["homeassistant"]["volumes"],
+                                     f"/{DESTINATIONS[MONITORING_CONFIG]}", HA_CONFIG_TARGET,
+                                     "factory_monitoring_config_invalid")
+            for service, target in (("manager", str(IPC_SOCKET.parent)), ("homeassistant", MONITORING_TARGET)):
+                _matching_read_only_bind(observed[service]["volumes"], (
+                    str(IPC_SOCKET.parent) if service == "manager" else str(MONITORING_DESTINATION)
+                ), target, "factory_mount_invalid")
+            if pending_diff_record is not None:
+                # Re-entry with an applied diff from an interrupted activation: inspect
+                # live roles read-only and never overwrite factory-ota-role-diff.json.
+                _verify_enabled_pending_role_diff(pending_diff_record["role_diff"])
+                active_diff = None
+            else:
+                active_diff = _sync_roles_with_backup()
+            try:
                 proof = runtime.acceptance_observer().run_monitoring_self_test()
                 if proof.verdict != "PASS" or not proof.sha256 or not SHA256.fullmatch(proof.sha256):
                     raise UpdaterError("factory_monitoring_failed")
-                return {"status": "REGISTERED_RUNTIME_VERIFIED", "source_head": binding["source_head"]}
-            return activate_candidate_runtime(recovery, digest, root=root, systemctl=systemctl,
-                                              runtime=runtime, render=render)
+            except Exception as error:
+                if active_diff is not None:
+                    _invoke_role_rollback(active_diff, allow_partial_applied=False, primary_error=error)
+                raise
+            if active_diff is not None or pending_diff_record is not None:
+                _remove_factory_role_diff(state)
+            return {"status": "REGISTERED_RUNTIME_VERIFIED", "source_head": binding["source_head"]}
 
-        sync_roles(binding["manager_image_id"], system_id)
-        return verify()
+        active_diff_box: list[dict | None] = [None]
+
+        def before_cutover() -> None:
+            active_diff_box[0] = _sync_roles_with_backup()
+
+        def after_start_check() -> None:
+            _factory_ready(systemctl)
+            _probe_ipc()
+
+        def after_rollback() -> None:
+            if active_diff_box[0] is not None:
+                _invoke_role_rollback(active_diff_box[0], allow_partial_applied=False)
+
+        result = activate_candidate_runtime(
+            recovery,
+            digest,
+            root=root,
+            systemctl=systemctl,
+            runtime=runtime,
+            render=render,
+            before_cutover=before_cutover,
+            after_start_check=after_start_check,
+            after_rollback=after_rollback,
+        )
+        if active_diff_box[0] is not None:
+            _remove_factory_role_diff(state)
+        return result
 
 
 # Generated from the same reviewed codes.txt as the spare receiver.
@@ -1216,7 +1676,9 @@ factory_monitoring_failed factory_mount_invalid factory_ota_authorization_invali
 factory_ota_authorization_replay factory_ota_compose_drift factory_ota_not_ready
 factory_ota_payload_drift factory_ota_policy_invalid factory_ota_readback_failed
 factory_ota_replay factory_ota_stage_invalid factory_public_policy_invalid
-factory_role_sync_failed factory_state_conflict factory_state_path_invalid factory_unit_unverified
+factory_role_diff_invalid factory_role_external_drift factory_role_rollback_failed
+factory_role_rollback_unverified factory_role_sync_failed factory_state_conflict
+factory_state_path_invalid factory_unit_unverified
 ha_ota_ipc_release_input_unavailable ha_recovery_candidate_activation_rollback_failed
 ha_recovery_candidate_active_compose_image_drift ha_recovery_candidate_active_compose_invalid
 ha_recovery_candidate_active_compose_replace_failed
