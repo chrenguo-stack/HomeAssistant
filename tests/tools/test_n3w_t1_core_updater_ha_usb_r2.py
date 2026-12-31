@@ -32,6 +32,8 @@ from n3w_t1_core_updater_ha_backup import (
     BACKUP_ARCHIVE_NAME,
     BACKUP_METADATA_NAME,
     HA_DATABASE_NAME,
+    OFFICIAL_BASE_HA_CONFIG_TEXT,
+    OFFICIAL_MONITORING_HA_CONFIG_TEXT,
     HaDataBackupRecord,
     ProtectedHaDataBackup,
     backup_record_from_document,
@@ -1079,11 +1081,13 @@ def _exercise_target_import(tmp_path, monkeypatch, capsys, fault, *, single_imag
     key = work / "fixture-root"
     key.write_bytes(os.urandom(32))
     key.chmod(0o600)
+    fixture_config = work / "fixture-config.yaml"
+    fixture_config.write_text(OFFICIAL_BASE_HA_CONFIG_TEXT, encoding="utf-8")
     provider = mounted_media.HaMountedBackupProvider(
         store=store, mountpoint=usb.root, internal_storage=tmp_path,
         backup=ProtectedHaDataBackup(
             work_root=work, ha_data_root=runtime.ha_data_root, system_root_key=key,
-            product_config=work / "fixture-config.yaml",
+            product_config=fixture_config,
         ),
         verify_quiesced=runtime.rollback_writers_quiesced,
     )
@@ -1177,6 +1181,11 @@ def _exercise_target_import(tmp_path, monkeypatch, capsys, fault, *, single_imag
             monitoring_method=NATURAL_MONITORING_METHOD if fault == "accept_fallback" else None,
             self_test=self_test if fault == "accept_fallback" else None,
         )
+    else:
+        with closing(sqlite3.connect(runtime.ha_data_root / HA_DATABASE_NAME)) as connection:
+            connection.execute("CREATE TABLE history (value INTEGER)")
+            connection.execute("INSERT INTO history VALUES (1)")
+            connection.commit()
 
     def observe(argv, **kwargs):
         nonlocal loaded_target, available
@@ -2089,7 +2098,7 @@ class SyntheticHaData:
         self.root = root
         self.running = True
         (root / ".storage").mkdir(parents=True)
-        (root / "configuration.yaml").write_text("demo: true\n", encoding="utf-8")
+        (root / "configuration.yaml").write_text(OFFICIAL_BASE_HA_CONFIG_TEXT, encoding="utf-8")
         (root / ".storage" / "core.config").write_text(
             '{"version":"preupgrade"}\n',
             encoding="utf-8",
@@ -3253,6 +3262,12 @@ def test_u11_pending_acceptance_main_reentry_and_boot_takeover(
     key = work / "fixture-root"
     key.write_bytes(os.urandom(32))
     key.chmod(0o600)
+    fixture_config = work / "fixture-config.yaml"
+    fixture_config.write_text(OFFICIAL_BASE_HA_CONFIG_TEXT, encoding="utf-8")
+    with closing(sqlite3.connect(runtime.ha_data_root / HA_DATABASE_NAME)) as connection:
+        connection.execute("CREATE TABLE history (value INTEGER)")
+        connection.execute("INSERT INTO history VALUES (1)")
+        connection.commit()
     provider = mounted_media.HaMountedBackupProvider(
         store=store,
         mountpoint=usb.root,
@@ -3261,7 +3276,7 @@ def test_u11_pending_acceptance_main_reentry_and_boot_takeover(
             work_root=work,
             ha_data_root=runtime.ha_data_root,
             system_root_key=key,
-            product_config=work / "fixture-config.yaml",
+            product_config=fixture_config,
         ),
         verify_quiesced=runtime.rollback_writers_quiesced,
     )
@@ -3625,10 +3640,14 @@ def test_install_lookup_rejects_request_replaced_before_lock(monkeypatch, change
 
 
 @pytest.mark.parametrize("content,should_reject,in_extra", [
-    ("homeassistant:\n  name: Greenhouse\n# db_url: sqlite:////outside.db\n", False, False),
+    (OFFICIAL_BASE_HA_CONFIG_TEXT + "# db_url: sqlite:////outside.db\n", False, False),
+    (OFFICIAL_MONITORING_HA_CONFIG_TEXT, False, True),
+    ("homeassistant:\n  name: Greenhouse\n# db_url: sqlite:////outside.db\n", True, False),
     ("recorder:\n  db_url: sqlite:////outside.db\n", True, False),
     ('recorder:\n  "db_url": sqlite:////outside.db\n', True, False),
     ("recorder:\n  'db_url': sqlite:////outside.db\n", True, False),
+    ("recorder:\n  ? db_url\n  : sqlite:////outside.db\n", True, False),
+    ('recorder:\n  "db\\u005furl": sqlite:////outside.db\n', True, False),
     ("recorder: {db_url: sqlite:////outside.db}\n", True, False),
     ("recorder: !include recorder.yaml\n", True, False),
     ("homeassistant:\n  packages: !include_dir_named packages\n", True, False),
@@ -3642,9 +3661,13 @@ def test_kf197_backup_validate_source_tree_blocks_quoted_inline_and_include(
 ) -> None:
     ha_root = tmp_path / "ha-data"
     ha_root.mkdir()
+    with closing(sqlite3.connect(ha_root / HA_DATABASE_NAME)) as connection:
+        connection.execute("CREATE TABLE history (value INTEGER)")
+        connection.execute("INSERT INTO history VALUES (11)")
+        connection.commit()
     product_cfg = tmp_path / "configuration.yaml"
     extra_cfg = tmp_path / "ha-ota-monitoring.configuration.yaml"
-    product_cfg.write_text("default_config:\n", encoding="utf-8")
+    product_cfg.write_text(OFFICIAL_BASE_HA_CONFIG_TEXT, encoding="utf-8")
     target = extra_cfg if in_extra else (ha_root / "configuration.yaml")
     target.write_text(content, encoding="utf-8")
 
