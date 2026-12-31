@@ -7,7 +7,9 @@ import re
 import stat
 import threading
 import time
+from collections import OrderedDict
 from contextlib import suppress
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -38,7 +40,12 @@ from .pairing_intake import (
     redacted_hardware_id,
     redacted_pairing_id,
 )
-from .registration import NodeIdLeaseState, RegistrationRegistry
+from .registration import (
+    NodeIdLeaseState,
+    RegistrationRegistry,
+    RetirementJob,
+    RetirementState,
+)
 from .t1_ota_ipc import STATUS_URL_FILENAME, read_public_status_url
 from .t1_ota_manager import OtaControlError, T1OtaManager
 from .topics import (
@@ -65,6 +72,104 @@ from .topics import (
 _LOGGER = logging.getLogger(__name__)
 _OTA_SELF_TEST_REQUEST = Path("/dev/shm/n3w-ota-monitoring-request.json")
 _OTA_SELF_TEST_MAX_AGE_NS = 12_000_000_000
+_RETIREMENT_GATE_ACQUIRE_TIMEOUT_S = 0.5
+_RETIREMENT_INFLIGHT_DRAIN_TIMEOUT_S = 5.0
+_RETIREMENT_MAX_SWEEP_PASSES = 3
+_MAX_PUBACK_RESULTS = 4096
+_ACCEPTED_PUBACK_REASON_CODES = frozenset({0x00, 0x10})
+_MISSING_PUBACK = object()
+_PAHO_CLIENT_CLASS = mqtt.Client
+_PAHO_MESSAGE_INFO_CLASS = mqtt.MQTTMessageInfo
+
+
+def _extract_puback_reason_code(reason_code: Any) -> int | None:
+    if reason_code is None or isinstance(reason_code, bool):
+        return None
+    if isinstance(reason_code, int):
+        return reason_code
+    value = getattr(reason_code, "value", None)
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
+
+
+def _is_puback_reason_code_accepted(reason_code: Any) -> bool:
+    if reason_code is None or reason_code is _MISSING_PUBACK:
+        return False
+    if bool(getattr(reason_code, "is_failure", False)):
+        return False
+    code = _extract_puback_reason_code(reason_code)
+    return code in _ACCEPTED_PUBACK_REASON_CODES
+
+
+@dataclass(slots=True)
+class _PendingPublish:
+    session_epoch: int
+    info: Any
+
+
+@dataclass(slots=True)
+class _NodePublishGate:
+    lock: threading.Lock
+    epoch: int = 0
+    pending_infos: list[_PendingPublish] = field(default_factory=list)
+
+
+def _is_publish_info_done(info: Any) -> bool:
+    if isinstance(info, mqtt.MQTTMessageInfo):
+        if info.rc == mqtt.MQTT_ERR_QUEUE_SIZE:
+            return True
+        if info.rc in (mqtt.MQTT_ERR_SUCCESS, mqtt.MQTT_ERR_AGAIN):
+            return bool(info.is_published())
+        # Paho 2.2.0 keeps QoS>=1 messages with rc=MQTT_ERR_NO_CONN in
+        # _out_messages and delivers them after reconnect, signaling
+        # _set_as_published() without resetting info.rc back to 0.
+        with info._condition:
+            return bool(info._published)
+    is_published = getattr(info, "is_published", None)
+    if callable(is_published):
+        try:
+            return bool(is_published())
+        except ValueError:
+            return True
+        except RuntimeError:
+            if getattr(info, "rc", None) == mqtt.MQTT_ERR_QUEUE_SIZE:
+                return True
+            return bool(getattr(info, "_published", False))
+    return True
+
+
+def _is_paho_queued_on_error(message: PublishMessage, info: Any) -> bool:
+    if message.qos <= 0:
+        return False
+    if getattr(info, "rc", None) == mqtt.MQTT_ERR_QUEUE_SIZE:
+        return False
+    if isinstance(info, mqtt.MQTTMessageInfo):
+        return not _is_publish_info_done(info)
+    return not _is_publish_info_done(info)
+
+
+def _wait_for_publish_info(info: Any, *, timeout: float) -> bool:
+    if _is_publish_info_done(info):
+        return True
+    if isinstance(info, mqtt.MQTTMessageInfo) and info.rc not in (
+        mqtt.MQTT_ERR_SUCCESS,
+        mqtt.MQTT_ERR_AGAIN,
+        mqtt.MQTT_ERR_QUEUE_SIZE,
+    ):
+        deadline = time.monotonic() + max(timeout, 0.0)
+        with info._condition:
+            while not info._published:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                info._condition.wait(timeout=remaining)
+            return bool(info._published)
+    wait_fn = getattr(info, "wait_for_publish", None)
+    if callable(wait_fn):
+        with suppress(RuntimeError, ValueError):
+            wait_fn(timeout=timeout)
+    return _is_publish_info_done(info)
 
 
 def _payload_bytes(payload: dict[str, Any] | bytes | str) -> bytes:
@@ -209,6 +314,11 @@ class ManagerMqttService:
         )
         self._last_node_ota_sync_mono: float = 0.0
         self._node_publish_locks: dict[str, threading.Lock] = {}
+        self._node_publish_gates: dict[str, _NodePublishGate] = {}
+        self._session_epoch_lock = threading.Lock()
+        self._mqtt_session_epoch: int = 0
+        self._puback_results: OrderedDict[tuple[int, int, int], Any] = OrderedDict()
+        self._publish_tls = threading.local()
         self.registration_registry: RegistrationRegistry | None = None
         self.pairing_processor: PairingHelloProcessor | None = None
         registration_path = Path(settings.pairing_db_path)
@@ -257,6 +367,7 @@ class ManagerMqttService:
         self.client.on_connect = self._on_connect
         self.client.on_disconnect = self._on_disconnect
         self.client.on_message = self._on_message
+        self.client.on_publish = self._on_publish
         self.client.reconnect_delay_set(min_delay=1, max_delay=15)
         self.client.enable_logger(_LOGGER)
 
@@ -265,18 +376,108 @@ class ManagerMqttService:
         if settings.mqtt_tls:
             self.client.tls_set(ca_certs=settings.mqtt_ca_file)
 
+    def _publish_thread_local(self) -> threading.local:
+        tls = getattr(self, "_publish_tls", None)
+        if tls is None:
+            with self._lifecycle_lock:
+                tls = getattr(self, "_publish_tls", None)
+                if tls is None:
+                    tls = threading.local()
+                    self._publish_tls = tls
+        return tls
+
+    def _session_epoch_mutex(self) -> threading.Lock:
+        lock = getattr(self, "_session_epoch_lock", None)
+        if lock is None:
+            with self._lifecycle_lock:
+                lock = getattr(self, "_session_epoch_lock", None)
+                if lock is None:
+                    lock = threading.Lock()
+                    self._session_epoch_lock = lock
+        return lock
+
+    def _on_publish(
+        self,
+        client: mqtt.Client,
+        userdata: Any,
+        mid: int,
+        reason_code: Any = None,
+        properties: Any = None,
+    ) -> None:
+        # Strict leaf-lock-only callback (V3.1 KF-192 P1-D): NEVER acquire
+        # gate.lock, _lifecycle_lock, or SQLite locks, and NEVER block here.
+        _ = (userdata, properties)
+        with self._session_epoch_lock:
+            results = self._puback_results
+            key = (id(client), self._mqtt_session_epoch, int(mid))
+            results[key] = reason_code
+            results.move_to_end(key)
+            while len(results) > _MAX_PUBACK_RESULTS:
+                results.popitem(last=False)
+
+    def _ensure_publish_callback_bound(self, client: Any) -> None:
+        if not isinstance(client, _PAHO_CLIENT_CLASS):
+            return
+        current = client.on_publish
+        if current is None:
+            client.on_publish = self._on_publish
+            return
+        if current is self._on_publish or getattr(current, "_gh_puback_wrapper", False):
+            return
+
+        def _chained_on_publish(
+            cb_client: Any,
+            cb_userdata: Any,
+            cb_mid: int,
+            cb_reason_code: Any = None,
+            cb_properties: Any = None,
+            _prev: Any = current,
+        ) -> None:
+            self._on_publish(
+                cb_client, cb_userdata, cb_mid, cb_reason_code, cb_properties
+            )
+            _prev(cb_client, cb_userdata, cb_mid, cb_reason_code, cb_properties)
+
+        _chained_on_publish._gh_puback_wrapper = True  # type: ignore[attr-defined]
+        client.on_publish = _chained_on_publish
+
+    def _consume_puback_reason_code(
+        self,
+        *,
+        client: Any,
+        session_epoch: int,
+        mid: Any,
+    ) -> tuple[bool, Any]:
+        valid_mid = isinstance(mid, int) and not isinstance(mid, bool)
+        with self._session_epoch_mutex():
+            session_matches = (
+                int(getattr(self, "_mqtt_session_epoch", 0)) == session_epoch
+            )
+            results = getattr(self, "_puback_results", None)
+            if not valid_mid or results is None:
+                return session_matches, _MISSING_PUBACK
+            reason_code = results.pop((id(client), session_epoch, mid), _MISSING_PUBACK)
+            return session_matches, reason_code
+
     def _publish(
         self,
         message: PublishMessage,
         *,
         wait_for_ack: bool = False,
     ) -> bool:
-        info = self.client.publish(
+        client = self.client
+        self._ensure_publish_callback_bound(client)
+        session_before = self._current_mqtt_session_epoch()
+        info = client.publish(
             message.topic,
             payload=_payload_bytes(message.payload),
             qos=message.qos,
             retain=message.retain,
         )
+        # Always expose the returned info object (including rc=MQTT_ERR_NO_CONN)
+        # so node/gateway publish critical sections can track QoS>=1 messages
+        # that Paho retains in its outbound queue for delivery after reconnect.
+        self._publish_thread_local().last_info = info
         if info.rc != mqtt.MQTT_ERR_SUCCESS:
             _LOGGER.error("MQTT publish failed topic=%s rc=%s", message.topic, info.rc)
             return False
@@ -297,29 +498,229 @@ class ManagerMqttService:
                     message.topic,
                 )
                 return False
+            mid = getattr(info, "mid", None)
+            session_matches, reason_code = self._consume_puback_reason_code(
+                client=client,
+                session_epoch=session_before,
+                mid=mid,
+            )
+            strict_puback = (
+                isinstance(client, _PAHO_CLIENT_CLASS)
+                or isinstance(info, _PAHO_MESSAGE_INFO_CLASS)
+                or getattr(client, "_enforce_puback_reason_code", False) is True
+            )
+            if strict_puback:
+                if not session_matches or not isinstance(mid, int) or isinstance(mid, bool):
+                    _LOGGER.error(
+                        "MQTT publish PUBACK attribution mismatch topic=%s mid=%r session_matches=%s",
+                        message.topic,
+                        mid,
+                        session_matches,
+                    )
+                    return False
+                if reason_code is _MISSING_PUBACK:
+                    _LOGGER.error(
+                        "MQTT publish PUBACK reason code missing topic=%s mid=%d",
+                        message.topic,
+                        mid,
+                    )
+                    return False
+                if not _is_puback_reason_code_accepted(reason_code):
+                    _LOGGER.error(
+                        "MQTT publish PUBACK rejected topic=%s mid=%d reason_code=%s",
+                        message.topic,
+                        mid,
+                        reason_code,
+                    )
+                    return False
+            elif reason_code is not _MISSING_PUBACK and not _is_puback_reason_code_accepted(
+                reason_code
+            ):
+                _LOGGER.error(
+                    "MQTT publish PUBACK rejected topic=%s mid=%r reason_code=%s",
+                    message.topic,
+                    mid,
+                    reason_code,
+                )
+                return False
         return True
 
-    def _node_lock(self, node_id: str) -> threading.Lock:
+    def _node_publish_gate(self, key: str) -> _NodePublishGate:
         with self._lifecycle_lock:
-            lock = self._node_publish_locks.get(node_id)
-            if lock is None:
-                lock = threading.Lock()
-                self._node_publish_locks[node_id] = lock
-            return lock
+            locks = getattr(self, "_node_publish_locks", None)
+            if locks is None:
+                locks = {}
+                self._node_publish_locks = locks
+            gates = getattr(self, "_node_publish_gates", None)
+            if gates is None:
+                gates = {}
+                self._node_publish_gates = gates
+            gate = gates.get(key)
+            if gate is None:
+                lock = locks.get(key)
+                if lock is None:
+                    lock = threading.Lock()
+                    locks[key] = lock
+                gate = _NodePublishGate(lock=lock)
+                gates[key] = gate
+            return gate
+
+    def _node_lock(self, node_id: str) -> threading.Lock:
+        return self._node_publish_gate(node_id).lock
+
+    def _current_mqtt_session_epoch(self) -> int:
+        with self._session_epoch_mutex():
+            return int(getattr(self, "_mqtt_session_epoch", 0))
+
+    def _bump_mqtt_session_epoch(self) -> None:
+        with self._session_epoch_mutex():
+            self._mqtt_session_epoch = int(getattr(self, "_mqtt_session_epoch", 0)) + 1
+            results = getattr(self, "_puback_results", None)
+            if results is not None:
+                results.clear()
+
+    def _is_node_publish_allowed(self, node_id: str) -> bool:
+        if self.registration_registry is None:
+            return True
+        return self.registration_registry.is_node_id_ingress_allowed(node_id)
+
+    def _is_gateway_publish_allowed(self, gateway_id: str) -> bool:
+        if self.n3l_ingress is None:
+            return True
+        with self._lifecycle_lock:
+            lease = self.n3l_ingress.router.get_gateway_lease(gateway_id)
+        return not (lease is not None and lease.revoked)
+
+    def _record_pending_publish_locked(
+        self,
+        gate: _NodePublishGate,
+        session_epoch: int,
+        info: Any,
+    ) -> None:
+        # Prune ONLY confirmed-done entries. Never truncate or silently drop
+        # unconfirmed MQTTMessageInfo objects regardless of pending count.
+        gate.pending_infos = [
+            entry for entry in gate.pending_infos if not _is_publish_info_done(entry.info)
+        ]
+        if not _is_publish_info_done(info):
+            gate.pending_infos.append(
+                _PendingPublish(session_epoch=session_epoch, info=info)
+            )
+
+    def _publish_for_node(
+        self,
+        node_id: str,
+        message: PublishMessage,
+    ) -> tuple[bool, bool]:
+        # V3.1 KF-192: perform eligibility re-check and non-blocking enqueue
+        # inside the same short per-node critical section (never waiting for
+        # network PUBACK under any lock).
+        gate = self._node_publish_gate(node_id)
+        tls = self._publish_thread_local()
+        with gate.lock:
+            if not self._is_node_publish_allowed(node_id):
+                return False, False
+            tls.last_info = None
+            session_epoch = self._current_mqtt_session_epoch()
+            try:
+                published = self._publish(message)
+            finally:
+                info = tls.last_info
+                tls.last_info = None
+            if published or (
+                info is not None and _is_paho_queued_on_error(message, info)
+            ):
+                gate.epoch += 1
+                if info is not None:
+                    self._record_pending_publish_locked(gate, session_epoch, info)
+            return published, True
+
+    def _publish_for_gateway(
+        self,
+        gateway_id: str,
+        message: PublishMessage,
+    ) -> tuple[bool, bool]:
+        gate = self._node_publish_gate(f"__n3l_gw__:{gateway_id}")
+        tls = self._publish_thread_local()
+        with gate.lock:
+            if not self._is_gateway_publish_allowed(gateway_id):
+                return False, False
+            tls.last_info = None
+            session_epoch = self._current_mqtt_session_epoch()
+            try:
+                published = self._publish(message)
+            finally:
+                info = tls.last_info
+                tls.last_info = None
+            if published or (
+                info is not None and _is_paho_queued_on_error(message, info)
+            ):
+                gate.epoch += 1
+                if info is not None:
+                    self._record_pending_publish_locked(gate, session_epoch, info)
+            return published, True
+
+    def _is_retirement_job_binding_active(self, job: RetirementJob) -> bool:
+        if self.registration_registry is None:
+            return False
+        try:
+            current_job = self.registration_registry.get_retirement_job(job.retirement_id)
+        except KeyError:
+            return False
+        if (
+            not current_job.credentials_revoked
+            or current_job.runtime_cleanup_complete
+            or current_job.state is RetirementState.COMPLETED
+        ):
+            return False
+        lease_state = self.registration_registry.node_id_lease_state(job.node_id)
+        return lease_state in {NodeIdLeaseState.RETIRING, NodeIdLeaseState.RETIRED}
+
+    def _extract_node_ota_topic_node_id(self, topic: str) -> str | None:
+        prefix = f"gh/v1/{self.settings.system_id}/out/node/"
+        suffix = "/ota/command"
+        if topic.startswith(prefix) and topic.endswith(suffix):
+            node_id = topic[len(prefix) : -len(suffix)]
+            return node_id or None
+        return None
+
+    def _extract_n3l_topic_target(self, topic: str) -> tuple[str | None, str | None]:
+        discovery_prefix = f"{self.settings.ha_discovery_prefix}/device/"
+        if topic.startswith(discovery_prefix) and topic.endswith("/config"):
+            slug = topic[len(discovery_prefix) : -len("/config")]
+            if slug.startswith("n3l_gw_"):
+                gw_id = slug[len("n3l_gw_") :]
+                return None, gw_id or None
+            if slug.endswith("_n3l"):
+                node_id = slug[: -len("_n3l")]
+                return node_id or None, None
+        node_diag_prefix = f"gh/v1/{self.settings.system_id}/state/n3l/node/"
+        if topic.startswith(node_diag_prefix):
+            for suffix in ("/diagnostics", "/command_result"):
+                if topic.endswith(suffix):
+                    node_id = topic[len(node_diag_prefix) : -len(suffix)]
+                    return node_id or None, None
+        gw_diag_prefix = f"gh/v1/{self.settings.system_id}/state/n3l/gateway/"
+        if topic.startswith(gw_diag_prefix) and topic.endswith("/diagnostics"):
+            gw_id = topic[len(gw_diag_prefix) : -len("/diagnostics")]
+            return None, gw_id or None
+        return None, None
 
     def _publish_discovery(self, document: dict[str, Any]) -> None:
         node_id = str(document["node_id"])
-        if (
-            self.registration_registry is not None
-            and not self.registration_registry.is_node_id_ingress_allowed(node_id)
-        ):
+        if not self._is_node_publish_allowed(node_id):
             return
         with self._lifecycle_lock:
             messages = self.discovery.messages_for_telemetry(document)
 
         publish_failed = False
+        dropped_retired = False
         for outgoing in messages:
-            if not self._publish(outgoing):
+            published, allowed = self._publish_for_node(node_id, outgoing)
+            if not allowed:
+                dropped_retired = True
+                break
+            if not published:
                 publish_failed = True
                 _LOGGER.warning(
                     "Deferred Home Assistant discovery node=%s topic=%s; will retry",
@@ -333,9 +734,11 @@ class ManagerMqttService:
                 outgoing.topic,
             )
 
-        if publish_failed:
+        if publish_failed or dropped_retired:
             with self._lifecycle_lock:
                 self.discovery.clear_node_cache(node_id)
+                if dropped_retired:
+                    self.processor.clear_node_state(node_id)
 
     def _publish_ota_monitoring_self_test(self) -> None:
         if self.ota_manager is None or not self.client.is_connected():
@@ -407,16 +810,32 @@ class ManagerMqttService:
             return
         node_ids = (node_id,) if node_id is not None else self.node_ota_manager.list_node_ids()
         for target_id in node_ids:
+            if not self._is_node_publish_allowed(target_id):
+                continue
             projection = self.node_ota_manager.project_node(target_id)
             if projection is None:
                 continue
-            for outgoing in self.ha_node_ota.messages(projection):
-                if not self._publish(outgoing):
+            with self._lifecycle_lock:
+                messages = self.ha_node_ota.messages(projection)
+            publish_failed = False
+            dropped_retired = False
+            for outgoing in messages:
+                published, allowed = self._publish_for_node(target_id, outgoing)
+                if not allowed:
+                    dropped_retired = True
+                    break
+                if not published:
+                    publish_failed = True
                     _LOGGER.warning(
                         "Deferred Home Assistant node OTA projection node=%s topic=%s",
                         target_id,
                         outgoing.topic,
                     )
+            if publish_failed or dropped_retired:
+                with self._lifecycle_lock:
+                    self.ha_node_ota.clear_node_cache(target_id)
+                    if dropped_retired:
+                        self.node_ota_manager.clear_node_state(target_id)
 
     def _observe_node_ota_telemetry(
         self,
@@ -425,7 +844,7 @@ class ManagerMqttService:
         fw_version: str | None,
         ingress_source: str,
     ) -> None:
-        if self.node_ota_manager is None:
+        if self.node_ota_manager is None or not self._is_node_publish_allowed(node_id):
             return
         self.node_ota_manager.observe_node_telemetry(
             node_id,
@@ -439,9 +858,111 @@ class ManagerMqttService:
             return
         with self._lifecycle_lock:
             snapshot = self.n3l_ingress.diagnostics_snapshot()
+        nodes = snapshot.get("nodes")
+        if isinstance(nodes, dict) and self.registration_registry is not None:
+            allowed_nodes = {
+                nid: info
+                for nid, info in nodes.items()
+                if self._is_node_publish_allowed(str(nid))
+            }
+            if len(allowed_nodes) != len(nodes):
+                snapshot = dict(snapshot)
+                snapshot["nodes"] = allowed_nodes
+        with self._lifecycle_lock:
             messages = self.ha_n3l.messages_for_snapshot(snapshot)
         for outgoing in messages:
-            self._publish(outgoing)
+            target_node_id, target_gw_id = self._extract_n3l_topic_target(outgoing.topic)
+            if target_node_id is not None:
+                published, allowed = self._publish_for_node(target_node_id, outgoing)
+                if not allowed or not published:
+                    with self._lifecycle_lock:
+                        self.ha_n3l.clear_node_cache(target_node_id)
+            elif target_gw_id is not None:
+                published, allowed = self._publish_for_gateway(target_gw_id, outgoing)
+                if not allowed or not published:
+                    with self._lifecycle_lock:
+                        self.ha_n3l.clear_gateway_cache(target_gw_id)
+            else:
+                self._publish(outgoing)
+
+    def _clear_node_runtime_state(
+        self,
+        node_id: str,
+        *,
+        lora_gateway_id: str | None = None,
+        retire_router: bool = False,
+    ) -> None:
+        with self._lifecycle_lock:
+            self.processor.clear_node_state(node_id)
+            self.discovery.clear_node_cache(node_id)
+            if self.ha_node_ota is not None:
+                self.ha_node_ota.clear_node_cache(node_id)
+            if self.node_ota_manager is not None:
+                self.node_ota_manager.clear_node_state(node_id)
+            if self.ha_n3l is not None:
+                self.ha_n3l.clear_node_cache(node_id)
+                if lora_gateway_id is not None:
+                    self.ha_n3l.clear_gateway_cache(lora_gateway_id)
+            if retire_router and self.n3l_ingress is not None:
+                self.n3l_ingress.router.retire_node(node_id)
+                if lora_gateway_id is not None:
+                    self.n3l_ingress.router.retire_gateway(lora_gateway_id)
+
+    def _drain_gate_backlog(
+        self,
+        gate: _NodePublishGate,
+        *,
+        job: RetirementJob,
+    ) -> tuple[bool, int, str]:
+        # Wait with bounded timeout for any in-flight per-node publish critical
+        # section to finish. Never emit cleanup tombstones while lock-contended
+        # or before old-session publishes are confirmed drained (V3.1 KF-192).
+        acquired = gate.lock.acquire(timeout=_RETIREMENT_GATE_ACQUIRE_TIMEOUT_S)
+        if not acquired:
+            if not self._is_retirement_job_binding_active(job):
+                return False, 0, "retirement_binding_superseded"
+            return False, 0, "inflight_node_publish_active"
+
+        try:
+            if not self._is_retirement_job_binding_active(job):
+                return False, gate.epoch, "retirement_binding_superseded"
+            pending = [
+                entry
+                for entry in gate.pending_infos
+                if not _is_publish_info_done(entry.info)
+            ]
+            gate.pending_infos = list(pending)
+            epoch_snapshot = gate.epoch
+        finally:
+            gate.lock.release()
+
+        if pending:
+            deadline = time.monotonic() + _RETIREMENT_INFLIGHT_DRAIN_TIMEOUT_S
+            for entry in pending:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not _wait_for_publish_info(
+                    entry.info, timeout=remaining
+                ):
+                    return False, epoch_snapshot, "old_session_backlog_unconfirmed"
+            acquired = gate.lock.acquire(timeout=_RETIREMENT_GATE_ACQUIRE_TIMEOUT_S)
+            if not acquired:
+                return False, epoch_snapshot, "inflight_node_publish_active"
+            try:
+                if not self._is_retirement_job_binding_active(job):
+                    return False, gate.epoch, "retirement_binding_superseded"
+                remaining_pending = [
+                    entry
+                    for entry in gate.pending_infos
+                    if not _is_publish_info_done(entry.info)
+                ]
+                gate.pending_infos = remaining_pending
+                if remaining_pending:
+                    return False, gate.epoch, "old_session_backlog_unconfirmed"
+                epoch_snapshot = gate.epoch
+            finally:
+                gate.lock.release()
+
+        return True, epoch_snapshot, ""
 
     def _process_retirement_jobs(self) -> None:
         if self.registration_registry is None:
@@ -449,74 +970,159 @@ class ManagerMqttService:
         for job in self.registration_registry.list_retirement_jobs(
             ready_for_runtime_cleanup_only=True
         ):
-            with self._node_lock(job.node_id):
-                reg_record = None
-                with suppress(KeyError):
-                    reg_record = self.registration_registry.get(job.hardware_id)
-                lora_gateway_id = (
-                    reg_record.lora_gateway_id if reg_record is not None else None
+            if not self._is_retirement_job_binding_active(job):
+                continue
+            reg_record = None
+            with suppress(KeyError):
+                reg_record = self.registration_registry.get(job.hardware_id)
+            lora_gateway_id = (
+                reg_record.lora_gateway_id
+                if reg_record is not None and reg_record.pairing_id == job.pairing_id
+                else None
+            )
+            with self._lifecycle_lock:
+                node_ota_retire = (
+                    self.ha_node_ota.retirement_messages(job.node_id)
+                    if self.ha_node_ota is not None
+                    else ()
                 )
-                with self._lifecycle_lock:
-                    node_ota_retire = (
-                        self.ha_node_ota.retirement_messages(job.node_id)
-                        if self.ha_node_ota is not None
-                        else ()
+                n3l_node_retire: tuple[PublishMessage, ...] = ()
+                n3l_gw_retire: tuple[PublishMessage, ...] = ()
+                if self.ha_n3l is not None:
+                    n3l_node_retire = self.ha_n3l.retirement_messages_for_node(
+                        job.node_id
                     )
-                    n3l_retire: list[PublishMessage] = []
-                    if self.ha_n3l is not None:
-                        n3l_retire.extend(
-                            self.ha_n3l.retirement_messages_for_node(job.node_id)
+                    if lora_gateway_id is not None:
+                        n3l_gw_retire = self.ha_n3l.retirement_messages_for_gateway(
+                            lora_gateway_id
                         )
-                        if lora_gateway_id is not None:
-                            n3l_retire.extend(
-                                self.ha_n3l.retirement_messages_for_gateway(lora_gateway_id)
-                            )
-                    messages = (
-                        *self.discovery.retirement_messages(job.node_id),
-                        *node_ota_retire,
-                        *n3l_retire,
-                        *self.processor.retirement_messages(job.node_id),
+                messages = (
+                    *self.discovery.retirement_messages(job.node_id),
+                    *node_ota_retire,
+                    *n3l_node_retire,
+                    *n3l_gw_retire,
+                    *self.processor.retirement_messages(job.node_id),
+                )
+
+            # 1. Block new runtime emissions for this retiring binding before
+            #    draining old-session backlog or publishing tombstones.
+            self._clear_node_runtime_state(
+                job.node_id,
+                lora_gateway_id=lora_gateway_id,
+                retire_router=True,
+            )
+
+            node_gate = self._node_publish_gate(job.node_id)
+            gw_gate = (
+                self._node_publish_gate(f"__n3l_gw__:{lora_gateway_id}")
+                if lora_gateway_id is not None
+                else None
+            )
+            cleanup_confirmed = False
+            failure_reason = "mqtt_tombstone_publish_failed"
+
+            for _pass in range(_RETIREMENT_MAX_SWEEP_PASSES):
+                # 2. First confirm old-session backlog for this binding has been
+                #    processed (in-flight critical sections exited and queued
+                #    pre-retirement publishes ACKed), WITHOUT holding any lock
+                #    while waiting on broker acknowledgements.
+                node_ok, node_epoch_before, node_reason = self._drain_gate_backlog(
+                    node_gate,
+                    job=job,
+                )
+                if not node_ok:
+                    failure_reason = node_reason
+                    break
+
+                gw_epoch_before = 0
+                if gw_gate is not None:
+                    gw_ok, gw_epoch_before, gw_reason = self._drain_gate_backlog(
+                        gw_gate,
+                        job=job,
                     )
+                    if not gw_ok:
+                        failure_reason = gw_reason
+                        break
+
+                if not self._is_retirement_job_binding_active(job):
+                    failure_reason = "retirement_binding_superseded"
+                    break
+
+                session_before = self._current_mqtt_session_epoch()
+
+                # 3. Only after old-session backlog is confirmed processed,
+                #    publish the dynamic cleanup tombstone list and wait for
+                #    broker PUBACK with ZERO locks held (no node lock, no
+                #    lifecycle lock, no SQLite write transaction).
                 if not all(
                     self._publish(message, wait_for_ack=True) for message in messages
                 ):
+                    failure_reason = "mqtt_tombstone_publish_failed"
+                    break
+
+                session_after = self._current_mqtt_session_epoch()
+
+                # 4. Verify no new publish or MQTT session disconnect/reconnect
+                #    occurred during the authoritative cleanup sweep, and that
+                #    the retirement binding is still active before marking
+                #    broker cleanup complete.
+                with node_gate.lock:
+                    node_clean = node_gate.epoch == node_epoch_before and not any(
+                        not _is_publish_info_done(entry.info)
+                        for entry in node_gate.pending_infos
+                    )
+                gw_clean = True
+                if gw_gate is not None:
+                    with gw_gate.lock:
+                        gw_clean = gw_gate.epoch == gw_epoch_before and not any(
+                            not _is_publish_info_done(entry.info)
+                            for entry in gw_gate.pending_infos
+                        )
+
+                if node_clean and gw_clean and session_after == session_before:
+                    if self._is_retirement_job_binding_active(job):
+                        cleanup_confirmed = True
+                    else:
+                        failure_reason = "retirement_binding_superseded"
+                    break
+
+                # A session transition or overlapping pre-retirement publish
+                # occurred during the sweep; loop to re-drain and issue a clean
+                # post-reconnect authoritative cleanup pass.
+                failure_reason = "inflight_publish_overlap_retry_exhausted"
+
+            if not cleanup_confirmed:
+                if failure_reason != "retirement_binding_superseded":
                     self.registration_registry.record_retirement_failure(
                         job.retirement_id,
-                        "mqtt_tombstone_publish_failed",
+                        failure_reason,
                     )
-                    _LOGGER.warning(
-                        "Deferred node retirement cleanup retirement_id=%d node=%s",
-                        job.retirement_id,
-                        job.node_id,
-                    )
-                    continue
-                with self._lifecycle_lock:
-                    self.processor.clear_node_state(job.node_id)
-                    self.discovery.clear_node_cache(job.node_id)
-                    if self.ha_node_ota is not None:
-                        self.ha_node_ota.clear_node_cache(job.node_id)
-                    if self.node_ota_manager is not None:
-                        self.node_ota_manager.clear_node_state(job.node_id)
-                    if self.ha_n3l is not None:
-                        self.ha_n3l.clear_node_cache(job.node_id)
-                        if lora_gateway_id is not None:
-                            self.ha_n3l.clear_gateway_cache(lora_gateway_id)
-                    if self.n3l_ingress is not None:
-                        self.n3l_ingress.router.retire_node(job.node_id)
-                        if lora_gateway_id is not None:
-                            self.n3l_ingress.router.retire_gateway(lora_gateway_id)
-                completed = self.registration_registry.mark_runtime_cleanup_complete(
-                    job.retirement_id
+                _LOGGER.warning(
+                    "Deferred node retirement cleanup retirement_id=%d node=%s reason=%s",
+                    job.retirement_id,
+                    job.node_id,
+                    failure_reason,
                 )
-                _LOGGER.info(
-                    "Completed runtime retirement cleanup retirement_id=%d node=%s state=%s",
-                    completed.retirement_id,
-                    completed.node_id,
-                    completed.state,
-                )
+                continue
+
+            self._clear_node_runtime_state(
+                job.node_id,
+                lora_gateway_id=lora_gateway_id,
+                retire_router=True,
+            )
+            completed = self.registration_registry.mark_runtime_cleanup_complete(
+                job.retirement_id
+            )
+            _LOGGER.info(
+                "Completed runtime retirement cleanup retirement_id=%d node=%s state=%s",
+                completed.retirement_id,
+                completed.node_id,
+                completed.state,
+            )
 
     def _publish_diagnostic(self, node_id: str, reason: str) -> None:
-        self._publish(
+        self._publish_for_node(
+            node_id,
             PublishMessage(
                 topic=diagnostic_topic(self.settings.system_id, node_id),
                 payload={
@@ -526,7 +1132,7 @@ class ManagerMqttService:
                     "message": reason[:512],
                     "updated_at": _now_text(),
                 },
-            )
+            ),
         )
 
     def _on_connect(
@@ -540,6 +1146,7 @@ class ManagerMqttService:
         if reason_code.is_failure:
             _LOGGER.error("MQTT connection rejected: %s", reason_code)
             return
+        self._bump_mqtt_session_epoch()
 
         topics = [
             ingress_subscription(self.settings.system_id),
@@ -585,6 +1192,7 @@ class ManagerMqttService:
         reason_code: mqtt.ReasonCode,
         properties: mqtt.Properties | None,
     ) -> None:
+        self._bump_mqtt_session_epoch()
         if reason_code.is_failure:
             _LOGGER.warning("Unexpected MQTT disconnect: %s", reason_code)
         else:
@@ -731,12 +1339,7 @@ class ManagerMqttService:
         if status_topic is not None:
             if status_topic.system_id != self.settings.system_id:
                 return True
-            if (
-                self.registration_registry is not None
-                and not self.registration_registry.is_node_id_ingress_allowed(
-                    status_topic.node_id
-                )
-            ):
+            if not self._is_node_publish_allowed(status_topic.node_id):
                 _LOGGER.warning(
                     "Rejected node OTA status for retired or unassigned node=%s",
                     status_topic.node_id,
@@ -752,7 +1355,11 @@ class ManagerMqttService:
                 payload_bytes,
             )
             for outgoing in result.messages:
-                self._publish(outgoing)
+                target_node = (
+                    self._extract_node_ota_topic_node_id(outgoing.topic)
+                    or status_topic.node_id
+                )
+                self._publish_for_node(target_node, outgoing)
             for affected_node in result.affected_nodes:
                 self._publish_node_ota_surface(affected_node)
             return True
@@ -764,6 +1371,12 @@ class ManagerMqttService:
         if control_topic is None:
             return False
         if control_topic.system_id != self.settings.system_id:
+            return True
+        if not self._is_node_publish_allowed(control_topic.node_id):
+            _LOGGER.warning(
+                "Rejected Home Assistant node OTA trigger for retired or unassigned node=%s",
+                control_topic.node_id,
+            )
             return True
         if bool(getattr(message, "retain", False)):
             _LOGGER.warning(
@@ -800,7 +1413,11 @@ class ManagerMqttService:
             expected_fw_build_seq=expected_seq,
         )
         for outgoing in action.messages:
-            self._publish(outgoing)
+            target_node = (
+                self._extract_node_ota_topic_node_id(outgoing.topic)
+                or control_topic.node_id
+            )
+            self._publish_for_node(target_node, outgoing)
         for affected_node in action.affected_nodes:
             self._publish_node_ota_surface(affected_node)
         if not action.affected_nodes:
@@ -836,7 +1453,8 @@ class ManagerMqttService:
             tx_id: str | None = None,
         ) -> None:
             assert self.ha_n3l is not None
-            self._publish(
+            self._publish_for_node(
+                node_id,
                 self.ha_n3l.command_result_message(
                     node_id=node_id,
                     action=action,
@@ -846,7 +1464,7 @@ class ManagerMqttService:
                     cmd_id=cmd_id,
                     sync_seq=sync_seq,
                     tx_id=tx_id,
-                )
+                ),
             )
 
         if not self.settings.n3l_ha_control_enabled:
@@ -878,18 +1496,10 @@ class ManagerMqttService:
                 code="n3l_control_qos_invalid",
             )
             return True
-        if (
-            self.registration_registry is not None
-            and not self.registration_registry.is_node_id_ingress_allowed(node_id)
-        ):
+        if not self._is_node_publish_allowed(node_id):
             _LOGGER.warning(
                 "Rejected N3-L HA control for retired or unassigned node=%s",
                 node_id,
-            )
-            _publish_result(
-                action="unknown",
-                status="rejected",
-                code="node_not_active",
             )
             return True
 
@@ -929,7 +1539,7 @@ class ManagerMqttService:
                     enforce_cooldown=True,
                 )
             if tx_msg is not None:
-                self._publish(tx_msg)
+                self._publish_for_node(node_id, tx_msg)
             _publish_result(
                 action=req.action,
                 status=ts_res.status,
@@ -965,7 +1575,7 @@ class ManagerMqttService:
                 window_s=req.window_s,
             )
         if tx_msg is not None:
-            self._publish(tx_msg)
+            self._publish_for_node(node_id, tx_msg)
         _publish_result(
             action=req.action,
             status=cmd_res.status,
@@ -1017,6 +1627,13 @@ class ManagerMqttService:
             return False
         if frame_topic.system_id != self.settings.system_id:
             return True
+        if not self._is_node_publish_allowed(frame_topic.node_id):
+            _LOGGER.warning(
+                "Rejected N3-L frame for retired or unassigned node=%s gateway=%s",
+                frame_topic.node_id,
+                frame_topic.gateway_id,
+            )
+            return True
 
         with self._lifecycle_lock:
             result = self.n3l_ingress.process_gateway_frame(
@@ -1024,11 +1641,27 @@ class ManagerMqttService:
                 message.payload,
             )
 
+        target_node_id = result.node_id or frame_topic.node_id
         canonical_document: dict[str, Any] | None = None
+        dropped_retired = False
         for outgoing in result.messages:
-            self._publish(outgoing)
+            _published, allowed = self._publish_for_node(target_node_id, outgoing)
+            if not allowed:
+                dropped_retired = True
+                break
             if outgoing.topic.endswith("/telemetry") and isinstance(outgoing.payload, dict):
                 canonical_document = outgoing.payload
+
+        if dropped_retired:
+            with self._lifecycle_lock:
+                self.processor.clear_node_state(target_node_id)
+                self.discovery.clear_node_cache(target_node_id)
+            _LOGGER.info(
+                "Dropped accepted N3-L frame publish after retirement node=%s gateway=%s",
+                target_node_id,
+                result.gateway_id,
+            )
+            return True
 
         if canonical_document is not None:
             self._publish_discovery(canonical_document)
@@ -1113,12 +1746,8 @@ class ManagerMqttService:
                         self.processor.clear_node_state(canonical.node_id)
                         self.discovery.clear_node_cache(canonical.node_id)
                 return
-            if (
-                canonical is not None
-                and self.registration_registry is not None
-                and not self.registration_registry.is_node_id_ingress_allowed(
-                    canonical.node_id
-                )
+            if canonical is not None and not self._is_node_publish_allowed(
+                canonical.node_id
             ):
                 with self._lifecycle_lock:
                     self.processor.clear_node_state(canonical.node_id)
@@ -1130,6 +1759,17 @@ class ManagerMqttService:
                 return
             with self._lifecycle_lock:
                 restored = self.processor.restore_canonical(message.topic, message.payload)
+            if canonical is not None and not self._is_node_publish_allowed(
+                canonical.node_id
+            ):
+                with self._lifecycle_lock:
+                    self.processor.clear_node_state(canonical.node_id)
+                    self.discovery.clear_node_cache(canonical.node_id)
+                _LOGGER.warning(
+                    "Cleared restored canonical state after concurrent retirement node=%s",
+                    canonical.node_id,
+                )
+                return
             if restored.status == "restored":
                 _LOGGER.debug(
                     "Restored canonical telemetry node=%s key=%s last_seen=%s",
@@ -1155,13 +1795,7 @@ class ManagerMqttService:
             ingress = parse_node_telemetry_topic(message.topic)
         except ValueError:
             ingress = None
-        if (
-            ingress is not None
-            and self.registration_registry is not None
-            and not self.registration_registry.is_node_id_ingress_allowed(
-                ingress.node_id
-            )
-        ):
+        if ingress is not None and not self._is_node_publish_allowed(ingress.node_id):
             _LOGGER.warning(
                 "Rejected telemetry for retired or unassigned node=%s",
                 ingress.node_id,
@@ -1172,9 +1806,22 @@ class ManagerMqttService:
             result = self.processor.process(message.topic, message.payload)
 
         if result.status == "accepted":
+            node_id = result.node_id or (ingress.node_id if ingress is not None else None)
             canonical_document: dict[str, Any] | None = None
             for outgoing in result.messages:
-                self._publish(outgoing)
+                if node_id is not None:
+                    _published, allowed = self._publish_for_node(node_id, outgoing)
+                    if not allowed:
+                        with self._lifecycle_lock:
+                            self.processor.clear_node_state(node_id)
+                            self.discovery.clear_node_cache(node_id)
+                        _LOGGER.info(
+                            "Dropped accepted telemetry after retirement node=%s",
+                            node_id,
+                        )
+                        return
+                else:
+                    self._publish(outgoing)
                 if outgoing.topic.endswith("/telemetry"):
                     canonical_document = outgoing.payload
             if canonical_document is not None:
@@ -1212,7 +1859,11 @@ class ManagerMqttService:
                 _LOGGER.debug("Node OTA remote sync skipped or failed: %s", exc)
         expired = self.node_ota_manager.expire_stale_jobs()
         for outgoing in expired.messages:
-            self._publish(outgoing)
+            target_node = self._extract_node_ota_topic_node_id(outgoing.topic)
+            if target_node is not None:
+                self._publish_for_node(target_node, outgoing)
+            else:
+                self._publish(outgoing)
         for affected_node in expired.affected_nodes:
             self._publish_node_ota_surface(affected_node)
 
@@ -1267,14 +1918,27 @@ class ManagerMqttService:
                 with self._lifecycle_lock:
                     stale_messages = self.processor.stale_messages()
                 for message in stale_messages:
+                    node_id = (
+                        message.payload.get("node_id")
+                        if isinstance(message.payload, dict)
+                        else None
+                    )
+                    if isinstance(node_id, str):
+                        published, allowed = self._publish_for_node(node_id, message)
+                        if not allowed:
+                            with self._lifecycle_lock:
+                                self.processor.clear_node_state(node_id)
+                            continue
+                        if published:
+                            _LOGGER.info("Published unavailable state topic=%s", message.topic)
+                            continue
+                        with self._lifecycle_lock:
+                            self.processor.mark_unavailable_publish_failed(node_id)
+                        _LOGGER.warning("Deferred unavailable state topic=%s; will retry", message.topic)
+                        continue
                     if self._publish(message):
                         _LOGGER.info("Published unavailable state topic=%s", message.topic)
                         continue
-
-                    node_id = message.payload.get("node_id")
-                    if isinstance(node_id, str):
-                        with self._lifecycle_lock:
-                            self.processor.mark_unavailable_publish_failed(node_id)
                     _LOGGER.warning("Deferred unavailable state topic=%s; will retry", message.topic)
         except KeyboardInterrupt:
             _LOGGER.info("Stopping greenhouse-manager")
