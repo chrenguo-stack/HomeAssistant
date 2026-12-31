@@ -287,10 +287,10 @@ def test_archive_interruption_leaves_version_available_for_retry(offer, tmp_path
     release = verify(offer)
     original_publish = deploy._publish
 
-    def interrupt_on_signature(path, content, created):
+    def interrupt_on_signature(path, content, created, *, mode):
         if path.name == update.RELEASE_SIGNATURE:
             raise OSError("injected archive write failure")
-        original_publish(path, content, created)
+        original_publish(path, content, created, mode=mode)
 
     with monkeypatch.context() as patch:
         patch.setattr(deploy, "_publish", interrupt_on_signature)
@@ -539,3 +539,45 @@ def test_visible_slot_must_be_synced_on_retry_before_claiming_authority(offer, e
 
     assert arm(offer, enrolled_host)["status"] == "TRIAL_ARMED"
     assert json.loads(installed.read_bytes())["highest_accepted_version"] == "0.2.0"
+
+
+@pytest.mark.parametrize("mask", [0o077, 0o022])
+def test_trial_and_private_archive_modes_on_retry(tmp_path, mask):
+    import time
+
+    releases = tmp_path / "releases"
+    archive = tmp_path / "archive"
+    archive.mkdir(mode=0o700)
+    release = SimpleNamespace(updater_version="1.2.3", expires_at_unix=int(time.time()) + 300,
+                              manifest=b"manifest", signature=b"s" * 64)
+    previous = os.umask(mask)
+    try:
+        update._stage_trial_pyz(releases, release.updater_version, b"pyz")
+        path = update.archive_verified_updater_release(release, archive)
+        inode = path.stat().st_ino
+        update._stage_trial_pyz(releases, release.updater_version, b"pyz")
+        assert update.archive_verified_updater_release(release, archive) == path
+        assert path.stat().st_ino == inode
+    finally:
+        os.umask(previous)
+    slot = releases / release.updater_version
+    for item, mode in [(releases, 0o755), (slot, 0o755), (slot / deploy.ARCHIVE, 0o644),
+                       (archive, 0o700), (path, 0o700), (path / update.RELEASE_MANIFEST, 0o600),
+                       (path / update.RELEASE_SIGNATURE, 0o600)]:
+        assert stat.S_IMODE(item.stat().st_mode) == mode
+
+
+@pytest.mark.parametrize("level", ["releases", "version"])
+@pytest.mark.parametrize("mode", [0o700, 0o711, 0o750, 0o775, None])
+def test_trial_rejects_directory_drift(tmp_path, level, mode):
+    releases = tmp_path / "releases"
+    update._stage_trial_pyz(releases, "1.2.3", b"pyz")
+    path = releases if level == "releases" else releases / "1.2.3"
+    if mode is None:
+        target = path.rename(tmp_path / "target")
+        path.symlink_to(target)
+    else:
+        path.chmod(mode)
+    with pytest.raises(UpdaterV2Error, match="slot_conflict"):
+        update._stage_trial_pyz(releases, "1.2.3", b"pyz")
+    assert stat.S_IMODE(path.stat().st_mode) == (mode or 0o755)

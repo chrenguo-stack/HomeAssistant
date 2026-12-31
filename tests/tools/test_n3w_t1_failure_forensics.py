@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
+import stat
 import sys
 from pathlib import Path
 
@@ -186,3 +188,25 @@ def test_forensics_source_has_no_target_mutation_commands():
         "scp ",
     ):
         assert forbidden not in source
+
+
+@pytest.mark.parametrize("mask", [0o077, 0o022])
+def test_private_forensics_create_replace_and_refuse_link(tmp_path, mask):
+    root = tmp_path / "evidence"
+    path = root / forensics.FAILURE_SUMMARY
+    previous = os.umask(mask)
+    try:
+        forensics.freeze_failure(root, failure())
+        assert stat.S_IMODE(root.stat().st_mode) == 0o700
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        forensics._atomic_private_write(path, {}, refuse_existing=False)
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    finally:
+        os.umask(previous)
+    target = path.rename(tmp_path / "object")
+    target.chmod(0o644)
+    path.symlink_to(target)
+    for exclusive in (True, False):
+        with pytest.raises(forensics.FailureForensicsError):
+            forensics._atomic_private_write(path, {}, refuse_existing=exclusive)
+        assert path.is_symlink() and stat.S_IMODE(target.stat().st_mode) == 0o644

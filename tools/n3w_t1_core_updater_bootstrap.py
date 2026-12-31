@@ -971,7 +971,8 @@ def _verified_pyz(releases: Path, slot: Slot) -> Path:
         raise BootstrapError("updater_slot_path_invalid")
     for directory in (releases, path.parent):
         entry = directory.lstat()
-        if not stat.S_ISDIR(entry.st_mode) or entry.st_uid != os.geteuid() or entry.st_mode & 0o022:
+        if (not stat.S_ISDIR(entry.st_mode) or entry.st_uid != os.geteuid()
+                or entry.st_mode & 0o022 or entry.st_mode & 0o055 != 0o055):
             raise BootstrapError("updater_slot_path_invalid")
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(descriptor, "rb") as stream:

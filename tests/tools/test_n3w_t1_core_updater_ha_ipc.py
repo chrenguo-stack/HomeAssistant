@@ -1217,3 +1217,45 @@ def test_fresh_watchdog_uses_half_interval_only_in_main_process(monkeypatch):
     assert _watchdog_interval_seconds() == 15.0
     monkeypatch.setenv("WATCHDOG_PID", str(os.getpid() + 1))
     assert _watchdog_interval_seconds() is None
+
+
+@pytest.mark.parametrize("own,active,slot,expired", [
+    ("tx1", None, "accepted", False),
+    ("tx1", "tx2", "accepted", False),
+    ("tx1", "tx1", "candidate", True),
+    ("tx1", "tx1", "accepted", True),
+    (None, "tx2", "accepted", True),
+    ("tx1", None, "other", True),
+    ("tx1", "tx2", "other", True),
+    ("tx1", None, None, True),
+    ("tx1", "missing-id", "accepted", True),
+    ("tx1", "corrupt", "accepted", True),
+    ("tx1", "unreadable", "accepted", True),
+])
+def test_trial_deadline_rechecks_accepted_and_transaction(tmp_path, monkeypatch, own, active, slot, expired):
+    import n3w_t1_core_updater_bootstrap as boot
+
+    reads = []
+
+    def inspect(root):
+        reads.append(root)
+        if active == "corrupt":
+            return json.loads("{")
+        if active == "unreadable":
+            raise OSError
+        trial = None if active is None else {"transaction_id": active}
+        return {"accepted": {"pyz_sha256": "accepted"}, "trial": {} if active == "missing-id" else trial}
+
+    monkeypatch.setattr(boot, "readonly_inspect_state", inspect)
+    server = UnixSocketHaOtaServer(
+        dispatcher=None, path=tmp_path / "ipc", expected_peer_uid=os.geteuid(), state_root=tmp_path,
+        trial_tx_id=own, trial_deadline_monotonic=float("inf"), self_slot_sha256=slot,
+    )
+    assert not server._trial_expired_without_commit()
+    assert not reads
+    server.trial_deadline_monotonic = 0
+    assert server._trial_expired_without_commit() is expired
+    assert (server.trial_tx_id, server.trial_deadline_monotonic) == ((own, 0) if expired else (None, None))
+    if not expired:
+        assert not server._trial_expired_without_commit()
+    assert reads == [tmp_path]
