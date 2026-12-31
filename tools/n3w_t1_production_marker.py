@@ -60,7 +60,11 @@ def _ensure_parent(path: Path) -> None:
     if not grandparent.is_dir() or grandparent.is_symlink():
         raise ProductionMarkerError("marker_parent_base_invalid")
     parent.mkdir(mode=0o700)
-    os.chmod(parent, 0o700, follow_symlinks=False)
+    fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
     _fsync_directory(grandparent)
     _authority_root_metadata(parent)
 
@@ -148,7 +152,6 @@ def _atomic_create(path: Path, payload: bytes) -> None:
             os.link(temp, path, follow_symlinks=False)
         except FileExistsError as error:
             raise ProductionMarkerError("marker_already_exists") from error
-        os.chmod(path, 0o600, follow_symlinks=False)
         temp.unlink()
         _fsync_directory(path.parent)
     finally:
@@ -162,7 +165,6 @@ def _atomic_replace(path: Path, payload: bytes) -> None:
     try:
         _authority_root_metadata(path.parent)
         os.replace(temp, path)
-        os.chmod(path, 0o600, follow_symlinks=False)
         _fsync_directory(path.parent)
     finally:
         temp.unlink(missing_ok=True)

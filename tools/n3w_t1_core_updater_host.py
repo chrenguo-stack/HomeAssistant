@@ -72,6 +72,7 @@ REQUIRED_ACTIVE_ENABLED_UNITS = (
     SERVICES_UNIT,
     CERT_LIFECYCLE_TIMER,
 )
+PRE_REBOOT_DEFERRED_UNITS = frozenset({PROVISION_UNIT, CERT_LIFECYCLE_TIMER})
 RELEVANT_UNITS = frozenset(
     (*REQUIRED_ACTIVE_ENABLED_UNITS, CERT_LIFECYCLE_UNIT)
 )
@@ -91,6 +92,13 @@ MANAGER_DATA_BINDS = {
     "/var/lib/greenhouse-manager/manager": Path("/var/lib/greenhouse-manager/manager"),
     "/var/lib/greenhouse-manager/n3w": Path("/var/lib/greenhouse-manager/n3w"),
 }
+N3L_ROOT = "/var/lib/greenhouse-manager/n3l"
+N3L_SOURCE = Path(N3L_ROOT)
+N3L_PATHS = {
+    "GREENHOUSE_N3L_STATE_DB_PATH": f"{N3L_ROOT}/n3l-state.sqlite3",
+    "GREENHOUSE_N3L_REPLAY_DB_PATH": f"{N3L_ROOT}/n3l-replay.sqlite3",
+}
+N3L_ENABLED = "GREENHOUSE_N3L_ENABLED"
 MANAGER_DATA_PATHS = {
     "GH_PAIRING_DB_PATH": "/var/lib/greenhouse-manager/manager/manager-state.sqlite3",
     "GH_HISTORY_DB_PATH": "/var/lib/greenhouse-manager/manager/manager-state.sqlite3",
@@ -108,7 +116,8 @@ def _overlaps_directory(path: Path, directory: Path) -> bool:
     return path.is_relative_to(directory) or directory.is_relative_to(path)
 
 
-def _validate_manager_data_mounts(mounts: list[dict[str, Any]], *, runtime: bool) -> None:
+def _validate_manager_data_mounts(mounts: list[dict[str, Any]], *, runtime: bool) -> dict[str, Path]:
+    allowed = {**MANAGER_DATA_BINDS, N3L_ROOT: N3L_SOURCE}
     bound = set()
     for mount in mounts:
         if runtime:
@@ -119,16 +128,37 @@ def _validate_manager_data_mounts(mounts: list[dict[str, Any]], *, runtime: bool
             writable = not read_only if type(read_only) is bool else None
         if not isinstance(target, str) or not Path(target).is_absolute() or ".." in Path(target).parts or type(writable) is not bool:
             raise UpdaterError("manager_data_mount_invalid")
-        if target in MANAGER_DATA_BINDS:
-            if kind != "bind" or source != str(MANAGER_DATA_BINDS[target]) or not writable or target in bound:
+        if target in allowed:
+            if kind != "bind" or source != str(allowed[target]) or not writable or target in bound:
                 raise UpdaterError("manager_data_mount_drift")
             bound.add(target)
-        elif any(_overlaps_directory(Path(target), Path(root)) for root in MANAGER_DATA_BINDS):
+        elif any(_overlaps_directory(Path(target), Path(root)) for root in allowed):
             raise UpdaterError("manager_data_mount_shadowed")
         elif writable and not (kind == "tmpfs" and target in MANAGER_EPHEMERAL_MOUNTS):
             raise UpdaterError("manager_data_writable_mount_unscoped")
-    if bound != MANAGER_DATA_BINDS.keys():
+    if not MANAGER_DATA_BINDS.keys() <= bound:
         raise UpdaterError("manager_data_mount_missing")
+    return {target: path for target, path in allowed.items() if target in bound}
+
+
+def _n3l_mode(environment: dict[str, Any], binds: dict[str, Path]) -> str | None:
+    mode = environment.get(N3L_ENABLED)
+    if N3L_ROOT in binds:
+        if mode not in ("true", "false") or any(environment.get(k) != v for k, v in N3L_PATHS.items()):
+            raise UpdaterError("manager_n3l_setting_drift")
+    elif mode not in (None, "false") or N3L_PATHS.keys() & environment.keys():
+        raise UpdaterError("manager_n3l_mount_missing")
+    return mode
+
+
+def _compose_data_binds(manager: dict[str, Any]) -> dict[str, Path]:
+    mounts, env = manager.get("volumes"), manager.get("environment")
+    if (not isinstance(mounts, list) or not all(isinstance(m, dict) for m in mounts)
+            or not isinstance(env, dict)):
+        raise UpdaterError("manager_data_compose_invalid")
+    binds = _validate_manager_data_mounts(mounts, runtime=False)
+    _n3l_mode(env, binds)
+    return binds
 
 
 def _validate_manager_data_paths(environment: dict[str, Any]) -> None:
@@ -139,9 +169,13 @@ def _validate_manager_data_paths(environment: dict[str, Any]) -> None:
 
 
 class LocalHost:
-    def __init__(self, *, allow_boot_starting: bool = False) -> None:
+    def __init__(
+        self, *, allow_boot_starting: bool = False,
+        allow_pre_reboot_deferred_units: bool = False,
+    ) -> None:
         self._component_guard_fd: int | None = None
         self._allow_boot_starting = allow_boot_starting
+        self._allow_pre_reboot_deferred_units = allow_pre_reboot_deferred_units
 
     def _run(
         self,
@@ -414,6 +448,13 @@ class LocalHost:
                 "enabled": self._systemctl("is-enabled", unit),
             }
         for unit in REQUIRED_ACTIVE_ENABLED_UNITS:
+            # F4 enables these units before their first boot activation.
+            if (
+                self._allow_pre_reboot_deferred_units is True
+                and unit in PRE_REBOOT_DEFERRED_UNITS
+                and units[unit] == {"active": "inactive", "enabled": "enabled"}
+            ):
+                continue
             if units[unit] != {"active": "active", "enabled": "enabled"}:
                 raise UpdaterError(f"unit_health_invalid:{unit}")
         if units[CERT_LIFECYCLE_UNIT]["active"] != "inactive":
@@ -878,7 +919,7 @@ class LocalHost:
             or not isinstance(mounts, list) or not all(isinstance(item, dict) for item in mounts)
         ):
             return None
-        _validate_manager_data_mounts(mounts, runtime=False)
+        _compose_data_binds(service)
         replay_root = MANAGER_DATA_BINDS[str(Path(replay_path).parent)]
 
         def bound_runtime(component: str) -> dict[str, Any]:
@@ -1015,9 +1056,9 @@ class LocalHost:
             or any(not isinstance(item, str) or item.split(":", 1)[0] not in MANAGER_EPHEMERAL_MOUNTS for item in tmpfs)
         ):
             raise UpdaterError("manager_data_compose_invalid")
-        _validate_manager_data_mounts(mounts, runtime=False)
+        binds = _compose_data_binds(manager)
         _validate_manager_data_paths(environment)
-        for source in MANAGER_DATA_BINDS.values():
+        for source in binds.values():
             if not source.is_dir() or source.resolve(strict=True) != source:
                 raise UpdaterError("manager_data_host_directory_invalid")
 
@@ -1026,7 +1067,9 @@ class LocalHost:
         managers = [container for container in containers if container["Id"].startswith(manager_id)]
         if len(managers) != 1:
             raise UpdaterError("manager_data_writer_inventory_unavailable")
-        self._assert_manager_runtime_data_authority(managers[0], managers[0]["Mounts"])
+        live = self._assert_manager_runtime_data_authority(managers[0], managers[0]["Mounts"])
+        if live != (binds, _n3l_mode(environment, binds)):
+            raise UpdaterError("manager_data_runtime_scope_drift")
         self._assert_no_other_manager_writer(containers, manager=managers[0])
 
     def _manager_writer_inventory(self) -> list[dict[str, Any]]:
@@ -1067,7 +1110,7 @@ class LocalHost:
                 if not isinstance(source, str) or not Path(source).is_absolute() or mount.get("RW") is not True:
                     raise UpdaterError("manager_data_writer_inventory_unavailable")
                 real_source = Path(source).resolve()
-                if any(_overlaps_directory(real_source, root) for root in MANAGER_DATA_BINDS.values()):
+                if any(_overlaps_directory(real_source, root) for root in (*MANAGER_DATA_BINDS.values(), N3L_SOURCE)):
                     raise UpdaterError("manager_data_additional_container_writer")
 
     def assert_manager_data_quiesced(self) -> None:
@@ -1080,7 +1123,10 @@ class LocalHost:
     def manager_data_recovery(self, state_root: Path):
         from n3w_t1_core_updater_manager_data import ManagerDataRecovery
 
-        roots = {Path(target).name: source for target, source in MANAGER_DATA_BINDS.items()}
+        manager = self.render_compose()["services"]["manager"]
+        binds = _compose_data_binds(manager)
+        _validate_manager_data_paths(manager["environment"])
+        roots = {Path(target).name: source for target, source in binds.items()}
         return ManagerDataRecovery(state_root, roots)
 
     def require_manager_recovery_guard(self) -> None:
@@ -1097,6 +1143,21 @@ class LocalHost:
         result = self._run(command, check=False)
         if result.returncode or result.stdout.strip() != MANAGER_TARGET_ACCEPTANCE_CAPABILITY.encode():
             raise UpdaterError("manager_recovery_guard_not_available")
+        if N3L_ROOT in _compose_data_binds(self.render_compose()["services"]["manager"]):
+            # Probe the verified accepted program directly under the maintenance lock.
+            # Existing fixed launchers do not know this new probe.
+            import n3w_t1_core_updater_bootstrap as boot
+            from n3w_t1_core_updater_manager_data import N3L_CAPABILITY
+            from n3w_t1_core_updater_self_update import _verify_bootstrap_enrollment
+
+            program = archive
+            if os.path.lexists(boot.STATE_ROOT / boot.ACTIVATION_RECORD):
+                _verify_bootstrap_enrollment(boot.STATE_ROOT, Path("/"))
+                _, slot = boot.read_accepted_slot(boot.STATE_ROOT, boot.RELEASES_ROOT)
+                program = str(slot)
+            probe = self._run(("/usr/bin/python3", "-I", program, "--manager-n3l-capability"), check=False)
+            if probe.returncode or probe.stdout.strip() != N3L_CAPABILITY.encode():
+                raise UpdaterError("manager_n3l_recovery_unavailable")
         self._require_recovery_dispatch("manager", "upgrade.json")
 
     def require_broker_recovery_dispatch(self) -> None:
@@ -1139,7 +1200,9 @@ class LocalHost:
         self._run(("systemctl", "start", SERVICES_UNIT), timeout=180)
 
     @staticmethod
-    def _assert_manager_runtime_data_authority(container: dict[str, Any], mounts: list[dict[str, Any]]) -> None:
+    def _assert_manager_runtime_data_authority(
+        container: dict[str, Any], mounts: list[dict[str, Any]],
+    ) -> tuple[dict[str, Path], str | None]:
         host = container.get("HostConfig")
         config = container.get("Config")
         state = container.get("State")
@@ -1160,12 +1223,13 @@ class LocalHost:
             if not isinstance(item, str) or "=" not in item:
                 raise UpdaterError("manager_data_running_environment_invalid")
             key, value = item.split("=", 1)
-            if key in MANAGER_DATA_PATHS:
+            if key in MANAGER_DATA_PATHS or key in N3L_PATHS or key == N3L_ENABLED:
                 if key in selected:
                     raise UpdaterError("manager_data_running_environment_invalid")
                 selected[key] = value
         _validate_manager_data_paths(selected)
-        _validate_manager_data_mounts(mounts, runtime=True)
+        binds = _validate_manager_data_mounts(mounts, runtime=True)
+        return binds, _n3l_mode(selected, binds)
 
     def assert_mutation_safe(self, component: str) -> None:
         if component not in COMPONENTS:

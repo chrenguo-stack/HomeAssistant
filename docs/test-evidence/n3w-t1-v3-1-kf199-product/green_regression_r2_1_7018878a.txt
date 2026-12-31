@@ -1,0 +1,58 @@
+=== GREEN REGRESSION ON COMMIT A 7018878a2177b0a78b6cf610ba7961c39f166601 ===
+=== [1] REVIEW BOUNDARY & INDEPENDENT SCRIPTS ===
+stall none terminal replace offset (s) [-1.626] COMMITTED accepted 1.1.0 trial cleared True delegations 0 next selection 1.1.0
+.sync returns installed at deadline+0.150 still old accepted, consumed trial visible
+stall installed terminal replace offset (s) [] TRIAL_AWAITING_DECISION accepted 1.0.0 trial cleared False delegations 1 next selection 1.0.0
+.sync returns terminal at deadline+0.151 still old accepted, consumed trial visible
+stall terminal terminal replace offset (s) [] TRIAL_AWAITING_DECISION accepted 1.0.0 trial cleared False delegations 1 next selection 1.0.0
+.candidate exit 75 STATUS=Updater trial deadline expired without commit
+before terminal rename: deadline offset 0.215s accepted 1.0.0 remaining 0
+result TRIAL_AWAITING_DECISION accepted 1.0.0 trial cleared False recovery calls 1 next slot 1.0.0
+.test-only rejection before rename: ROLLED_BACK accepted 1.0.0 trial cleared True watermark 1.1.0
+.....updater_ipc_listener_mismatch
+.updater_ipc_listener_mismatch
+.......updater_trial_expired
+...
+20 passed in 11.12s
+RC_REVIEW=0
+=== [2] TARGETED P1-R2-01 4-CASE REGRESSION ===
+============================= test session starts ==============================
+platform linux -- Python 3.12.16, pytest-9.2.0, pluggy-1.7.0 -- <scratch-env>
+rootdir: <repo>
+collecting ... collected 68 items / 64 deselected / 4 selected
+
+tests/tools/test_n3w_t1_kf199_option_c_product.py::test_p1_r2_01_normal_commit_before_deadline_succeeds_without_rehash PASSED [ 25%]
+tests/tools/test_n3w_t1_kf199_option_c_product.py::test_p1_r2_01_terminal_fsync_crossing_deadline_blocks_replace_and_rolls_back PASSED [ 50%]
+tests/tools/test_n3w_t1_kf199_option_c_product.py::test_p1_r2_01_expired_real_ipc_child_exiting_75_during_terminal_fsync_cannot_commit PASSED [ 75%]
+tests/tools/test_n3w_t1_kf199_option_c_product.py::test_p1_r2_01_post_replace_dir_fsync_failure_preserves_existing_persistence_semantics PASSED [100%]
+
+======================= 4 passed, 64 deselected in 6.05s =======================
+RC_P1_R2_01=0
+=== [3] FULL 10-SUITE VENV REGRESSION ROUND 1 ===
+........................................................................ [ 11%]
+........................................................................ [ 22%]
+........................................................................ [ 34%]
+........................................................................ [ 45%]
+........................................................................ [ 57%]
+................................s....................................... [ 68%]
+........................................................................ [ 80%]
+........................................................................ [ 91%]
+....................................................                     [100%]
+=========================== short test summary info ============================
+SKIPPED [1] tests/tools/test_n3w_t1_core_updater_signed_release.py:349: frozen HA archive is supplied by the exact target-binding job
+627 passed, 1 skipped in 106.00s (0:01:46)
+RC_FULL_R1=0
+=== [4] FULL 10-SUITE VENV REGRESSION ROUND 2 ===
+........................................................................ [ 11%]
+........................................................................ [ 22%]
+........................................................................ [ 34%]
+........................................................................ [ 45%]
+........................................................................ [ 57%]
+................................s....................................... [ 68%]
+........................................................................ [ 80%]
+........................................................................ [ 91%]
+....................................................                     [100%]
+=========================== short test summary info ============================
+SKIPPED [1] tests/tools/test_n3w_t1_core_updater_signed_release.py:349: frozen HA archive is supplied by the exact target-binding job
+627 passed, 1 skipped in 98.82s (0:01:38)
+RC_FULL_R2=0

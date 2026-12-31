@@ -11,6 +11,7 @@ from .replay_registry import ReplayRegistry, ReplayRegistryUnavailable, ReplayTu
 
 _SCHEMA_VERSION = 1
 _SESSION_HEX = re.compile(r"^[0-9a-f]{16}$")
+REPLAY_SEEN_WINDOW = 64
 IngressSource = Literal["direct", "relay"]
 CanonicalStatus = Literal["accepted", "duplicate", "rejected"]
 
@@ -68,6 +69,26 @@ def _parse_session_hex(value: object) -> int:
     return parsed
 
 
+def _trim_replay_seen(
+    connection: sqlite3.Connection,
+    *,
+    node_id: str,
+    boot_id: str,
+    max_seq: int,
+    window: int,
+) -> None:
+    """Keep only recent sequence positions per (node_id, boot_id) without changing high-water."""
+    if max_seq < window:
+        return
+    connection.execute(
+        """
+        DELETE FROM n3w_replay_seen
+        WHERE node_id = ? AND boot_id = ? AND seq <= ?
+        """,
+        (node_id, boot_id, max_seq - window),
+    )
+
+
 class N3wCanonicalIngressCoordinator:
     """Durable transport-independent `(BOOT_ID, SEQ)` canonical high-water.
 
@@ -82,9 +103,13 @@ class N3wCanonicalIngressCoordinator:
         *,
         replay_registry: ReplayRegistry,
         ingress_allowed: Callable[[str], bool],
+        replay_seen_window: int = REPLAY_SEEN_WINDOW,
     ) -> None:
+        if isinstance(replay_seen_window, bool) or replay_seen_window < 1:
+            raise ValueError("replay_seen_window must be >= 1")
         self.replay_registry = replay_registry
         self.ingress_allowed = ingress_allowed
+        self.replay_seen_window = replay_seen_window
         self._initialize()
 
     def _initialize(self) -> None:
@@ -124,6 +149,16 @@ class N3wCanonicalIngressCoordinator:
                     raise ReplayRegistryUnavailable("canonical_cursor_schema_mismatch")
                 self._migrate_replay_high_water(connection)
                 self._migrate_legacy_path_high_water(connection)
+                for row in connection.execute(
+                    "SELECT node_id, boot_session_hex, seq FROM n3w_canonical_cursors"
+                ).fetchall():
+                    _trim_replay_seen(
+                        connection,
+                        node_id=row["node_id"],
+                        boot_id=f"boot_{row['boot_session_hex']}",
+                        max_seq=row["seq"],
+                        window=self.replay_seen_window,
+                    )
         except ReplayRegistryUnavailable:
             raise
         except sqlite3.Error as error:
@@ -329,6 +364,13 @@ class N3wCanonicalIngressCoordinator:
                     source=source,
                     gateway_id=gateway_id,
                     updated_at=observed_at,
+                )
+                _trim_replay_seen(
+                    connection,
+                    node_id=node_id,
+                    boot_id=boot_id,
+                    max_seq=key.seq,
+                    window=self.replay_seen_window,
                 )
                 return CanonicalIngressDecision(
                     "accepted", node_id, source, None, gateway_id, boot_id, seq

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import fcntl
 import hashlib
 import json
@@ -14,10 +15,11 @@ import ssl
 import stat
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Sequence
+from typing import Callable, Sequence
 
 SCHEMA = "gh.n3w-broker-certificate-lifecycle/1"
 EXPECTED_ACTIVATION_UNIT = "n3wfc4-broker-activation.service"
@@ -32,6 +34,12 @@ DEFAULT_PROBE_HOST = "127.0.0.1"
 DEFAULT_PROBE_PORT = 8883
 _COMMAND_TIMEOUT_SECONDS = 20
 _DNS_LABEL = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+_TRANSIENT_ERRNOS = frozenset({
+    errno.ECONNREFUSED,
+    errno.ETIMEDOUT,
+    errno.EHOSTUNREACH,
+    errno.ENETUNREACH,
+})
 
 
 class LifecycleError(RuntimeError):
@@ -73,6 +81,10 @@ class LifecycleConfig:
     ca_warning_days: int = CA_WARNING_DAYS
     ca_critical_days: int = CA_CRITICAL_DAYS
     ca_signing_safety_margin_days: int = CA_SIGNING_SAFETY_MARGIN_DAYS
+    total_budget_seconds: float = 150.0
+    rollback_reserve_seconds: float = 45.0
+    probe_wait_seconds: float = 30.0
+    probe_interval_seconds: float = 0.5
 
 
 def _run(argv: Sequence[str], *, timeout: int = _COMMAND_TIMEOUT_SECONDS) -> str:
@@ -548,6 +560,35 @@ def _probe_verified(
     return hashlib.sha256(der).hexdigest()
 
 
+def _is_transient_probe_error(error: BaseException) -> bool:
+    cause = error.__cause__ if isinstance(error, LifecycleError) else error
+    if isinstance(cause, ssl.SSLError) or cause is None:
+        return False
+    if isinstance(cause, (ConnectionRefusedError, TimeoutError, ConnectionResetError)):
+        return True
+    return isinstance(cause, OSError) and cause.errno in _TRANSIENT_ERRNOS
+
+
+def _wait_for_probe(
+    probe: Callable[[float], str],
+    *,
+    deadline: float,
+    interval: float = 0.5,
+    attempt_timeout: float = 10.0,
+) -> str:
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise LifecycleError("tls_readiness_timeout")
+        try:
+            return probe(min(attempt_timeout, max(0.2, remaining)))
+        except (LifecycleError, OSError) as error:
+            remaining = deadline - time.monotonic()
+            if not _is_transient_probe_error(error) or remaining <= 0:
+                raise
+            time.sleep(min(interval, remaining))
+
+
 def _require_prechange_endpoint(
     config: LifecycleConfig,
     server: CertificateInfo,
@@ -845,6 +886,7 @@ def auto_renew(
     _require_prechange_endpoint(config, server, now=current)
 
     status_doc["renewal_attempted"] = True
+    overall_deadline = time.monotonic() + config.total_budget_seconds
     original_bytes = config.server_cert.read_bytes()
     original_stat = config.server_cert.stat()
     workspace = _prepare_workspace(config.server_cert)
@@ -874,11 +916,20 @@ def auto_renew(
         replaced = True
         _fsync_directory(config.server_cert.parent)
         _restart_activation(config.activation_unit)
-        observed = _probe_verified(
-            config.probe_host,
-            config.probe_port,
-            config.server_name,
-            config.ca_cert,
+        renew_deadline = min(
+            time.monotonic() + config.probe_wait_seconds,
+            overall_deadline - config.rollback_reserve_seconds,
+        )
+        observed = _wait_for_probe(
+            lambda timeout: _probe_verified(
+                config.probe_host,
+                config.probe_port,
+                config.server_name,
+                config.ca_cert,
+                timeout=timeout,
+            ),
+            deadline=renew_deadline,
+            interval=config.probe_interval_seconds,
         )
         if observed != candidate_info.fingerprint:
             raise LifecycleError("postrenew_certificate_fingerprint_mismatch")
@@ -917,19 +968,33 @@ def auto_renew(
                 original_stat,
             )
             _restart_activation(config.activation_unit)
-            observed = _probe_unverified(
-                config.probe_host,
-                config.probe_port,
-                config.server_name,
+            rollback_deadline = min(
+                time.monotonic() + config.probe_wait_seconds,
+                overall_deadline,
+            )
+            observed = _wait_for_probe(
+                lambda timeout: _probe_unverified(
+                    config.probe_host,
+                    config.probe_port,
+                    config.server_name,
+                    timeout=timeout,
+                ),
+                deadline=rollback_deadline,
+                interval=config.probe_interval_seconds,
             )
             if observed != server.fingerprint:
                 raise LifecycleError("rollback_certificate_fingerprint_mismatch")
             if server.not_after > current:
-                verified = _probe_verified(
-                    config.probe_host,
-                    config.probe_port,
-                    config.server_name,
-                    config.ca_cert,
+                verified = _wait_for_probe(
+                    lambda timeout: _probe_verified(
+                        config.probe_host,
+                        config.probe_port,
+                        config.server_name,
+                        config.ca_cert,
+                        timeout=timeout,
+                    ),
+                    deadline=rollback_deadline,
+                    interval=config.probe_interval_seconds,
                 )
                 if verified != server.fingerprint:
                     raise LifecycleError("rollback_verified_certificate_mismatch")

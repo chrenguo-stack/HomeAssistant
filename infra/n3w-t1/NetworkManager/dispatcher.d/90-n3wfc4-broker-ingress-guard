@@ -16,13 +16,25 @@ esac
 
 /usr/bin/systemctl --quiet is-active docker.service || exit 0
 
+marker="/run/n3wfc4-guard-stopped-services"
+
 if /usr/bin/timeout 20s /usr/bin/systemctl reload-or-restart n3wfc4-broker-ingress-guard.service; then
     if /usr/bin/timeout 20s /usr/bin/systemctl reload-or-restart n3wfc4-registration-ingress-guard.service; then
         if /usr/bin/timeout 30s /usr/bin/systemctl start n3wfc4-broker-activation.service; then
+            if [ -f "$marker" ]; then
+                if /usr/bin/systemctl --quiet is-active n3wfc4-services-activation.service; then
+                    /usr/bin/rm -f "$marker" || true
+                else
+                    /usr/bin/timeout 30s /usr/bin/systemctl start --no-block n3wfc4-services-activation.service || true
+                fi
+            fi
             exit 0
         fi
     fi
 fi
 
+if /usr/bin/systemctl --quiet is-active n3wfc4-services-activation.service; then
+    : > "$marker" || true
+fi
 /usr/bin/timeout 30s /usr/bin/systemctl stop n3wfc4-broker-activation.service || true
 exit 1

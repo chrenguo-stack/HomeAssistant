@@ -180,6 +180,7 @@ F4_COMMANDS = {
     "F4_PERSISTENCE": ("enable-persistence",),
     "F4_CERT_AUDIT": ("certificate-audit",),
     "F4_CERT_TIMER": ("enable-certificate-timer",),
+    "F4_OTA_ASSEMBLY": ("assemble-ota",),
 }
 
 
@@ -287,6 +288,33 @@ def _tar_member_text(path: Path, member_name: str) -> str:
         raise ProductionExecutorError(
             f"release_tar_member_text_invalid:{member_name}"
         ) from error
+
+
+def _check_factory_payload(payload: Path, head: str) -> None:
+    """Reject review-only packages before SSH, approval or the production marker."""
+    with tempfile.TemporaryDirectory() as directory:
+        archive = Path(directory) / "runtime.tar.gz"
+        archive.write_bytes(_tar_member_bytes(payload, "runtime-payload.tar.gz"))
+        if _sha256(archive) != _tar_member_text(payload, "runtime-payload.sha256").split()[0]:
+            raise ProductionExecutorError("factory_archive_drift")
+        base = "runtime-source/opt/HomeAssistant/"
+        policy = json.loads(_tar_member_text(archive, base + "ota-factory-policy.json"))
+        prefix = base + "ota-factory/"
+        raw = _tar_member_bytes(archive, prefix + "manifest.json")
+        binding = json.loads(raw)
+        if (policy.get("source_head") != head or binding.get("source_head") != head
+                or binding.get("platform") != "linux/arm64"
+                or policy.get("manifest_sha256") != hashlib.sha256(raw).hexdigest()
+                or not all(policy.get(k) for k in ("business_trust", "updater_trust", "updater_version"))):
+            raise ProductionExecutorError("factory_authority_invalid")
+        for role in ("launcher", "recovery"):
+            folder = prefix + role + "/"
+            manifest = _tar_member_bytes(archive, folder + "manifest.json")
+            data = json.loads(manifest)
+            if (hashlib.sha256(manifest).hexdigest() != binding.get(role)
+                    or data["source_head"] != head
+                    or _tar_member_sha256(archive, folder + role + ".pyz") != data["files"]["ha-recovery.pyz"]):
+                raise ProductionExecutorError("factory_program_drift")
 
 
 def _target_failure_record(
@@ -686,6 +714,7 @@ class LiveProductionAdapter:
         if validate_release(release) != self.release:
             raise ProductionExecutorError("release_document_mismatch")
         report = verify_release_directory(self.release_root)
+        _check_factory_payload(self._artifact("f3_payload"), release["source_head"])
         return {"status": "PASS", **report}
 
     def start_ssh_epoch(self) -> dict[str, Any]:

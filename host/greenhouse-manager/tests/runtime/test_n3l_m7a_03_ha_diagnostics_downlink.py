@@ -623,8 +623,8 @@ def test_service_identity_plan_opt_in_n3l_control_acls_preserve_s20_defaults() -
     default_ha = build_service_identity_plan(
         system_id=SYSTEM_ID, service="homeassistant", generation=1
     )
-    assert len(default_mgr.acls) == 17
-    assert len(default_ha.acls) == 9
+    assert len(default_mgr.acls) == 31
+    assert len(default_ha.acls) == 10
 
     opt_mgr = build_service_identity_plan(
         system_id=SYSTEM_ID,

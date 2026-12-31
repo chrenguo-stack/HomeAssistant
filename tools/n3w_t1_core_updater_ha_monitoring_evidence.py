@@ -6,6 +6,7 @@ import secrets
 import sqlite3
 import time
 from collections.abc import Callable
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from subprocess import TimeoutExpired
@@ -21,6 +22,9 @@ MAX_RECEIPT_BYTES = 8192
 MAX_AGE_SECONDS = 30
 SERVICES = ("manager", "broker", "homeassistant")
 SELF_TEST_TIMEOUT_SECONDS = 8
+FACTORY_SELF_TEST_DEADLINE_NS: ContextVar[int | None] = ContextVar(
+    "factory_self_test_deadline_ns", default=None,
+)
 REQUEST_MANAGER_SELF_TEST = """
 import json
 import os
@@ -103,6 +107,8 @@ class LocalHaMonitoringEvidence:
         self.runtime = runtime
         self.read_receipts = read_receipts
         self.request_self_test = request_self_test
+        self._factory_instances = None
+        self._factory_drift = False
 
     def capture_baseline(self, transaction: dict[str, Any]) -> str:
         evidence = self._observe()
@@ -128,10 +134,20 @@ class LocalHaMonitoringEvidence:
             return HaAcceptanceEvidence("EVIDENCE_UNAVAILABLE")
         try:
             instances = {name: self.runtime(name) for name in SERVICES}
+            factory_deadline = FACTORY_SELF_TEST_DEADLINE_NS.get()
+            if factory_deadline is not None:
+                # Pin the first sample for the entire activation, including retries.
+                if self._factory_instances is None:
+                    self._factory_instances = instances
+                elif self._factory_drift or instances != self._factory_instances:
+                    self._factory_drift = True
+                    return HaAcceptanceEvidence("EVIDENCE_UNAVAILABLE")
             challenge = secrets.token_hex(16)
             started = time.monotonic_ns()
             self.request_self_test(instances["manager"]["container_id"], challenge, started)
             deadline = started + SELF_TEST_TIMEOUT_SECONDS * 10**9
+            if factory_deadline is not None:
+                deadline = factory_deadline
             while time.monotonic_ns() < deadline:
                 try:
                     records = self._records(instances["homeassistant"]["container_id"])
@@ -145,10 +161,15 @@ class LocalHaMonitoringEvidence:
                         and type(record[2]) is int and started <= record[2] <= min(now, deadline)
                     ):
                         if any(self.runtime(name) != instance for name, instance in instances.items()):
+                            if factory_deadline is not None:
+                                self._factory_drift = True
                             return HaAcceptanceEvidence("EVIDENCE_UNAVAILABLE")
                         digest = sha256_bytes(canonical({"system_id": self.system_id, "receipt": record}))
                         return HaAcceptanceEvidence("PASS", digest)
-                time.sleep(0.25)
+                if factory_deadline is None:
+                    time.sleep(0.25)
+                else:
+                    time.sleep(max(0, min(0.25, (deadline - time.monotonic_ns()) / 10**9)))
         except _OBSERVATION_ERRORS:
             pass
         return HaAcceptanceEvidence("EVIDENCE_UNAVAILABLE")

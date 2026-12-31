@@ -51,12 +51,32 @@ permissions:
   contents: read
 
 jobs:
-  payload:
+  successor-isolation:
     if: >-
       github.event_name != 'pull_request' ||
       github.event.pull_request.draft == false ||
       contains(github.event.pull_request.labels.*.name, 'ci-ready') ||
       contains(github.event.pull_request.body, 'CI_READY=true')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify frozen inputs, reject successor under historical authority
+        run: |
+          python -m pip install pytest
+          python -m pytest -q tests/tools/test_n3w_t1_production_stack_staging.py \
+            tests/tools/test_n3w_t1_production_stack_staging_host.py \
+            tests/tools/test_n3w_t1_fresh_product_staging_host.py
+
+  # Never assemble a legacy LIVE_APPLY payload on a successor push or PR.
+  payload:
+    needs: successor-isolation
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -70,6 +90,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.SOURCE_HEAD }}
+          fetch-depth: 0
 
       - name: Verify exact checkout binding
         run: |
@@ -89,6 +110,16 @@ jobs:
             tests/tools/test_n3w_t1_production_stack_staging.py \
             tests/tools/test_n3w_t1_production_stack_staging_host.py \
             tests/tools/test_n3w_t1_fresh_product_staging_host.py
+
+      - name: Reject drift before assembling any historical payload
+        run: |
+          PYTHONPATH=tools python - <<'PYCODE'
+          from pathlib import Path
+          import n3w_t1_production_stack_staging as staging
+          for name, (_, _, digest) in staging.SOURCE_FILES.items():
+              if staging._sha256_file(Path(name)) != digest:
+                  raise SystemExit(f"historical_payload_source_mismatch:{name}")
+          PYCODE
 
       - name: Download exact frozen Manager artifact
         uses: actions/download-artifact@v4

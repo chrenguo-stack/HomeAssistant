@@ -110,6 +110,8 @@ class Adapter:
         return self._pass("provision")
 
     def f4_action(self, action, _authorization_id):
+        if action == "F4_OTA_ASSEMBLY":
+            return self._pass(action, {"ota_assembly_complete": True, "pre_reboot_ready": True})
         return self._pass(action)
 
     def controlled_reboot(
@@ -233,6 +235,7 @@ def test_r2_orchestrator_preserves_frozen_pre_reboot_order_and_stops_at_reboot()
         "F4_PERSISTENCE",
         "F4_CERT_AUDIT",
         "F4_CERT_TIMER",
+        "F4_OTA_ASSEMBLY",
         "controlled_reboot",
         "close_pre_reboot_epoch",
     ]
@@ -688,3 +691,14 @@ def test_r3_rejects_unknown_syntactically_safe_error_code_from_frozen_failure():
     assert result["status"] == "FAIL"
     assert "error_code" not in adapter.frozen_failure
     assert adapter.frozen_failure["target_failure_class"] == "VERIFY_FAILED"
+
+
+def test_missing_factory_readback_prevents_reboot():
+    adapter = Adapter()
+    adapter.f4_action = lambda action, auth: adapter._pass(action)
+    result = r2.R2Orchestrator(adapter).execute(
+        release_document(), run_id="1" * 64, target_binding_sha256="5" * 64, approved=True,
+    )
+    assert result["status"] != "PASS"
+    assert "F4_OTA_ASSEMBLY" in adapter.calls
+    assert "controlled_reboot" not in adapter.calls

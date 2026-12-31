@@ -791,3 +791,84 @@ def audit_fresh_dynsec_document(
         "admin_runtime_use_forbidden": True,
         "secret_values_included": False,
     }
+
+
+def synchronize_ota_roles(
+    transport: DynsecTransport, *, system_id: str,
+) -> None:
+    """Idempotently ensure exact OTA ACLs on manager/homeassistant roles with readback and rollback."""
+    from greenhouse_manager.runtime.service_identity_plan import ota_service_acls
+
+    provisioner = DynsecProvisioner(transport)
+
+    def read(plan: ServiceIdentityPlan):
+        response = transport.execute(({"command": "getRole", "rolename": plan.role_name},))[0]
+        role = provisioner._detail(response, nested_key="role")
+        if role.get("rolename") != plan.role_name:
+            raise FreshBrokerBootstrapError("ota_role_binding_invalid")
+        return set(provisioner._acl_bindings(role.get("acls")))
+
+    changes = []
+    snapshots = {}
+    for service in ("manager", "homeassistant"):
+        plan = build_service_identity_plan(system_id=system_id, service=service, generation=1)
+        if not provisioner.inspect_plan(plan).client_matches:
+            raise FreshBrokerBootstrapError("ota_role_client_invalid")
+        original = read(plan)
+        needed = {(a.acl_type, a.topic, a.allow, a.priority)
+                  for a in ota_service_acls(system_id, service)}
+        if any((k, t) == (kind, topic) and (k, t, allow, priority) not in needed
+               for k, t, allow, priority in original for kind, topic, _, _ in needed):
+            raise FreshBrokerBootstrapError("ota_role_conflict")
+        snapshots[service] = (plan, original, needed)
+        for kind, topic, allow, priority in sorted(needed - original):
+            changes.append((plan, {"rolename": plan.role_name, "acltype": kind,
+                                   "topic": topic, "allow": allow, "priority": priority}))
+
+    attempted = []
+    try:
+        for plan, item in changes:
+            attempted.append((plan, item))
+            transport.execute(({"command": "addRoleACL", **item},))
+        for plan, original, needed in snapshots.values():
+            if read(plan) != original | needed:
+                raise FreshBrokerBootstrapError("ota_role_readback_failed")
+    except BaseException:
+        for plan, item in reversed(attempted):
+            if (item["acltype"], item["topic"], True, 100) in read(plan):
+                transport.execute(({"command": "removeRoleACL", **item},))
+        for plan, original, _ in snapshots.values():
+            if read(plan) != original:
+                raise FreshBrokerBootstrapError("ota_role_rollback_unverified") from None
+        raise
+
+
+def sync_factory_roles(
+    system_id: str, *, broker_host: str | None = None, broker_port: int = 8883,
+) -> None:
+    """One-shot delivery helper. Only the installer supplies the local admin socket inputs."""
+    import os
+    import threading
+
+    import paho.mqtt.client as mqtt
+
+    from greenhouse_manager.runtime.dynsec_api import PahoDynsecTransport
+
+    host = broker_host or os.environ.get("GH_BROKER_TLS_HOST") or "armbian"
+    ready = threading.Event()
+    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, protocol=mqtt.MQTTv5)
+    client.tls_set(ca_certs="/run/ca.pem")
+    client.username_pw_set(ADMIN_USERNAME, Path("/run/admin").read_text().rstrip("\r\n"))
+    transport = PahoDynsecTransport(client)
+    client.on_message = transport.on_message
+    client.on_connect = lambda c, u, flags, rc, props: ready.set() if rc == 0 else None
+
+    client.connect(host, broker_port)
+    client.loop_start()
+    try:
+        if not ready.wait(10):
+            raise FreshBrokerBootstrapError("ota_role_connection_failed")
+        synchronize_ota_roles(transport, system_id=system_id)
+    finally:
+        client.disconnect()
+        client.loop_stop()

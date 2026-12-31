@@ -7,6 +7,7 @@ ConditionPathExists=|/var/lib/n3w-t1-core-updater/upgrade.json
 ConditionPathExists=|/var/lib/n3w-t1-core-updater/product-user-intent.json
 ConditionPathExists=|/var/lib/n3w-t1-core-updater/signed-releases/manager-product-approval.json
 ConditionPathExists=|/var/lib/n3w-t1-core-updater/signed-releases/broker-product-approval.json
+ConditionPathExists=|/run/n3wfc4-guard-stopped-services
 
 [Service]
 Type=oneshot

@@ -524,3 +524,25 @@ def test_status_url_appears_before_install_without_changing_controls() -> None:
 
     default = by_topic(surface.messages(manifest=projected.manifest, status=projected.status))
     assert "configuration_url" not in default[surface.update_discovery_topic].payload["device"]
+
+
+@pytest.mark.parametrize("installed,expect_install", [
+    ("2026.10.0", True),
+    ("2026.10.4", False),
+    ("2026.10.10", False),
+])
+def test_kf196_install_command_requires_update_available(
+    installed: str,
+    expect_install: bool,
+) -> None:
+    surface = HomeAssistantUpdateSurface(system_id="system-001")
+    ota = T1OtaManager(
+        installed_version=installed,
+        manifest_provider=Provider(),
+        runtime_state_provider=Runtime("READY_TO_INSTALL"),
+    )
+    projected = ota.project()
+    messages = by_topic(surface.messages(manifest=projected.manifest, status=projected.status))
+    update = messages[surface.update_discovery_topic].payload
+    assert ("command_topic" in update) is expect_install
+    assert ("payload_install" in update) is expect_install

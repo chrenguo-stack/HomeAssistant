@@ -1,0 +1,196 @@
+# Step 0 Red Baseline Reproduction on Unmodified 37f3af96d9a9b2903de0f3461aac0b8816c69213
+# Command: PYTHONPATH=tools pytest -v <scratch>/kf199_review_r1/test_kf199_product_review.py --tb=short
+# Exit code: 1 (7 failed, 0 passed)
+
+============================= test session starts ==============================
+platform linux -- Python 3.12.3, pytest-9.2.0, pluggy-1.7.0 -- /opt/pipx/venvs/pytest/bin/python
+cachedir: .pytest_cache
+rootdir: <home>
+collecting ... collected 7 items
+
+../../.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/73c8705b-d043-4950-9c1e-a06c4d07984d/scratch/kf199_review_r1/test_kf199_product_review.py::test_inactive_controller_cgroup FAILED [ 14%]
+../../.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/73c8705b-d043-4950-9c1e-a06c4d07984d/scratch/kf199_review_r1/test_kf199_product_review.py::test_non_socket_launch FAILED [ 28%]
+../../.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/73c8705b-d043-4950-9c1e-a06c4d07984d/scratch/kf199_review_r1/test_kf199_product_review.py::test_missing_maintenance FAILED [ 42%]
+../../.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/73c8705b-d043-4950-9c1e-a06c4d07984d/scratch/kf199_review_r1/test_kf199_product_review.py::test_expiry_during_watermark FAILED [ 57%]
+../../.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/73c8705b-d043-4950-9c1e-a06c4d07984d/scratch/kf199_review_r1/test_kf199_product_review.py::test_a2_changed_authority FAILED [ 71%]
+../../.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/73c8705b-d043-4950-9c1e-a06c4d07984d/scratch/kf199_review_r1/test_kf199_product_review.py::test_preflight_lock FAILED [ 85%]
+../../.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/73c8705b-d043-4950-9c1e-a06c4d07984d/scratch/kf199_review_r1/test_kf199_product_review.py::test_consume_expiry_during_checks FAILED [100%]
+
+=================================== FAILURES ===================================
+_______________________ test_inactive_controller_cgroup ________________________
+
+tmp_path = PosixPath('/tmp/pytest-of-<user>/pytest-9/test_inactive_controller_cgrou0')
+
+    def test_inactive_controller_cgroup(tmp_path):
+        s=_init_sandbox(tmp_path)
+        issue(s)
+        class Stop(Exception): pass
+        called=[]
+        def restart(self):
+            called.append('restart')
+            raise Stop()
+        with patch.object(os,'geteuid',return_value=0), patch.object(boot,'_current_process_cgroup',return_value='0::/other.service'), patch.object(boot.HostRuntime,'verify_slot',return_value={}), patch.object(boot.HostRuntime,'restart_ipc',restart), patch.object(boot,'_private_directory',wraps=boot._private_directory):
+            # Simulate the root-only CLI check, leaving actual file ownership checks intact.
+            uid=tmp_path.stat().st_uid
+            import itertools
+            answers=itertools.chain([0],itertools.repeat(uid))
+            os.geteuid.side_effect=lambda:next(answers)
+            try:
+                boot.main([boot.ACTIVATE_COMMAND],state_root=s.state_root,releases=s.releases)
+            except Stop: pass
+        print("foreign controller reached restart",called)
+>       assert not called
+E       AssertionError: assert not ['restart']
+
+../../.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/73c8705b-d043-4950-9c1e-a06c4d07984d/scratch/kf199_review_r1/test_kf199_product_review.py:37: AssertionError
+----------------------------- Captured stdout call -----------------------------
+foreign controller reached restart ['restart']
+____________________________ test_non_socket_launch ____________________________
+
+tmp_path = PosixPath('/tmp/pytest-of-<user>/pytest-9/test_non_socket_launch0')
+
+    def test_non_socket_launch(tmp_path):
+        s=_init_sandbox(tmp_path)
+        issue(s)
+        class Stop(Exception): pass
+        with patch.dict(os.environ,{},clear=True),patch.object(os,'execve',side_effect=Stop) as ex:
+            try: boot.main(["--serve-ipc"],state_root=s.state_root,releases=s.releases)
+            except Stop: pass
+        trial=boot.readonly_inspect_state(s.state_root)['trial']
+        print("without socket activation",trial["remaining_attempts"],ex.call_args.args[1] if ex.called else None)
+>       assert trial['remaining_attempts']==1
+E       assert 0 == 1
+
+../../.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/73c8705b-d043-4950-9c1e-a06c4d07984d/scratch/kf199_review_r1/test_kf199_product_review.py:48: AssertionError
+----------------------------- Captured stdout call -----------------------------
+without socket activation 0 ('/opt/pipx/venvs/pytest/bin/python', '-I', '/tmp/pytest-of-<user>/pytest-9/test_non_socket_launch0/releases/1.1.0/ha-recovery.pyz', '--serve-ipc')
+___________________________ test_missing_maintenance ___________________________
+
+tmp_path = PosixPath('/tmp/pytest-of-<user>/pytest-9/test_missing_maintenance0')
+
+    def test_missing_maintenance(tmp_path):
+        s=_init_sandbox(tmp_path)
+        s.maint_dir.rmdir()
+        trace=[]
+        try: issue(s,lock_trace=trace)
+        except (OSError,boot.BootstrapError): return
+        print("maintenance directory missing",trace)
+>       assert 'acquire:maintenance_lock' in trace
+E       AssertionError: assert 'acquire:maintenance_lock' in ['systemd_check:start', 'systemd_check:ok', 'acquire:state_dir_lock', 'write_ticket:ok', 'release:state_dir_lock']
+
+../../.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/73c8705b-d043-4950-9c1e-a06c4d07984d/scratch/kf199_review_r1/test_kf199_product_review.py:57: AssertionError
+----------------------------- Captured stdout call -----------------------------
+maintenance directory missing ['systemd_check:start', 'systemd_check:ok', 'acquire:state_dir_lock', 'write_ticket:ok', 'release:state_dir_lock']
+_________________________ test_expiry_during_watermark _________________________
+
+tmp_path = PosixPath('/tmp/pytest-of-<user>/pytest-9/test_expiry_during_watermark0')
+
+    def test_expiry_during_watermark(tmp_path):
+        s=_init_sandbox(tmp_path)
+        wall=[1000]
+        orig=boot._raise_watermark
+        def save(*a,**kw):
+            result=orig(*a,**kw)
+            wall[0]+=3
+            return result
+        with patch.object(boot.time,'time',side_effect=lambda:wall[0]),patch.object(boot.time,'monotonic',side_effect=lambda:wall[0]-800),patch.object(boot,'_raise_watermark',save):
+            try: issue(s,expires_at_unix=1002)
+            except boot.BootstrapError: return
+            dec=boot.select_updater_with_context(s.state_root,s.releases,ipc=True)
+            print('wall, expiry, selected',wall[0],1002,dec['role'])
+>           assert dec['role']!='candidate'
+E           AssertionError: assert 'candidate' != 'candidate'
+
+../../.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/73c8705b-d043-4950-9c1e-a06c4d07984d/scratch/kf199_review_r1/test_kf199_product_review.py:72: AssertionError
+----------------------------- Captured stdout call -----------------------------
+wall, expiry, selected 1003 1002 candidate
+__________________________ test_a2_changed_authority ___________________________
+
+offer = namespace(state=PosixPath('/tmp/pytest-of-<user>/pytest-9/test_a2_changed_authority0/state'), installed=PosixPath...anged_authority0/offer/recovery.zip'), publish_signature=<function offer.<locals>.publish_signature at 0x7f2ee91f4180>)
+enrolled_host = (PosixPath('/tmp/pytest-of-<user>/pytest-9/test_a2_changed_authority0/host'), PosixPath('/tmp/pytest-of-<user>/pytest-9/test_a2_changed_authority0/host/opt/n3w-t1-core-updater/releases/0.1.0/ha-recovery.pyz'))
+
+    def test_a2_changed_authority(offer,enrolled_host):
+        host,releases,_=enrolled_host
+        store=offer.state
+        path=store/boot.ACTIVATION_RECORD
+        real_sync=os.fsync
+        faults=[]
+        def once_each(fd):
+            if json.loads(path.read_bytes())['trial'] is not None:
+                if not faults and stat.S_ISDIR(os.fstat(fd).st_mode):
+                    faults.append("dir")
+                    raise OSError(errno.EIO,'directory sync')
+                if faults==["dir"] and stat.S_ISREG(os.fstat(fd).st_mode):
+                    faults.append("file")
+                    raise OSError(errno.EIO,'compensating file sync')
+            real_sync(fd)
+        with patch.object(os,'fsync',once_each),pytest.raises(Exception,match='updater_persist_uncertain_dir_fsync_and_revoke_failed') as err:
+            update.arm_local_updater_trial(offer.package,state_root=store,releases=releases,host_root=host,check_systemd=True,query_runner=_review_query("normal"))
+        assert faults==["dir","file"] and json.loads(path.read_bytes())["trial"]["remaining_attempts"]==1
+        grant=store/'updater-trial-authorization.json'
+        doc=json.loads(grant.read_bytes())
+        doc['manifest_sha256']='0'*64
+        grant.write_text(json.dumps(doc))
+        try: dec=boot.select_updater_with_context(store,releases,ipc=True)
+        except boot.BootstrapError: return
+        print("A2",faults,err.value,"mismatched authority, selected",dec['role'])
+>       assert dec["role"]!="candidate"
+E       AssertionError: assert 'candidate' != 'candidate'
+
+../../.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/73c8705b-d043-4950-9c1e-a06c4d07984d/scratch/kf199_review_r1/test_kf199_product_review.py:99: AssertionError
+----------------------------- Captured stdout call -----------------------------
+A2 ['dir', 'file'] updater_persist_uncertain_dir_fsync_and_revoke_failed mismatched authority, selected candidate
+_____________________________ test_preflight_lock ______________________________
+
+offer = namespace(state=PosixPath('/tmp/pytest-of-<user>/pytest-9/test_preflight_lock0/state'), installed=PosixPath('/tmp..._preflight_lock0/offer/recovery.zip'), publish_signature=<function offer.<locals>.publish_signature at 0x7f2ee91f56c0>)
+enrolled_host = (PosixPath('/tmp/pytest-of-<user>/pytest-9/test_preflight_lock0/host'), PosixPath('/tmp/pytest-of-<user>/pyt.../tmp/pytest-of-<user>/pytest-9/test_preflight_lock0/host/opt/n3w-t1-core-updater/releases/0.1.0/ha-recovery.pyz'))
+
+    def test_preflight_lock(offer,enrolled_host):
+        host,releases,_=enrolled_host
+        observed=[]
+        orig=update.verify_signed_bytes
+        def observe(*a,**kw):
+            observed.append(boot.is_state_dir_lock_held())
+            return orig(*a,**kw)
+        with patch.object(update,'verify_signed_bytes',side_effect=observe):
+            update.arm_local_updater_trial(offer.package,state_root=offer.state,releases=releases,host_root=host,check_systemd=True,query_runner=_review_query("normal"))
+        print("signature verification under state lock",observed)
+>       assert observed and not any(observed)
+E       assert ([True] and not True)
+E        +  where True = any([True])
+
+../../.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/73c8705b-d043-4950-9c1e-a06c4d07984d/scratch/kf199_review_r1/test_kf199_product_review.py:111: AssertionError
+----------------------------- Captured stdout call -----------------------------
+signature verification under state lock [True]
+______________________ test_consume_expiry_during_checks _______________________
+
+tmp_path = PosixPath('/tmp/pytest-of-<user>/pytest-9/test_consume_expiry_during_che0')
+
+    def test_consume_expiry_during_checks(tmp_path):
+        s=_init_sandbox(tmp_path)
+        issue(s,now_monotonic=100,ttl_seconds=2)
+        ticks=[101]
+        original=boot._verified_pyz
+        def delayed(*a,**kw):
+            result=original(*a,**kw)
+            ticks[0]=103
+            return result
+        with patch.object(boot.time,'monotonic',side_effect=lambda:ticks[0]),patch.object(boot,'_verified_pyz',side_effect=delayed):
+            try: decision=boot.select_updater_with_context(s.state_root,s.releases,ipc=True)
+            except boot.BootstrapError: return
+        print('consume at',ticks[0],'deadline 102 selected',decision['role'])
+>       assert decision["role"]!="candidate"
+E       AssertionError: assert 'candidate' != 'candidate'
+
+../../.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/73c8705b-d043-4950-9c1e-a06c4d07984d/scratch/kf199_review_r1/test_kf199_product_review.py:126: AssertionError
+----------------------------- Captured stdout call -----------------------------
+consume at 103 deadline 102 selected candidate
+=========================== short test summary info ============================
+FAILED ../../.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/73c8705b-d043-4950-9c1e-a06c4d07984d/scratch/kf199_review_r1/test_kf199_product_review.py::test_inactive_controller_cgroup
+FAILED ../../.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/73c8705b-d043-4950-9c1e-a06c4d07984d/scratch/kf199_review_r1/test_kf199_product_review.py::test_non_socket_launch
+FAILED ../../.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/73c8705b-d043-4950-9c1e-a06c4d07984d/scratch/kf199_review_r1/test_kf199_product_review.py::test_missing_maintenance
+FAILED ../../.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/73c8705b-d043-4950-9c1e-a06c4d07984d/scratch/kf199_review_r1/test_kf199_product_review.py::test_expiry_during_watermark
+FAILED ../../.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/73c8705b-d043-4950-9c1e-a06c4d07984d/scratch/kf199_review_r1/test_kf199_product_review.py::test_a2_changed_authority
+FAILED ../../.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/73c8705b-d043-4950-9c1e-a06c4d07984d/scratch/kf199_review_r1/test_kf199_product_review.py::test_preflight_lock
+FAILED ../../.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/73c8705b-d043-4950-9c1e-a06c4d07984d/scratch/kf199_review_r1/test_kf199_product_review.py::test_consume_expiry_during_checks
+============================== 7 failed in 2.64s ===============================

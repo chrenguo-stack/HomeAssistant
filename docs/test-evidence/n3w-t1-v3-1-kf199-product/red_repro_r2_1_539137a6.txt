@@ -1,0 +1,122 @@
+=== RED BASELINE REPRODUCTION ON UNMODIFIED 539137a66c706e45845ceeec12393009c6ccadbd ===
+=== commit_boundary.py & process_boundary.py ===
+stall none terminal replace offset (s) [-1.733] COMMITTED accepted 1.1.0 trial cleared True delegations 0 next selection 1.1.0
+.sync returns installed at deadline+0.151 still old accepted, consumed trial visible
+stall installed terminal replace offset (s) [] TRIAL_AWAITING_DECISION accepted 1.0.0 trial cleared False delegations 1 next selection 1.0.0
+.sync returns terminal at deadline+0.151 still old accepted, consumed trial visible
+stall terminal terminal replace offset (s) [0.151] COMMITTED accepted 1.1.0 trial cleared True delegations 0 next selection 1.1.0
+Fcandidate exit 75 STATUS=Updater trial deadline expired without commit
+before terminal rename: deadline offset 0.070s accepted 1.0.0 remaining 0
+result COMMITTED accepted 1.1.0 trial cleared True recovery calls 0 next slot 1.1.0
+F
+=================================== FAILURES ===================================
+______________________ test_no_late_publication[terminal] ______________________
+
+tmp_path = PosixPath('/tmp/pytest-of-<user>/pytest-31/test_no_late_publication_termi0')
+stall = 'terminal'
+
+    @pytest.mark.parametrize('stall',['none','installed','terminal'])
+    def test_no_late_publication(tmp_path,stall):
+        s=k._init_sandbox(tmp_path)
+        t=issue(s,ttl_seconds=2)['trial']
+        end=t['deadline_monotonic']
+        sync,replace=os.fsync,os.replace
+        seen=[];delegates=[]
+        def read():return json.loads((s.state_root/b.ACTIVATION_RECORD).read_bytes())
+        def fsync(fd):
+            sync(fd)
+            if not stat.S_ISREG(os.fstat(fd).st_mode):return
+            doc=json.loads(Path('/proc/self/fd/'+str(fd)).read_bytes())
+            if doc.get('updater_version')=='1.1.0':step='installed'
+            elif 'trial' in doc and doc['trial'] is None and doc['accepted']['version']=='1.1.0':step='terminal'
+            else:return
+            if step!=stall:return
+            assert b.is_state_dir_lock_held()
+            assert time.monotonic()<end
+            time.sleep(end-time.monotonic()+0.15)
+            old=read()
+            assert old['accepted']['version']=='1.0.0' and old['trial']['remaining_attempts']==0
+            print('sync returns',step,'at deadline+%.3f'%(time.monotonic()-end),'still old accepted, consumed trial visible')
+        def observe(src,dst,**kw):
+            if dst==b.ACTIVATION_RECORD:
+                data=json.loads((s.state_root/src).read_bytes())
+                if data['trial'] is None:
+                    seen.append(time.monotonic()-end)
+            return replace(src,dst,**kw)
+        class Runtime(b.HostRuntime):
+            def verify_slot(self,path):return {}
+            def restart_ipc(self):
+                assert select(s)['role']=='candidate'
+            def verify_ipc(self,path):return path
+            def require_same_process(self,path,identity):assert path==identity
+            def trigger_recovery_unit(self):
+                assert not b.is_state_dir_lock_held()
+                delegates.append('recovery')
+        with patch.object(b,'_current_process_cgroup',return_value='0::/'+b.ACTIVATE_SERVICE),patch.object(os,'fsync',fsync),patch.object(os,'replace',observe):
+            outcome=b.activate_trial(s.state_root,s.releases,Runtime())
+        snap=state(s)
+        print('stall',stall,'terminal replace offset (s)',[round(x,3) for x in seen],outcome['phase'],'accepted',snap['accepted']['version'],'trial cleared',snap['trial'] is None,'delegations',len(delegates),'next selection',select(s)['slot'].version)
+        assert watermark(s.state_root)=='1.1.0'
+        if stall=='none':
+            assert seen[0]<0 and outcome['phase']=='COMMITTED'
+        else:
+>           assert not seen, 'terminal rename began after the deadline'
+E           AssertionError: terminal rename began after the deadline
+E           assert not [0.15085047100001248]
+
+<review-dir>:55: AssertionError
+____________________ test_expired_child_cannot_be_promoted _____________________
+
+tmp_path = PosixPath('/tmp/pytest-of-<user>/pytest-31/test_expired_child_cannot_be_p0')
+
+    def test_expired_child_cannot_be_promoted(tmp_path):
+        s=k._init_sandbox(tmp_path)
+        end=issue(s,ttl_seconds=3)['trial']['deadline_monotonic']
+        sync=os.fsync
+        checks=[];delegations=[]
+        class Runtime(b.HostRuntime):
+            proc=None
+            def verify_slot(self,path):return {}
+            def restart_ipc(self):
+                d=select(s)
+                assert d['role']=='candidate'
+                self.proc=subprocess.Popen([sys.executable,'-I','-c',child,str(s.state_root),str(tmp_path/'ipc.sock'),
+                    d['trial_tx_id'],str(d['deadline_monotonic']),d['slot'].pyz_sha256],stdout=subprocess.PIPE,text=True)
+            def verify_ipc(self,path):
+                with selectors.DefaultSelector() as selector:
+                    selector.register(self.proc.stdout,selectors.EVENT_READ)
+                    assert selector.select(timeout=4)
+                assert self.proc.stdout.readline().strip()=='READY=1' and time.monotonic()<end
+                return self.proc.pid
+            def require_same_process(self,path,identity):
+                checks.append(self.proc.poll())
+                if checks[-1] is not None or identity!=self.proc.pid:raise b.BootstrapError('fixture_process_exited')
+            def trigger_recovery_unit(self):
+                assert not b.is_state_dir_lock_held()
+                delegations.append(True)
+        runtime=Runtime()
+        def delayed(fd):
+            sync(fd)
+            if not stat.S_ISREG(os.fstat(fd).st_mode):return
+            doc=json.loads(Path('/proc/self/fd/'+str(fd)).read_bytes())
+            if 'trial' not in doc or doc['trial'] is not None or doc['accepted']['version']!='1.1.0':return
+            assert time.monotonic()<end
+            assert runtime.proc.wait(timeout=6)==75
+            print('candidate exit',runtime.proc.returncode,runtime.proc.stdout.read().strip())
+            snap=state(s)
+            print('before terminal rename: deadline offset %.3fs'%(time.monotonic()-end),'accepted',snap['accepted']['version'],'remaining',snap['trial']['remaining_attempts'])
+            assert snap['trial']['remaining_attempts']==0 and time.monotonic()>=end
+        try:
+            with patch.object(b,'_current_process_cgroup',return_value='0::/'+b.ACTIVATE_SERVICE),patch.object(os,'fsync',delayed):
+                out=b.activate_trial(s.state_root,s.releases,runtime)
+            snap=state(s)
+            print('result',out['phase'],'accepted',snap['accepted']['version'],'trial cleared',snap['trial'] is None,'recovery calls',len(delegations),'next slot',select(s)['slot'].version)
+>           assert out['phase']!='COMMITTED' and snap['accepted']['version']=='1.0.0' and delegations
+E           AssertionError: assert ('COMMITTED' != 'COMMITTED')
+
+<review-dir>:66: AssertionError
+=========================== short test summary info ============================
+FAILED <review-dir>::test_no_late_publication[terminal]
+FAILED <review-dir>::test_expired_child_cannot_be_promoted
+2 failed, 2 passed in 11.21s
+EXIT_CODE=1

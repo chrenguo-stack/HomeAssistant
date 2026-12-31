@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import sqlite3
+import subprocess
 import sys
 from pathlib import Path
 
@@ -27,11 +29,24 @@ def load_tool():
 def test_frozen_source_hashes_match_repository() -> None:
     tool = load_tool()
 
-    for relative, (_target, _mode, expected_sha) in tool.SOURCE_FILES.items():
-        assert tool._sha256_file(ROOT / relative) == expected_sha
-
-    for relative, (_target, _mode, expected_sha) in tool.INSTALL_FILES.items():
-        assert tool._sha256_file(ROOT / relative) == expected_sha
+    # The old live executor must never accept the N3-L successor inputs.
+    frozen = "e8b2669df6798bdfa66ff89430cc1f40bede32b8"
+    successor = {
+        "infra/n3w-t1/production/docker-compose.yml":
+            "62158e4d84526729c37963d9814150b8edd336e7a1e57a8e5de5f24737cfd8ee",
+        "tools/n3w_t1_clean_product_deployment_gate.py":
+            "37c3043e15d376419f0aed64098e0f7ab60293dee97913bf30e52b5b09d201d7",
+    }
+    assert tool._sha256_file(TOOL) == "9fc4c91c1a32cf9822efa7efa8f107d2e2cfb6a139d936893bdde378865c8d15"
+    assert successor.keys() <= tool.SOURCE_FILES.keys()
+    for files in (tool.SOURCE_FILES, tool.INSTALL_FILES):
+        for relative, (_target, _mode, expected_sha) in files.items():
+            if relative in successor:
+                original = subprocess.check_output(["git", "show", f"{frozen}:{relative}"], cwd=ROOT)
+                assert hashlib.sha256(original).hexdigest() == expected_sha != successor[relative]
+            assert tool._sha256_file(ROOT / relative) == successor.get(relative, expected_sha)
+    with pytest.raises(tool.StagingError, match="payload_source_sha_drift:infra/n3w-t1/production/docker-compose"):
+        tool._payload_report(ROOT)
 
 
 def test_listener_count_handles_ipv4_and_ipv6() -> None:

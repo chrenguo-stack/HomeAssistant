@@ -530,3 +530,77 @@ def test_sigkill_stale_target_permit_cannot_start_then_boot_recovers_old_image(i
     assert json.loads(capsys.readouterr().out)["status"] == "MANAGER_ROLLED_BACK"
     assert install.host.predecessor_starts == 1 and install.host.target_starts == 0
     assert install.host.bindings == OLD
+
+
+@pytest.fixture
+def three_roots(install, tmp_path):
+    root = tmp_path / "n3l"
+    root.mkdir(mode=0o700)
+    install.roots["n3l"] = root
+    return install
+
+
+@pytest.mark.parametrize("populated", [False, True])
+def test_n3l_empty_or_wal_recovery_after_interrupted_third_exchange(three_roots, monkeypatch, populated):
+    install = three_roots
+    if populated:
+        for db in ("n3l-state.sqlite3", "n3l-replay.sqlite3"):
+            _create_uncheckpointed_database(install.roots["n3l"] / db)
+    before = _tree_bytes(install.roots)
+    install.host.fail_target = True
+    exchange = data._exchange_directories
+
+    def interrupted(*args):
+        exchange(*args)
+        if args[-1] == "n3l":
+            raise Interrupted
+
+    with monkeypatch.context() as patch:
+        patch.setattr(data, "_exchange_directories", interrupted)
+        with pytest.raises(Interrupted):
+            install.apply()
+    tx = install.store.read()
+    assert tx["manager_data"]["schema"] == data.N3L_SCHEMA
+    assert tx["manager_data"]["restore"]["n3l"]["step"] == "STAGED"
+    assert not data.check_manager_start(install.store.root, tx, install.host)
+    assert install.updater.rollback(confirmation=ROLLBACK_CONFIRMATION_V2)["status"] == "PASS"
+    assert _tree_bytes(install.roots) == before
+    assert install.host.predecessor_starts == 1
+    tx["manager_data"]["backups"].pop("n3l")
+    with pytest.raises(UpdaterV2Error, match="manager_backup_incomplete"):
+        data.validate_manager_data(tx)
+
+
+@pytest.mark.parametrize("db", ["n3l-state.sqlite3", "n3l-replay.sqlite3"])
+def test_n3l_new_monotonic_state_stops_rollback_before_exchange(three_roots, db, monkeypatch):
+    install = three_roots
+    install.host.fail_target = True
+    activate = install.host.activate_component
+    roots = install.provider.capture()["roots"]
+
+    def new_state(component):
+        try:
+            activate(component)
+        except UpdaterV2Error:
+            _create_uncheckpointed_database(install.roots["n3l"] / db)
+            raise
+
+    monkeypatch.setattr(install.host, "activate_component", new_state)
+    assert install.apply()["status"] == "RECOVERY_NEEDS_REVIEW"
+    assert install.host.predecessor_starts == 0
+    assert install.provider.capture()["roots"] == roots
+    assert (install.roots["n3l"] / db).is_file()
+
+
+def test_n3l_verified_commit_and_scope_downgrade_rejection(three_roots, capsys):
+    assert startup.cli(["--manager-n3l-capability"]) == 0
+    assert capsys.readouterr().out.strip() == data.N3L_CAPABILITY
+    assert three_roots.apply()["status"] == "PASS"
+    tx = three_roots.store.read()
+    assert set(tx["manager_data"]["backups"]) == {"manager", "n3w", "n3l"}
+    three_roots.roots.pop("n3l")
+    with pytest.raises(UpdaterV2Error, match="manager_data_scope_changed"):
+        three_roots.provider.verify_live_roots(tx)
+    tx["manager_data"]["schema"] = data.DATA_SCHEMA
+    with pytest.raises(UpdaterV2Error, match="manager_data_transaction_invalid"):
+        data.validate_manager_data(tx)

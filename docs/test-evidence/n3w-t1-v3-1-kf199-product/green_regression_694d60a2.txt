@@ -1,0 +1,43 @@
+# Step 2 Green Verification on Commit A 694d60a2cafb6dfc5fa6c5985b49e9b724eea5ec
+# Environment: full-dependency venv (pytest 9.2.0, paho-mqtt, jsonschema, cryptography, pyyaml), umask 022
+
+=== Independent Review Suite Round 1 (test_kf199_product_review.py) ===
+foreign controller reached restart []
+.without socket activation 1 None
+....signature verification under state lock [False]
+.consume at 103 deadline 102 selected accepted
+.
+7 passed in 1.01s
+
+=== Independent Review Suite Round 2 (test_kf199_product_review.py) ===
+foreign controller reached restart []
+.without socket activation 1 None
+....signature verification under state lock [False]
+.consume at 103 deadline 102 selected accepted
+.
+7 passed in 1.37s
+
+=== Full 10 Non-Overlapping Updater Suites (0 deselected) ===
+........................................................................ [ 11%]
+........................................................................ [ 23%]
+........................................................................ [ 35%]
+........................................................................ [ 47%]
+........................................................................ [ 58%]
+...............s........................................................ [ 70%]
+........................................................................ [ 82%]
+........................................................................ [ 94%]
+...................................                                      [100%]
+610 passed, 1 skipped in 83.50s (0:01:23)
+
+=== Manager Compose (paho-mqtt) & Hybrid Docker Check ===
+============================= test session starts ==============================
+platform linux -- Python 3.12.16, pytest-9.2.0, pluggy-1.7.0 -- <scratch>/venv/bin/python
+cachedir: .pytest_cache
+rootdir: <repo>
+collecting ... collected 58 items / 55 deselected / 3 selected
+
+tests/tools/test_n3w_t1_core_updater_ha_recovery_deploy.py::test_runtime_candidate_preserves_production_hybrid_binding_contract PASSED [ 33%]
+tests/tools/test_n3w_t1_core_updater_ha_recovery_deploy.py::test_empty_factory_composes_and_retries_with_real_manager[False] PASSED [ 66%]
+tests/tools/test_n3w_t1_core_updater_ha_recovery_deploy.py::test_empty_factory_composes_and_retries_with_real_manager[True] PASSED [100%]
+
+======================= 3 passed, 55 deselected in 7.59s =======================

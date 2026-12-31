@@ -972,3 +972,55 @@ def test_u1_prepare_with_sub_14gib_usb_still_fails_closed_at_u1_media_qualificat
     assert persisted["usb_filesystem_uuid"] is None
 
 
+def test_kf198_capacity_event_completes_32nd_and_rejects_33rd() -> None:
+    tx = new_transaction(
+        current_image_ref="local/n3w-homeassistant:2026.10.0-test",
+        current_image_identity={"test": "predecessor"},
+        target_manifest_identity={"release_identity": "homeassistant-test"},
+        target_image_ref="local/n3w-homeassistant:2026.10.4-test",
+        target_archive_sha256="a" * 64,
+        target_archive_size=100,
+    )
+    for _ in range(31):
+        tx = record_usb_capacity_event(
+            tx,
+            operation="target_archive",
+            required_bytes=4096,
+            available_bytes_before=2048,
+            capacity_pass=False,
+        )
+    assert len(tx["usb_capacity_events"]) == 31
+
+    admitted = record_usb_capacity_event(
+        tx,
+        operation="target_archive",
+        required_bytes=4096,
+        available_bytes_before=8192,
+        capacity_pass=True,
+    )
+    assert len(admitted["usb_capacity_events"]) == 32
+
+    completed = record_usb_capacity_event(
+        admitted,
+        operation="target_archive",
+        required_bytes=4096,
+        available_bytes_before=8192,
+        capacity_pass=True,
+        actual_written_bytes=4096,
+        available_bytes_after=4096,
+    )
+    assert len(completed["usb_capacity_events"]) == 32
+    assert completed["usb_capacity_events"][-1]["actual_written_bytes"] == 4096
+
+    snapshot = dict(completed)
+    with pytest.raises(UpdaterV2Error, match="ha_usb_capacity_event_invalid"):
+        record_usb_capacity_event(
+            completed,
+            operation="target_archive",
+            required_bytes=4096,
+            available_bytes_before=8192,
+            capacity_pass=True,
+        )
+    assert completed == snapshot
+
+

@@ -1764,3 +1764,82 @@ def test_v2_apply_obeys_the_durable_commit_boundary(tmp_path, monkeypatch, fault
         assert store.read()["status"] == "COMMITTED"
         assert host.bindings == {**OLD, "manager": NEW["manager"]}
         assert host.events.count("quiesce:manager") == 1
+
+
+@pytest.mark.parametrize("mode", ["true", "false"])
+@pytest.mark.parametrize("fault", [None, "missing", "shadow", "readonly", "wrong_path", "mode", "writer", "duplicate"])
+def test_n3l_authority_matches_runtime_and_covers_writer_inventory(
+    manager_data_host, tmp_path, monkeypatch, mode, fault,
+):
+    host, compose, container, reader = manager_data_host
+    root = tmp_path / "n3l"
+    root.mkdir()
+    monkeypatch.setattr(hostmod, "N3L_SOURCE", root)
+    target = hostmod.N3L_ROOT
+    compose["environment"].update({**hostmod.N3L_PATHS, hostmod.N3L_ENABLED: mode})
+    compose["volumes"].append({"type": "bind", "target": target, "source": str(root)})
+    container["Mounts"].append({"Type": "bind", "Destination": target, "Source": str(root), "RW": True})
+    if fault == "missing":
+        compose["volumes"].pop()
+    if fault == "readonly":
+        container["Mounts"][-1]["RW"] = False
+    if fault == "shadow":
+        compose["volumes"].append({"type": "bind", "target": target + "/nested", "source": "/tmp", "read_only": True})
+    if fault == "wrong_path":
+        compose["environment"]["GREENHOUSE_N3L_REPLAY_DB_PATH"] = "/tmp/replay.sqlite3"
+    if fault == "writer":
+        reader["Mounts"][0].update(RW=True, Source=str(root))
+    if fault == "duplicate":
+        container["Mounts"].append(container["Mounts"][-1])
+    live = dict(compose["environment"])
+    if fault == "mode":
+        live[hostmod.N3L_ENABLED] = "false" if mode == "true" else "true"
+    container["Config"]["Env"] = [f"{key}={value}" for key, value in live.items()]
+    if fault:
+        with pytest.raises(hostmod.UpdaterError, match="manager_(data|n3l)_"):
+            host.assert_mutation_safe("manager")
+    else:
+        host.assert_mutation_safe("manager")
+        assert hostmod.LocalHost.manager_data_recovery(host, tmp_path).roots["n3l"] == root
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_n3l_recovery_probe_checks_accepted_program_before_claim(tmp_path, monkeypatch, supported):
+    import n3w_t1_core_updater_bootstrap as boot
+    import n3w_t1_core_updater_self_update as update
+
+    host = hostmod.LocalHost()
+    manager = {
+        "environment": {**hostmod.N3L_PATHS, hostmod.N3L_ENABLED: "false"},
+        "volumes": [{"type": "bind", "target": key, "source": str(path)}
+                    for key, path in {**hostmod.MANAGER_DATA_BINDS, hostmod.N3L_ROOT: hostmod.N3L_SOURCE}.items()],
+    }
+    monkeypatch.setattr(host, "render_compose", lambda: {"services": {"manager": manager}})
+    monkeypatch.setattr(boot, "STATE_ROOT", tmp_path)
+    (tmp_path / boot.ACTIVATION_RECORD).touch()
+    slot = tmp_path / "accepted.pyz"
+    checks = []
+    monkeypatch.setattr(update, "_verify_bootstrap_enrollment", lambda state, root: checks.append(state))
+    monkeypatch.setattr(boot, "read_accepted_slot", lambda state, releases: (None, slot))
+    monkeypatch.setattr(host, "_require_recovery_dispatch", lambda component, ledger: checks.append(component))
+
+    def run(argv, **kwargs):
+        if "--property=ExecCondition" in argv:
+            output = b"argv[]=/usr/bin/python3 -I /opt/n3w-t1-core-updater/ha-recovery.pyz --check-application-start ; ignore_errors=no"
+        elif "--property=NeedDaemonReload" in argv:
+            output = b"no"
+        elif argv[-1] == "--manager-target-acceptance-capability":
+            output = b"MANAGER_TARGET_ACCEPTANCE_V1"
+        else:
+            assert argv == ("/usr/bin/python3", "-I", str(slot), "--manager-n3l-capability")
+            output = b"MANAGER_N3L_RECOVERY_V1" if supported else b""
+        return CompletedProcess(argv, 0, output)
+
+    monkeypatch.setattr(host, "_run", run)
+    if supported:
+        host.require_manager_recovery_guard()
+        assert checks == [tmp_path, "manager"]
+    else:
+        with pytest.raises(hostmod.UpdaterError, match="manager_n3l_recovery_unavailable"):
+            host.require_manager_recovery_guard()
+        assert checks == [tmp_path]

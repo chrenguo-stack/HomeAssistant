@@ -55,7 +55,7 @@ jobs:
       github.event.pull_request.draft == false ||
       contains(github.event.pull_request.labels.*.name, 'ci-ready') ||
       contains(github.event.pull_request.body, 'CI_READY=true')
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     env:
       MANAGER_SOURCE_SHA: 511db028780988a7c07cb9342c8be507380bae0f
@@ -71,6 +71,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - uses: actions/setup-python@v5
         with:
@@ -95,11 +96,24 @@ jobs:
           grep -F '"manager_portable_root_mounted":false' "$RUNNER_TEMP/deployment-gate.json"
           grep -F '"manager_pairing_database":"/var/lib/greenhouse-manager/manager/manager-state.sqlite3"' "$RUNNER_TEMP/deployment-gate.json"
 
-      - uses: docker/setup-qemu-action@v3
-        with:
-          platforms: arm64
+      - name: Bind isolated successor audit to current ARM64 Manager
+        if: github.event_name != 'workflow_dispatch'
+        env:
+          SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_HEAD"
+          test "$(uname -m)" = aarch64
+          docker build --platform linux/arm64 --iidfile "$RUNNER_TEMP/current.id" host/greenhouse-manager
+          image="$(cat "$RUNNER_TEMP/current.id")"
+          test "$(docker image inspect "$image" --format '{{.Architecture}}/{{.Os}}')" = "arm64/linux"
+          test "$(docker image inspect "$image" --format '{{.Config.User}}')" = greenhouse
+          echo "MANAGER_IMAGE_TAG=$image" >> "$GITHUB_ENV"
+          echo "SUCCESSOR_SOURCE=$SOURCE_HEAD SUCCESSOR_IMAGE=$image"
+          echo "PRODUCTION_AUTHORITY=false"
 
       - name: Download exact frozen production image artifact
+        if: github.event_name == 'workflow_dispatch'
         uses: actions/download-artifact@v4
         with:
           artifact-ids: 11665219740
@@ -109,6 +123,7 @@ jobs:
           merge-multiple: true
 
       - name: Load exact frozen ARM64 Manager image
+        if: github.event_name == 'workflow_dispatch'
         run: |
           set -euo pipefail
           OUT="$RUNNER_TEMP/n3w-s20-image-binding"
@@ -191,7 +206,11 @@ jobs:
           test "$BEFORE" = "$AFTER"
 
           printf 'MANAGER_STATE_BINDING_SOURCE_REPAIR=PASS\n'
-          printf 'EXACT_MANAGER_IMAGE_STATE_PREPARE=PASS\n'
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            echo EXACT_MANAGER_IMAGE_STATE_PREPARE=PASS
+          else
+            echo SUCCESSOR_MANAGER_IMAGE_STATE_PREPARE=PASS
+          fi
           printf 'MANAGER_DATABASE_MUTATED=false\n'
           printf 'TRANSACTION_DOCKER_VOLUME_SET_UNCHANGED=true\n'
           printf 'T1_ACCESS=false\n'

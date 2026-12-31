@@ -218,8 +218,7 @@ def record_usb_capacity_event(
         "actual_written_bytes": actual_written_bytes,
         "available_bytes_after": available_bytes_after,
     }
-    probe = {**current, "usb_capacity_events": [*current.get("usb_capacity_events", []), event]}
-    _validate_usb_capacity_events(probe)
+    _validate_usb_capacity_events({"usb_capacity_events": [event]})
     events = list(current.get("usb_capacity_events", []))
     if actual_written_bytes is None:
         if (

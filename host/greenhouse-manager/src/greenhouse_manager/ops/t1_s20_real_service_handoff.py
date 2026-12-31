@@ -38,8 +38,8 @@ GENERATION = 1
 SERVICES = ("provisioning", "manager", "homeassistant")
 EXPECTED_ACL_COUNTS = {
     "provisioning": 10,
-    "manager": 17,
-    "homeassistant": 9,
+    "manager": 31,
+    "homeassistant": 10,
 }
 EXPECTED_DEFAULTS = {
     "publishClientSend": False,

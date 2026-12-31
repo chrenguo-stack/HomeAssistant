@@ -46,7 +46,12 @@ from n3w_t1_portable_image_identity import parse_verified_load_archive
 
 SCHEMA = "gh.n3w-t1-ha-recovery-install/1"
 BOOTSTRAP_INSTALL_SCHEMA = "gh.n3w-t1-updater-bootstrap-install/1"
-BOOTSTRAP_UNITS = ("n3w-t1-updater-recovery.service", "n3w-t1-updater-recovery.timer")
+BOOTSTRAP_UNITS = (
+    "n3w-t1-updater-recovery.service",
+    "n3w-t1-updater-recovery.timer",
+    "n3w-t1-updater-activate.service",
+)
+BOOTSTRAP_ENABLED_UNITS = ("n3w-t1-updater-recovery.service", "n3w-t1-updater-recovery.timer")
 MANIFEST = "manifest.json"
 ARCHIVE = "ha-recovery.pyz"
 GUARD = "ota-ha-recovery.conf"
@@ -191,10 +196,25 @@ def build(repo: Path, source_head: str, destination: Path) -> str:
         return subprocess.check_output(("git", "show", f"{source_head}:{path}"), cwd=repo)
 
     modules = {f"{name}.py": source(f"tools/{name}.py") for name in MODULES}
-    modules["__main__.py"] = (
-        b"from n3w_t1_core_updater_ha_recovery_deploy import bundle_main\n"
-        b"raise SystemExit(bundle_main())\n"
-    )
+    modules["__main__.py"] = b"""import sys
+
+# Only exact slot probes can skip the factory/install and IPC import graph.
+if sys.argv[1:] == ["--manager-recovery-capability"]:
+    from n3w_t1_core_updater_manager_data import report_recovery_capability
+    raise SystemExit(report_recovery_capability())
+if sys.argv[1:] == ["--manager-target-acceptance-capability"]:
+    from n3w_t1_core_updater_manager_data import report_target_capability
+    raise SystemExit(report_target_capability())
+if len(sys.argv) == 2 and sys.argv[1] in (
+    "--product-status", "--check-broker-start", "--check-broker-cert-lifecycle",
+    "--check-application-start",
+):
+    from n3w_t1_core_updater_ha_recovery_startup import cli
+    raise SystemExit(cli())
+
+from n3w_t1_core_updater_ha_recovery_deploy import bundle_main
+raise SystemExit(bundle_main())
+"""
     unit_source = "infra/n3w-t1/systemd"
     payload = {unit: source(f"{unit_source}/{unit}") for unit in (*PERSISTENT_UNITS, RECOVERY_RETRY_UNIT, IPC_SERVICE_UNIT)}
     payload[GUARD] = source(f"{unit_source}/{SERVICES_UNIT}.d/{GUARD}")
@@ -276,13 +296,37 @@ def _verified_package(package: Path, expected: str) -> tuple[str, dict[str, byte
     return document["source_head"], payload
 
 
-def _validate_path(root: Path, target: Path, content: bytes) -> bool:
+def _chmod_directory(path: Path, mode: int) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+
+
+def _check_directory(path: Path, *, public: bool) -> None:
+    entry = path.lstat()
+    if (not stat.S_ISDIR(entry.st_mode) or entry.st_uid != os.geteuid()
+            or entry.st_mode & 0o022 or (public and entry.st_mode & 0o055 != 0o055)):
+        raise UpdaterError("ha_recovery_install_directory_invalid")
+
+
+def _ensure_public_directory(directory: Path) -> None:
+    try:
+        directory.mkdir(mode=0o755)
+    except FileExistsError:
+        _check_directory(directory, public=True)
+    else:
+        _chmod_directory(directory, 0o755)
+
+
+def _validate_path(root: Path, target: Path, content: bytes, *, public_root: Path | None = None) -> bool:
+    if public_root is None:
+        public_root = (root / DESTINATIONS[ARCHIVE]).parent
     for path in (root, *(root / parent for parent in target.relative_to(root).parents if parent.parts)):
         if not os.path.lexists(path):
             continue
-        entry = path.lstat()
-        if not stat.S_ISDIR(entry.st_mode) or entry.st_uid != os.geteuid() or entry.st_mode & 0o022:
-            raise UpdaterError("ha_recovery_install_directory_invalid")
+        _check_directory(path, public=path.is_relative_to(public_root))
     if not os.path.lexists(target):
         return False
     entry = target.lstat()
@@ -302,12 +346,11 @@ def _sync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
-def _publish(target: Path, content: bytes, created: list[Path]) -> None:
-    target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+def _publish(target: Path, content: bytes, created: list[Path], *, mode: int = 0o644) -> None:
     fd, temporary = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
     try:
         with os.fdopen(fd, "wb") as stream:
-            os.fchmod(stream.fileno(), 0o644)
+            os.fchmod(stream.fileno(), mode)
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
@@ -319,10 +362,27 @@ def _publish(target: Path, content: bytes, created: list[Path]) -> None:
         Path(temporary).unlink()
 
 
+def _install_file(root: Path, target: Path, content: bytes, created: list[Path]) -> None:
+    program = (root / DESTINATIONS[ARCHIVE]).parent
+    if target.is_relative_to(program):
+        program.parent.mkdir(parents=True, exist_ok=True)
+        _ensure_public_directory(program)
+        directory = program
+        for part in target.parent.relative_to(program).parts:
+            directory /= part
+            _ensure_public_directory(directory)
+    else:
+        target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    _publish(target, content, created)
+
+
 def _systemctl(*args: str, check: bool = True) -> str:
     return subprocess.run(
         ("/usr/bin/systemctl", *args), capture_output=True, text=True, check=check, timeout=30,
     ).stdout.strip()
+
+
+DOCKER_BIN = "/usr/bin/docker"
 
 
 def _render_candidate_compose(path: Path, *, predecessor_version: str | None = None) -> dict:
@@ -332,7 +392,7 @@ def _render_candidate_compose(path: Path, *, predecessor_version: str | None = N
             raise UpdaterError("ha_recovery_candidate_predecessor_version_invalid")
         environment["GH_N3W_T1_OTA_INSTALLED_VERSION"] = predecessor_version
     result = subprocess.run(
-        ("/usr/bin/docker", "compose", "--project-name", PROJECT,
+        (DOCKER_BIN, "compose", "--project-name", PROJECT,
          "--project-directory", str(COMPOSE.parent), "--env-file", str(COMPOSE_ENV),
          "-f", str(path), "--profile", "application", "config", "--format", "json"),
         cwd=COMPOSE.parent, env=environment, capture_output=True, timeout=120,
@@ -418,8 +478,8 @@ def check_candidate_activation(
         raise UpdaterError("ha_recovery_candidate_install_incomplete")
     with store.lock():
         _require_idle(store)
-        for name, destination in DESTINATIONS.items():
-            if not _validate_path(root, root / destination, payload[name]):
+        for name, target in _installed_targets(root, payload).items():
+            if not _validate_path(root, target, payload[name]):
                 raise UpdaterError("ha_recovery_candidate_install_incomplete")
         socket = root / IPC_SOCKET.relative_to("/")
         metadata = socket.lstat()
@@ -483,6 +543,39 @@ def check_candidate_activation(
     }
 
 
+def _activation_monitoring_digest(runtime: LocalHaPredecessorRuntime) -> str:
+    from n3w_t1_core_updater_ha_monitoring_evidence import FACTORY_SELF_TEST_DEADLINE_NS
+
+    observer = runtime.acceptance_observer()
+    factory = getattr(runtime, "_allow_pre_reboot_deferred_units", False) is True
+    attempts = 3 if factory else 1
+    window_ns = 12 * 10**9  # Manager request maximum age
+    # Include identity probes and inter-attempt sleeps in the cold-start budget.
+    end = time.monotonic_ns() + attempts * window_ns + (attempts - 1) * 10**9 if factory else None
+    for attempt in range(attempts):
+        if end is None:
+            proof = observer.run_monitoring_self_test()
+        else:
+            if attempt:
+                if time.monotonic_ns() + 10**9 >= end:
+                    break
+                time.sleep(1)
+            now = time.monotonic_ns()
+            if now >= end:
+                break
+            deadline = min(end, now + window_ns)
+            token = FACTORY_SELF_TEST_DEADLINE_NS.set(deadline)
+            try:
+                proof = observer.run_monitoring_self_test()
+            finally:
+                FACTORY_SELF_TEST_DEADLINE_NS.reset(token)
+            if time.monotonic_ns() >= deadline:
+                continue
+        if proof.verdict == "PASS" and isinstance(proof.sha256, str) and SHA256.fullmatch(proof.sha256):
+            return proof.sha256
+    raise UpdaterError("ha_recovery_candidate_monitoring_self_test_failed")
+
+
 def activate_candidate_runtime(
     package: Path, expected: str, *, root: Path = Path("/"),
     runtime: LocalHaPredecessorRuntime | None = None,
@@ -501,8 +594,8 @@ def activate_candidate_runtime(
 
     with store.lock():
         _require_idle(store)
-        for name, destination in DESTINATIONS.items():
-            if not _validate_path(root, root / destination, payload[name]):
+        for name, target in _installed_targets(root, payload).items():
+            if not _validate_path(root, target, payload[name]):
                 raise UpdaterError("ha_recovery_candidate_install_incomplete")
         if runtime.candidate_manager_monitoring_self_test_available() is not True:
             raise UpdaterError("ha_recovery_candidate_manager_monitoring_self_test_required")
@@ -571,9 +664,7 @@ def activate_candidate_runtime(
                 raise UpdaterError("ha_recovery_candidate_runtime_image_drift")
             if runtime.candidate_manager_monitoring_self_test_available() is not True:
                 raise UpdaterError("ha_recovery_candidate_manager_monitoring_self_test_unavailable")
-            proof = runtime.acceptance_observer().run_monitoring_self_test()
-            if proof.verdict != "PASS" or proof.sha256 is None or SHA256.fullmatch(proof.sha256) is None:
-                raise UpdaterError("ha_recovery_candidate_monitoring_self_test_failed")
+            monitoring_digest = _activation_monitoring_digest(runtime)
         except Exception as error:
             try:
                 if candidate_written:
@@ -610,7 +701,7 @@ def activate_candidate_runtime(
         **preflight,
         "source_head": source_head,
         "status": "CANDIDATE_RUNTIME_ACTIVATED",
-        "monitoring_self_test_sha256": proof.sha256,
+        "monitoring_self_test_sha256": monitoring_digest,
         "runtime_images_unchanged": True,
         "installed_version_env_bound": True,
         "broker_mutation": False,
@@ -808,7 +899,7 @@ def install(package: Path, expected: str, *, root: Path = Path("/"), systemctl=_
     store = V2StateStore(root / STATE_ROOT_V2.relative_to("/"))
     with store.lock():
         _require_idle(store)
-        targets = {name: root / relative for name, relative in DESTINATIONS.items()}
+        targets = _installed_targets(root, payload)
         existing = {name: _validate_path(root, target, payload[name]) for name, target in targets.items()}
         created: list[Path] = []
         to_enable: list[str] = []
@@ -816,7 +907,7 @@ def install(package: Path, expected: str, *, root: Path = Path("/"), systemctl=_
         try:
             for name, target in targets.items():
                 if name not in GUARDS and not existing[name]:
-                    _publish(target, payload[name], created)
+                    _install_file(root, target, payload[name], created)
             for unit in PERSISTENT_UNITS:
                 state = systemctl("is-enabled", unit, check=False)
                 if state not in {"enabled", "disabled"}:
@@ -833,7 +924,7 @@ def install(package: Path, expected: str, *, root: Path = Path("/"), systemctl=_
             _sync_directory(targets[RECOVERY_TIMER].parent)
             for guard_name in GUARDS:
                 if not existing[guard_name]:
-                    _publish(targets[guard_name], payload[guard_name], created)
+                    _install_file(root, targets[guard_name], payload[guard_name], created)
             systemctl("daemon-reload")
             if not all(_validate_path(root, target, payload[name]) for name, target in targets.items()):
                 raise UpdaterError("ha_recovery_install_readback_failed")
@@ -853,8 +944,417 @@ def install(package: Path, expected: str, *, root: Path = Path("/"), systemctl=_
     return {"schema": SCHEMA, "source_head": source_head, "installed": True, "units_started": False}
 
 
+FACTORY_SCHEMA = "gh.n3w-t1-factory-ota/1"
+FACTORY_ARCHIVES = {"recovery": "recovery.pyz", "launcher": "launcher.pyz"}
+
+
+def build_factory(repo: Path, source_head: str, destination: Path, manager_image_id: str) -> str:
+    if not re.fullmatch(r"sha256:[a-f0-9]{64}", manager_image_id):
+        raise UpdaterError("factory_manager_image_invalid")
+    destination.mkdir(mode=0o755)
+    binding = {"schema": FACTORY_SCHEMA, "source_head": source_head, "platform": "linux/arm64",
+               "manager_image_id": manager_image_id}
+    for role, builder in (("recovery", build), ("launcher", build_updater_bootstrap)):
+        folder = destination / role
+        binding[role] = builder(repo, source_head, folder)
+        (folder / ARCHIVE).rename(folder / FACTORY_ARCHIVES[role])
+    raw = canonical(binding) + b"\n"
+    (destination / MANIFEST).write_bytes(raw)
+    return sha256_bytes(raw)
+
+
+def _factory_inputs(package: Path, authority: Path, work: Path, machine: str):
+    from n3w_t1_core_updater_bootstrap import Slot, _unique_fields
+    from n3w_t1_core_updater_ha_ipc import read_local_release_input
+    from n3w_t1_core_updater_self_update import _updater_trust_key
+
+    def read(path, limit=16384, private=False):
+        return read_local_release_input(path, limit=limit, private=private)
+
+    policy = json.loads(read(authority, private=True), object_pairs_hook=_unique_fields)
+    raw = read(package / MANIFEST)
+    binding = json.loads(raw, object_pairs_hook=_unique_fields)
+    if (machine not in ("aarch64", "arm64") or binding["platform"] != "linux/arm64"
+            or binding["schema"] != FACTORY_SCHEMA or policy["schema"] != FACTORY_SCHEMA
+            or policy["manifest_sha256"] != sha256_bytes(raw)
+            or binding["source_head"] != policy["source_head"]
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", binding["manager_image_id"])
+            or {p.name for p in package.iterdir()} != {MANIFEST, *FACTORY_ARCHIVES}):
+        raise UpdaterError("factory_binding_invalid")
+    for role, filename in FACTORY_ARCHIVES.items():
+        folder = package / role
+        names = set(DESTINATIONS) if role == "recovery" else {ARCHIVE, *BOOTSTRAP_UNITS}
+        if {p.name for p in folder.iterdir()} != (names - {ARCHIVE}) | {filename, MANIFEST}:
+            raise UpdaterError("factory_inventory_invalid")
+        stage = work / role
+        stage.mkdir(mode=0o700)
+        for name in (*names, MANIFEST):
+            (stage / name).write_bytes(read(folder / (filename if name == ARCHIVE else name), 16 << 20))
+    head, payload = _verified_package(work / "recovery", binding["recovery"])
+    launcher = work / "launcher"
+    raw = (launcher / MANIFEST).read_bytes()
+    manifest = json.loads(raw, object_pairs_hook=_unique_fields)
+    files = {name: (launcher / name).read_bytes() for name in (ARCHIVE, *BOOTSTRAP_UNITS)}
+    if (head != binding["source_head"] or sha256_bytes(raw) != binding["launcher"]
+            or manifest != {"schema": BOOTSTRAP_INSTALL_SCHEMA, "source_head": head,
+                            "files": {k: sha256_bytes(v) for k, v in files.items()}}
+            or payload[ARCHIVE] == files[ARCHIVE]):
+        raise UpdaterError("factory_launcher_invalid")
+    slot = Slot.read({"version": policy["updater_version"], "pyz_sha256": sha256_bytes(payload[ARCHIVE])})
+    trust = {"updater-trust.json": policy["updater_trust"], "signed-releases/trust.json": policy["business_trust"]}
+    (work / "signed-releases").mkdir(mode=0o700)
+    for name, document in trust.items():
+        (work / name).write_bytes(canonical(document))
+        (work / name).chmod(0o600)
+    _updater_trust_key(work)
+    return binding, payload, files, manifest, slot, trust
+
+
+def _enroll_factory(root, payload, files, manifest, slot, trust):
+    from dataclasses import asdict
+
+    import n3w_t1_core_updater_bootstrap as boot
+    from n3w_t1_core_updater_self_update import _stage_trial_pyz, _updater_trust_key, _verify_bootstrap_enrollment
+
+    state = root / STATE_ROOT_V2.relative_to("/")
+    releases = root / boot.RELEASES_ROOT.relative_to("/")
+    store = V2StateStore(state)
+    targets = {root / DESTINATIONS[ARCHIVE]: files[ARCHIVE],
+               **{root / "etc/systemd/system" / name: files[name] for name in BOOTSTRAP_UNITS}}
+    _validate_path(root, state / ".factory-path-check", b"")
+    with store.lock():
+        if os.path.lexists(state / boot.ACTIVATION_RECORD):
+            store.require_idle_for_updater()
+            accepted, path = boot.read_accepted_slot(state, releases)
+            if not os.path.lexists(state / "updater-bootstrap.json"):
+                if accepted != slot or not all(_validate_path(root, p, v) for p, v in targets.items()):
+                    raise UpdaterError("factory_enrollment_incomplete")
+                fd = boot._private_directory(state)
+                try:
+                    if boot.record_has_active_trial(boot._read_activation(fd)):
+                        raise UpdaterError("factory_enrollment_incomplete")
+                    boot._write_record(state, fd, "updater-bootstrap.json", manifest)
+                finally:
+                    os.close(fd)
+            _verify_bootstrap_enrollment(state, root)
+            _updater_trust_key(state)
+            if not (state / "signed-releases/trust.json").is_file():
+                raise UpdaterError("factory_business_trust_missing")
+            return path
+        store.require_idle_for_updater()
+        installed = {"schema": boot.INSTALLED_SCHEMA, "updater_version": slot.version,
+                     "updater_pyz_sha256": slot.pyz_sha256, "highest_accepted_version": slot.version}
+        records = {**trust, boot.INSTALLED_RECORD: installed}
+        for name, document in records.items():
+            path = state / name
+            if path.parent.is_symlink():
+                raise UpdaterError("factory_state_path_invalid")
+            if os.path.lexists(path):
+                with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+                    entry = os.fstat(stream.fileno())
+                    if (not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1 or entry.st_uid != os.geteuid()
+                            or stat.S_IMODE(entry.st_mode) != 0o600 or entry.st_size > 16384
+                            or json.load(stream, object_pairs_hook=boot._unique_fields) != document):
+                        raise UpdaterError("factory_state_conflict")
+        for name, destination in DESTINATIONS.items():
+            if name != ARCHIVE:
+                _validate_path(root, root / destination, payload[name])
+        existing = {path: _validate_path(root, path, data) for path, data in targets.items()}
+        _validate_path(root, releases / slot.version / ARCHIVE, payload[ARCHIVE])
+        releases.parent.parent.mkdir(parents=True, exist_ok=True)
+        _ensure_public_directory(releases.parent)
+        _stage_trial_pyz(releases, slot.version, payload[ARCHIVE])
+        for path, data in targets.items():
+            if not existing[path]:
+                _install_file(root, path, data, [])
+        for name, document in records.items():
+            path = state / name
+            path.parent.mkdir(mode=0o700, exist_ok=True)
+            fd = boot._private_directory(path.parent)
+            try:
+                if not os.path.lexists(path):
+                    boot._write_record(path.parent, fd, path.name, document)
+            finally:
+                os.close(fd)
+        _updater_trust_key(state)
+        maint_dir = root / "var/lib/n3w-t1-maintenance"
+        if not os.path.lexists(maint_dir):
+            maint_dir.mkdir(mode=0o700, parents=True)
+        fd = boot._private_directory(state)
+        try:
+            boot._write_record(state, fd, boot.ACTIVATION_RECORD, boot.new_idle_activation_record(slot))
+            boot._write_record(state, fd, "updater-bootstrap.json", manifest)
+            _verify_bootstrap_enrollment(state, root)
+        finally:
+            os.close(fd)
+        return boot.read_accepted_slot(state, releases)[1]
+
+
+def _installed_targets(root, payload):
+    """A registered launcher is never the ordinary recovery installation target."""
+    import n3w_t1_core_updater_bootstrap as boot
+    from n3w_t1_core_updater_self_update import _verify_bootstrap_enrollment
+
+    state = root / STATE_ROOT_V2.relative_to("/")
+    targets = {name: root / relative for name, relative in DESTINATIONS.items()}
+    if os.path.lexists(state / boot.ACTIVATION_RECORD):
+        _verify_bootstrap_enrollment(state, root)
+        accepted, path = boot.read_accepted_slot(state, root / boot.RELEASES_ROOT.relative_to("/"))
+        if accepted.pyz_sha256 != sha256_bytes(payload[ARCHIVE]):
+            raise UpdaterError("factory_accepted_version_differs")
+        targets[ARCHIVE] = path
+    return targets
+
+
+def _sync_factory_roles(image: str, system_id: str) -> None:
+    broker_host = os.environ.get("GH_BROKER_TLS_HOST")
+    command = (
+        DOCKER_BIN, "run", "--rm", "--pull=never", "--network=host",
+        *(["--env", f"GH_BROKER_TLS_HOST={broker_host}"] if broker_host else []),
+        "--add-host=armbian:127.0.0.1", "--read-only", "--cap-drop=ALL", "--user=0:0",
+        "--security-opt=no-new-privileges",
+        "--mount=type=bind,src=/opt/greenhouse-secrets/broker/dynsec-admin-password,dst=/run/admin,readonly",
+        "--mount=type=bind,src=/etc/n3wfc4/tls/ca.pem,dst=/run/ca.pem,readonly",
+        "--entrypoint=python", image, "-I", "-c",
+        ("import sys; from greenhouse_manager.bootstrap.fresh_broker import sync_factory_roles; "
+         "sync_factory_roles(sys.argv[1])"), system_id,
+    )
+    completed = subprocess.run(command, check=False, timeout=120)
+    if completed.returncode != 0:
+        raise UpdaterError("factory_role_sync_failed")
+
+
+def _factory_ready(systemctl):
+    from n3w_t1_core_updater_bootstrap import BootstrapError
+    try:
+        systemctl("start", IPC_SERVICE_UNIT)
+        raw = systemctl("show", "--property=Type,ActiveState,SubState,Result,MainPID", IPC_SERVICE_UNIT)
+        state = dict(row.split("=", 1) for row in raw.splitlines())
+        if (state.get("Type") != "notify" or state.get("ActiveState") != "active"
+                or state.get("SubState") != "running" or state.get("Result") != "success"
+                or int(state.get("MainPID", "0")) <= 1):
+            raise BootstrapError("factory_ipc_not_ready")
+    except subprocess.TimeoutExpired as error:
+        raise BootstrapError("factory_ipc_start_timeout") from error
+    except (subprocess.SubprocessError, OSError, ValueError) as error:
+        raise BootstrapError("factory_ipc_start_failed") from error
+
+
+def install_factory(package, authority, *, root=Path("/"), systemctl=_systemctl, runtime=None,
+                    machine=None, render=_render_candidate_compose, sync_roles=_sync_factory_roles):
+    import n3w_t1_core_updater_bootstrap as boot
+
+    if runtime is None:
+        runtime = LocalHaPredecessorRuntime(allow_pre_reboot_deferred_units=True)
+    blank_host = not os.path.lexists(root / boot.STATE_ROOT.relative_to("/") / boot.ACTIVATION_RECORD)
+    with boot.registered_maintenance_idle(root, allow_missing_on_blank_host=blank_host), tempfile.TemporaryDirectory(prefix="t1-factory-") as temp:
+        work = Path(temp)
+        binding, payload, files, manifest, slot, trust = _factory_inputs(
+            package, authority, work, machine or os.uname().machine,
+        )
+        active = root / COMPOSE.relative_to("/")
+        config = render(active)["services"]["manager"]["environment"]
+        system_id = config["GH_SYSTEM_ID"]
+        enabled = config.get("GH_N3W_T1_OTA_ENABLED") == "true"
+        registered = os.path.lexists(root / boot.STATE_ROOT.relative_to("/") / boot.ACTIVATION_RECORD)
+        manager = runtime._runtime("manager")
+        if (not re.fullmatch(r"[A-Za-z0-9_-]{3,64}", system_id)
+                or (enabled and not registered)
+                or (not enabled and manager["image_id"] != binding["manager_image_id"])):
+            raise UpdaterError("factory_manager_binding_invalid")
+        _enroll_factory(root, payload, files, manifest, slot, trust)
+        recovery = work / "recovery"
+        digest = binding["recovery"]
+        if not enabled:
+            install(recovery, digest, root=root, systemctl=systemctl)
+        for unit in (*PERSISTENT_UNITS, *BOOTSTRAP_ENABLED_UNITS):
+            if systemctl("is-enabled", unit, check=False) == "disabled":
+                systemctl("enable", unit)
+            if systemctl("is-enabled", unit) != "enabled":
+                raise UpdaterError("factory_unit_unverified")
+        systemctl("start", IPC_SOCKET_UNIT, RECOVERY_TIMER, BOOTSTRAP_ENABLED_UNITS[1])
+        _factory_ready(systemctl)
+        boot.HostRuntime._run(
+            (sys.executable, "-I", str(root / DESTINATIONS[ARCHIVE]), "--probe-updater-ipc"),
+            timeout=5, user=MANAGER_PEER_UID, group=MANAGER_PEER_UID, extra_groups=(),
+        )
+
+        def verify():
+            if enabled:
+                observed = render(active)["services"]
+                version = ha_image_version(runtime._runtime("homeassistant")["image_ref"])
+                if (not version or any(config.get(k) != v for k, v in _candidate_settings(version).items())
+                        or observed["homeassistant"]["environment"].get("GH_SYSTEM_ID") != system_id):
+                    raise UpdaterError("factory_environment_drift")
+                _matching_read_only_bind(observed["homeassistant"]["volumes"],
+                                         f"/{DESTINATIONS[MONITORING_CONFIG]}", HA_CONFIG_TARGET,
+                                         "factory_monitoring_config_invalid")
+                for service, target in (("manager", str(IPC_SOCKET.parent)), ("homeassistant", MONITORING_TARGET)):
+                    _matching_read_only_bind(observed[service]["volumes"], (
+                        str(IPC_SOCKET.parent) if service == "manager" else str(MONITORING_DESTINATION)
+                    ), target, "factory_mount_invalid")
+                proof = runtime.acceptance_observer().run_monitoring_self_test()
+                if proof.verdict != "PASS" or not proof.sha256 or not SHA256.fullmatch(proof.sha256):
+                    raise UpdaterError("factory_monitoring_failed")
+                return {"status": "REGISTERED_RUNTIME_VERIFIED", "source_head": binding["source_head"]}
+            return activate_candidate_runtime(recovery, digest, root=root, systemctl=systemctl,
+                                              runtime=runtime, render=render)
+
+        sync_roles(binding["manager_image_id"], system_id)
+        return verify()
+
+
+# Generated from the same reviewed codes.txt as the spare receiver.
+_FACTORY_ERROR_CODES = frozenset("""
+factory_accepted_version_differs factory_binding_invalid factory_bootstrap_failed
+factory_business_trust_missing factory_child_docker_failed factory_child_python3_failed
+factory_child_systemctl_failed factory_enrollment_incomplete factory_environment_drift
+factory_install_failed factory_install_requires_root factory_inventory_invalid
+factory_ipc_not_ready factory_ipc_start_failed factory_ipc_start_timeout factory_launcher_invalid
+factory_manager_binding_invalid factory_manager_image_invalid factory_monitoring_config_invalid
+factory_monitoring_failed factory_mount_invalid factory_ota_authorization_invalid
+factory_ota_authorization_replay factory_ota_compose_drift factory_ota_not_ready
+factory_ota_payload_drift factory_ota_policy_invalid factory_ota_readback_failed
+factory_ota_replay factory_ota_stage_invalid factory_public_policy_invalid
+factory_role_sync_failed factory_state_conflict factory_state_path_invalid factory_unit_unverified
+ha_ota_ipc_release_input_unavailable ha_recovery_candidate_activation_rollback_failed
+ha_recovery_candidate_active_compose_image_drift ha_recovery_candidate_active_compose_invalid
+ha_recovery_candidate_active_compose_replace_failed
+ha_recovery_candidate_active_compose_runtime_drift ha_recovery_candidate_active_env_invalid
+ha_recovery_candidate_active_env_replace_failed ha_recovery_candidate_active_ha_config_drift
+ha_recovery_candidate_active_ha_config_missing ha_recovery_candidate_approval_digest_invalid
+ha_recovery_candidate_approval_digest_mismatch ha_recovery_candidate_approval_expired
+ha_recovery_candidate_archive_digest_mismatch ha_recovery_candidate_compose_render_failed
+ha_recovery_candidate_compose_render_invalid
+ha_recovery_candidate_compose_required_variable_missing
+ha_recovery_candidate_compose_template_drift ha_recovery_candidate_download_busy
+ha_recovery_candidate_download_lock_invalid ha_recovery_candidate_export_directory_invalid
+ha_recovery_candidate_ha_config_mount_drift ha_recovery_candidate_ha_config_template_drift
+ha_recovery_candidate_ha_environment_drift ha_recovery_candidate_ha_monitoring_mount_drift
+ha_recovery_candidate_ha_template_drift ha_recovery_candidate_install_incomplete
+ha_recovery_candidate_manager_invalid ha_recovery_candidate_manager_monitoring_probe_failed
+ha_recovery_candidate_manager_monitoring_self_test_required
+ha_recovery_candidate_manager_monitoring_self_test_unavailable
+ha_recovery_candidate_manager_mount_drift ha_recovery_candidate_manager_settings_drift
+ha_recovery_candidate_monitoring_self_test_failed
+ha_recovery_candidate_original_compose_restore_failed
+ha_recovery_candidate_original_env_restore_failed
+ha_recovery_candidate_original_runtime_restore_drift
+ha_recovery_candidate_predecessor_binding_not_dynamic ha_recovery_candidate_predecessor_changed
+ha_recovery_candidate_predecessor_version_invalid
+ha_recovery_candidate_predecessor_version_unknown ha_recovery_candidate_runtime_image_drift
+ha_recovery_candidate_socket_unavailable ha_recovery_candidate_staged_archive_invalid
+ha_recovery_candidate_unexpected_compose_change ha_recovery_install_directory_invalid
+ha_recovery_install_enablement_unverified ha_recovery_install_existing_file_drift
+ha_recovery_install_file_set_invalid ha_recovery_install_manifest_digest_invalid
+ha_recovery_install_manifest_digest_mismatch ha_recovery_install_manifest_invalid
+ha_recovery_install_package_file_invalid ha_recovery_install_payload_digest_mismatch
+ha_recovery_install_readback_failed ha_recovery_install_source_invalid
+ha_recovery_install_transaction_active ha_recovery_install_unit_state_invalid
+ha_usb_predecessor_acceptance_baseline_unavailable
+ha_usb_predecessor_acceptance_runtime_unavailable ha_usb_predecessor_archive_identity_drift
+ha_usb_predecessor_archive_size_invalid ha_usb_predecessor_health_checkpoint_invalid
+ha_usb_predecessor_homeassistant_image_drift ha_usb_predecessor_image_binding_invalid
+ha_usb_predecessor_image_pull_allowed ha_usb_predecessor_image_restore_phase_invalid
+ha_usb_predecessor_image_set_invalid ha_usb_predecessor_launch_binding_drift
+ha_usb_predecessor_launch_identity_invalid ha_usb_predecessor_local_image_missing
+ha_usb_predecessor_not_verified ha_usb_predecessor_prepare_phase_invalid
+ha_usb_predecessor_protected_bind_invalid ha_usb_predecessor_protected_bind_missing
+ha_usb_predecessor_ready_phase_invalid ha_usb_predecessor_release_admission_invalid
+ha_usb_predecessor_release_admission_missing ha_usb_predecessor_release_container_invalid
+ha_usb_predecessor_release_intent_invalid ha_usb_predecessor_release_not_allowed
+ha_usb_predecessor_release_not_observed ha_usb_predecessor_release_observation_invalid
+ha_usb_predecessor_release_recovery_reserve_insufficient
+ha_usb_predecessor_release_revalidation_changed
+ha_usb_predecessor_release_revalidation_not_admitted ha_usb_predecessor_release_status_unresolved
+ha_usb_predecessor_release_writers_active ha_usb_predecessor_running_image_drift
+ha_usb_predecessor_running_mount_drift ha_usb_predecessor_running_mounts_invalid
+ha_usb_predecessor_service_configuration_unloaded ha_usb_predecessor_service_count_invalid
+ha_usb_predecessor_service_state_unresolved ha_usb_predecessor_space_insufficient
+ha_usb_predecessor_start_binding_invalid ha_usb_predecessor_start_binding_unavailable
+ha_usb_predecessor_start_too_early ha_usb_predecessor_verified_invalid
+ha_usb_recovery_admission_phase_invalid ha_usb_recovery_archive_digest_mismatch
+ha_usb_recovery_archive_file_changed ha_usb_recovery_archive_file_invalid
+ha_usb_recovery_mount_changed ha_usb_recovery_mount_observation_unavailable
+ha_usb_recovery_mount_unverified ha_usb_recovery_program_unavailable
+ha_usb_recovery_required_invalid ha_usb_recovery_timer_not_armed ha_usb_recovery_unit_unavailable
+ha_usb_recovery_unmount_failed ha_usb_recovery_unmount_unverified ha_usb_recovery_uuid_missing
+ha_usb_recovery_workspace_file_unsupported ha_usb_recovery_workspace_not_on_budgeted_filesystem
+ha_usb_rollback_application_not_quiesced ha_usb_rollback_boot_guard_unavailable
+ha_usb_rollback_broker_binding_drift ha_usb_rollback_broker_unavailable
+ha_usb_rollback_compose_binding_drift ha_usb_rollback_data_backup_identity_drift
+ha_usb_rollback_data_not_published ha_usb_rollback_data_not_restored
+ha_usb_rollback_homeassistant_version_binding_invalid
+ha_usb_rollback_image_load_writers_not_quiesced ha_usb_rollback_isolated_mount_required
+ha_usb_rollback_material_transaction_changed ha_usb_rollback_monitoring_evidence_pending
+ha_usb_rollback_mount_discovery_failed ha_usb_rollback_original_device_changed
+ha_usb_rollback_original_device_path_invalid ha_usb_rollback_original_filesystem_invalid
+ha_usb_rollback_original_mount_required ha_usb_rollback_ota_version_binding_drift
+ha_usb_rollback_phase_invalid ha_usb_rollback_predecessor_health_pending
+ha_usb_rollback_predecessor_image_load_unconfirmed
+ha_usb_rollback_predecessor_image_lookup_unavailable ha_usb_rollback_predecessor_image_tag_drift
+ha_usb_rollback_predecessor_load_intent_drift ha_usb_rollback_predecessor_loaded_image_drift
+ha_usb_rollback_predecessor_not_restored ha_usb_rollback_protected_data_drift
+ha_usb_rollback_protected_data_evidence_pending ha_usb_rollback_published_data_binding_drift
+ha_usb_rollback_published_data_may_have_target_writes ha_usb_rollback_space_insufficient
+ha_usb_rollback_status_invalid ha_usb_rollback_target_container_ambiguous
+ha_usb_rollback_target_container_drift ha_usb_rollback_target_exclusive_reference_unverified
+ha_usb_rollback_target_has_other_users ha_usb_rollback_target_ownership_unverified
+ha_usb_rollback_target_release_identity_drift ha_usb_rollback_target_release_identity_invalid
+ha_usb_rollback_target_release_invalid ha_usb_rollback_target_release_not_admitted
+ha_usb_rollback_target_release_not_observed ha_usb_rollback_target_release_prestate_changed
+ha_usb_rollback_untagged_target_ownership_unverified ha_usb_unguarded_container_restart_enabled
+manager_container_count_invalid manager_runtime_identity_invalid manager_runtime_image_drift
+manager_runtime_platform_unsupported multiple_active_transactions product_intent_pending
+reboot_not_observed transaction_root_changed updater_activation_digest_invalid
+updater_activation_directory_changed updater_activation_directory_invalid
+updater_activation_duplicate_field updater_activation_file_invalid
+updater_activation_record_invalid updater_activation_record_missing
+updater_activation_transaction_invalid updater_activation_unavailable
+updater_bootstrap_binding_invalid updater_bootstrap_binding_mismatch
+updater_bootstrap_io_unavailable updater_bootstrap_source_invalid updater_first_migration_pending
+updater_first_migration_unavailable updater_guard_selection_changed
+updater_guard_selection_unavailable updater_lock_order_violation updater_maintenance_active
+updater_persist_failed_dir_fsync updater_registered_maintenance_busy
+updater_registered_maintenance_invalid updater_registered_maintenance_missing
+updater_registered_maintenance_pending updater_runtime_command_failed
+updater_runtime_output_invalid updater_slot_business_status_changed
+updater_slot_business_status_invalid updater_slot_capability_mismatch updater_slot_digest_mismatch
+updater_slot_file_invalid updater_slot_invalid updater_slot_path_invalid
+updater_trial_slot_conflict upgrade_transaction_busy
+""".split())
+
+
+def _factory_error_code(error: Exception, fallback: str) -> str:
+    raw = str(error)
+    if raw in _FACTORY_ERROR_CODES:
+        return raw
+    child = re.fullmatch(r"command_failed:(python3|docker|systemctl):(.+)", raw, re.DOTALL)
+    if child:
+        program, detail = child.groups()
+        if detail in _FACTORY_ERROR_CODES:
+            return detail
+        return f"factory_child_{program}_failed"
+    if re.fullmatch(r"ha_recovery_candidate_compose_required_variable_missing:[A-Z][A-Z0-9_]*", raw):
+        return "ha_recovery_candidate_compose_required_variable_missing"
+    return fallback
+
+
 def bundle_main() -> int:
     action = sys.argv[1:2]
+    if action == ["factory-install"]:
+        from n3w_t1_core_updater_bootstrap import BootstrapError
+        try:
+            if len(sys.argv) != 2 or os.geteuid() != 0:
+                raise UpdaterError("factory_install_requires_root")
+            result = install_factory(Path(sys.argv[0]).resolve().parents[1],
+                                     Path(sys.argv[0]).resolve().parents[2] / "ota-factory-policy.json")
+        except (BootstrapError, UpdaterError, UpdaterV2Error) as error:
+            fallback = "factory_bootstrap_failed" if isinstance(error, BootstrapError) else "factory_install_failed"
+            print(_factory_error_code(error, fallback), file=sys.stderr)
+            return 2
+        print(json.dumps(result))
+        return 0
     if action in (["check-updater-release"], ["arm-updater-trial"]):
         from n3w_t1_core_updater_bootstrap import ACTIVATION_RECORD, RELEASES_ROOT, BootstrapError, read_accepted_slot
         from n3w_t1_core_updater_self_update import arm_local_updater_trial, check_updater_release
@@ -869,7 +1369,9 @@ def bundle_main() -> int:
             parser.error("this command requires root")
         try:
             if action == ["arm-updater-trial"]:
-                result = arm_local_updater_trial(args.package, state_root=STATE_ROOT_V2, releases=RELEASES_ROOT)
+                result = arm_local_updater_trial(
+                    args.package, state_root=STATE_ROOT_V2, releases=RELEASES_ROOT, check_systemd=True,
+                )
             else:
                 installed_pyz = Path(RECOVERY_ARCHIVE)
                 if os.path.lexists(STATE_ROOT_V2 / ACTIVATION_RECORD):
@@ -928,7 +1430,35 @@ def main() -> int:
     parser.add_argument("--source-head", required=True)
     parser.add_argument("--destination", required=True, type=Path)
     parser.add_argument("--updater-bootstrap", action="store_true", help="build the separate bootstrap artifact")
+    parser.add_argument("--factory-manager-image-id")
     args = parser.parse_args()
+    if args.factory_manager_image_id:
+        if args.updater_bootstrap:
+            parser.error("factory already includes the bootstrap")
+        digest = build_factory(Path(__file__).resolve().parents[1], args.source_head, args.destination,
+                               args.factory_manager_image_id)
+        print(digest)
+        public = os.environ.get("N3W_T1_FACTORY_PUBLIC_POLICY")
+        if public:
+            policy = json.loads(public)
+            if (set(policy) != {"updater_version", "updater_trust", "business_trust"}
+                    or set(policy["updater_trust"]) != {"schema", "public_key_der_base64"}
+                    or set(policy["business_trust"]) != {
+                        "schema", "public_key_der_base64", "base_url", "minimum_index_sequence"
+                    }):
+                raise UpdaterError("factory_public_policy_invalid")
+            policy.update(schema=FACTORY_SCHEMA, source_head=args.source_head, manifest_sha256=digest)
+            path = args.destination.parent / "ota-factory-policy.json"
+            with tempfile.TemporaryDirectory() as tmp:
+                candidate = Path(tmp) / "policy"
+                candidate.write_bytes(canonical(policy))
+                candidate.chmod(0o600)
+                _factory_inputs(args.destination.resolve(), candidate, Path(tmp), "aarch64")
+                with path.open("xb") as output:
+                    output.write(candidate.read_bytes())
+        else:
+            print("REVIEW_ONLY: missing factory public policy, activation unavailable", file=sys.stderr)
+        return 0
     build_package = build_updater_bootstrap if args.updater_bootstrap else build
     print(build_package(Path(__file__).resolve().parents[1], args.source_head, args.destination))
     return 0

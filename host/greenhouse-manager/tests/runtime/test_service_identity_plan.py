@@ -71,7 +71,7 @@ def test_manager_identity_matches_current_runtime_topics() -> None:
         "subscribePattern",
         "gh/v1/greenhouse/state/+/telemetry",
     ) in allowed
-    assert len(plan.acls) == 17
+    assert len(plan.acls) == 31
 
 
 def test_manager_identity_n3l_opt_in_adds_minimal_gateway_status_and_tx_acls() -> None:
@@ -83,7 +83,7 @@ def test_manager_identity_n3l_opt_in_adds_minimal_gateway_status_and_tx_acls() -
     )
     allowed = _allowed(plan)
 
-    assert len(plan.acls) == 21
+    assert len(plan.acls) == 35
     assert (
         "subscribePattern",
         "gh/v1/greenhouse/ingress/gateway/+/status",
@@ -110,7 +110,7 @@ def test_manager_identity_n3l_opt_in_adds_minimal_gateway_status_and_tx_acls() -
     ) not in allowed
 
 
-def test_home_assistant_identity_is_read_only_except_birth_status() -> None:
+def test_home_assistant_identity_is_read_only_except_birth_and_local_ota() -> None:
     plan = build_service_identity_plan(
         system_id="greenhouse", service="homeassistant", generation=1
     )
@@ -119,10 +119,24 @@ def test_home_assistant_identity_is_read_only_except_birth_status() -> None:
     assert ("subscribePattern", "homeassistant/#") in allowed
     assert ("subscribePattern", "gh/v1/greenhouse/state/#") in allowed
     assert ("publishClientSend", "homeassistant/status") in allowed
-    assert not any(
-        acl_type == "publishClientSend" and topic.startswith("gh/")
-        for acl_type, topic in allowed
-    )
+    assert {topic for kind, topic in allowed if kind == "publishClientSend"} == {
+        "homeassistant/status", "gh/v1/greenhouse/control/t1/homeassistant/ota"
+    }
+
+
+def test_discovery_allowlist_matches_all_publications_including_cleanup():
+    from greenhouse_manager.runtime.ha_update import HomeAssistantUpdateSurface
+    from greenhouse_manager.runtime.service_identity_plan import T1_DISCOVERY
+
+    surface = HomeAssistantUpdateSurface("greenhouse")
+    clears = surface._product_actions(None, None)
+    assert len(clears) == 8 and all(m.retain and m.payload == b"" for m in clears)
+    assert set(T1_DISCOVERY) == {
+        surface.update_discovery_topic, surface.prepare_discovery_topic,
+        surface.product_discovery_topic, *(m.topic for m in clears),
+    }
+    manager = build_service_identity_plan(system_id="greenhouse", service="manager", generation=1)
+    assert all(("publishClientSend", topic) in _allowed(manager) for topic in T1_DISCOVERY)
 
 
 def test_provisioning_identity_cannot_access_application_topics() -> None:
