@@ -113,40 +113,39 @@ class N3wSimplifiedIsolatedMqttService(ManagerMqttService):
     def _handle_simplified_result(self, result: MultiIngressResult) -> None:
         if result.status == "accepted":
             node_id = result.node_id
-            lock = self._node_lock(node_id) if node_id else None
-            if lock is not None:
-                lock.acquire()
-            try:
-                if (
-                    node_id
-                    and self.registration_registry is not None
-                    and not self.registration_registry.is_node_id_ingress_allowed(
-                        node_id
-                    )
-                ):
-                    _LOGGER.info(
-                        "Dropped accepted simplified N3-W telemetry after retirement node=%s",
-                        node_id,
-                    )
-                    return
-                canonical_document: dict[str, Any] | None = None
-                for outgoing in result.messages:
+            if node_id and not self._is_node_publish_allowed(node_id):
+                _LOGGER.info(
+                    "Dropped accepted simplified N3-W telemetry after retirement node=%s",
+                    node_id,
+                )
+                return
+            canonical_document: dict[str, Any] | None = None
+            for outgoing in result.messages:
+                if node_id:
+                    _published, allowed = self._publish_for_node(node_id, outgoing)
+                    if not allowed:
+                        with self._lifecycle_lock:
+                            self.processor.clear_node_state(node_id)
+                            self.discovery.clear_node_cache(node_id)
+                        _LOGGER.info(
+                            "Dropped accepted simplified N3-W telemetry after retirement node=%s",
+                            node_id,
+                        )
+                        return
+                else:
                     self._publish(outgoing)
-                    if outgoing.topic.endswith("/telemetry") and isinstance(
-                        outgoing.payload, dict
-                    ):
-                        canonical_document = outgoing.payload
-                if canonical_document is not None:
-                    self._publish_discovery(canonical_document)
-                    raw_fw = canonical_document.get("fw_version")
-                    self._observe_node_ota_telemetry(
-                        str(canonical_document["node_id"]),
-                        fw_version=raw_fw if isinstance(raw_fw, str) else None,
-                        ingress_source=result.source,
-                    )
-            finally:
-                if lock is not None:
-                    lock.release()
+                if outgoing.topic.endswith("/telemetry") and isinstance(
+                    outgoing.payload, dict
+                ):
+                    canonical_document = outgoing.payload
+            if canonical_document is not None:
+                self._publish_discovery(canonical_document)
+                raw_fw = canonical_document.get("fw_version")
+                self._observe_node_ota_telemetry(
+                    str(canonical_document["node_id"]),
+                    fw_version=raw_fw if isinstance(raw_fw, str) else None,
+                    ingress_source=result.source,
+                )
             _LOGGER.info(
                 "Accepted simplified N3-W telemetry source=%s node=%s gateway=%s key=%s",
                 result.source,
