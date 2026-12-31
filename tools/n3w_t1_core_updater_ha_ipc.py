@@ -827,14 +827,17 @@ class UnixSocketHaOtaServer:
             from n3w_t1_core_updater_bootstrap import readonly_inspect_state
 
             snap = readonly_inspect_state(self.state_root)
-            if (
-                snap["trial"] is None
-                and self.self_slot_sha256 is not None
-                and snap["accepted"]["pyz_sha256"] == self.self_slot_sha256
+            if self.self_slot_sha256 is None or snap["accepted"]["pyz_sha256"] != self.self_slot_sha256:
+                return True
+            # A later trial can already be armed after this process was accepted.
+            trial = snap["trial"]
+            if trial is not None and (
+                self.trial_tx_id is None or trial["transaction_id"] == self.trial_tx_id
             ):
-                self.trial_tx_id = None
-                self.trial_deadline_monotonic = None
-                return False
+                return True
+            self.trial_tx_id = None
+            self.trial_deadline_monotonic = None
+            return False
         except Exception:
             pass
         return True

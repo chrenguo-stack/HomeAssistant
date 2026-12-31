@@ -1213,3 +1213,78 @@ def test_spare_checks_predecessor_signer_and_all_companions(spare_args, tmp_path
         with pytest.raises(ValueError, match="updater_trial_non_pyz_payload_drift"):
             spare.build(spare_args, signer, None)
         assert not spare_args.output.exists()
+
+
+@pytest.mark.parametrize("factory_mode", [False, True])
+def test_program_install_restrictive_umask(request, tmp_path, monkeypatch, factory_mode):
+    import n3w_t1_core_updater_bootstrap as boot
+
+    if factory_mode:
+        folder, policy, root, image = request.getfixturevalue("factory")
+        monkeypatch.setattr(boot.HostRuntime, "_run", staticmethod(lambda *a, **kw: None))
+        monkeypatch.setattr(deploy, "activate_candidate_runtime", lambda *a, **kw: "activated")
+    else:
+        staged, digest, _ = request.getfixturevalue("package")
+        root = tmp_path / "host"
+        root.mkdir()
+    system = root / "etc/systemd/system"
+    system.mkdir(parents=True)
+    (root / "opt").mkdir()
+    ancestors = [tmp_path, root, root / "opt", root / "etc", system.parent, system]
+    for path in ancestors:
+        path.chmod(0o700)
+    units = Systemd(root)
+
+    def systemctl(*args, **kwargs):
+        if args[0] == "enable":
+            units.enabled.add(args[1])
+        elif args[0] == "show":
+            return "Type=notify\nActiveState=active\nSubState=running\nResult=success\nMainPID=42"
+        elif args[0] != "start":
+            return units(*args, **kwargs)
+
+    previous = os.umask(0o077)
+    try:
+        if factory_mode:
+            result = deploy.install_factory(
+                folder, policy, root=root, machine="arm64", systemctl=systemctl,
+                runtime=SimpleNamespace(_runtime=lambda name: {"image_id": image}),
+                render=lambda path: {"services": {"manager": {"environment": {"GH_SYSTEM_ID": "fixture"}}}},
+                sync_roles=lambda *args: None,
+            )
+            assert result == "activated"
+        else:
+            assert deploy.install(staged, digest, root=root, systemctl=units)["installed"]
+    finally:
+        os.umask(previous)
+    assert all(stat.S_IMODE(path.stat().st_mode) == 0o700 for path in ancestors)
+    program = (root / deploy.DESTINATIONS[deploy.ARCHIVE]).parent
+    state = root / boot.STATE_ROOT.relative_to("/")
+    assert (program / "n3w_ota_monitoring").is_dir()
+    if factory_mode:
+        assert (program / "releases/0.2.0" / deploy.ARCHIVE).is_file()
+        assert (state / "signed-releases/trust.json").is_file()
+    for base, directory, file in [(program, 0o755, 0o644), (state, 0o700, 0o600)]:
+        for item in (base, *base.rglob("*")):
+            assert stat.S_IMODE(item.stat().st_mode) == (directory if item.is_dir() else file), item
+    assert all(stat.S_IMODE((root / p).stat().st_mode) == 0o644 for p in deploy.DESTINATIONS.values())
+
+
+def test_public_install_rejects_directory_drift(package, tmp_path):
+    staged, digest, _ = package
+    root = tmp_path / "host"
+    program = (root / deploy.DESTINATIONS[deploy.ARCHIVE]).parent
+    monitoring = program / "n3w_ota_monitoring"
+    monitoring.mkdir(parents=True)
+    for path in (program, monitoring):
+        for mode in (0o700, 0o711, 0o750, 0o775):
+            path.chmod(mode)
+            with pytest.raises(UpdaterError, match="directory_invalid"):
+                deploy.install(staged, digest, root=root, systemctl=Systemd(root))
+            assert stat.S_IMODE(path.stat().st_mode) == mode
+        path.chmod(0o755)
+    target = monitoring.rename(tmp_path / "other")
+    monitoring.symlink_to(target)
+    with pytest.raises(UpdaterError, match="directory_invalid"):
+        deploy.install(staged, digest, root=root, systemctl=Systemd(root))
+    assert not list(target.iterdir())

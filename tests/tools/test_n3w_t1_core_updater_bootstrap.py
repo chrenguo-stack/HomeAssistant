@@ -675,3 +675,35 @@ def test_kf200_terminal_slot_fault_blocks_writes_and_reports_unavailability(
     finally:
         if fault == "unreadable" and active_path.exists():
             active_path.chmod(0o644)
+
+
+def test_ipc_deadline_with_new_trial_on_disk(host):
+    from n3w_t1_core_updater_ha_ipc import UnixSocketHaOtaServer
+
+    state, _, _, activation, record = host
+    write_record(activation, record)
+    before = activation.read_bytes()
+    server = UnixSocketHaOtaServer(
+        dispatcher=None, path=state / "ipc", expected_peer_uid=os.geteuid(), state_root=state,
+        trial_tx_id="tx-previous-0001", trial_deadline_monotonic=0,
+        self_slot_sha256=record["accepted"]["pyz_sha256"], notify_fn=lambda message: True,
+    )
+    assert not server._trial_expired_without_commit()
+    assert server.trial_tx_id is server.trial_deadline_monotonic is None
+    assert activation.read_bytes() == before
+    server.trial_tx_id = record["trial"]["transaction_id"]
+    server.trial_deadline_monotonic = 0
+    server._serve()
+    assert server.exit_code == 75 and activation.read_bytes() == before
+
+
+@pytest.mark.parametrize("mode", [0o700, 0o711, 0o750, 0o775])
+def test_verified_slot_rejects_public_directory_drift(host, mode):
+    _, releases, previous, _, record = host
+    slot = bootstrap.Slot.read(record["accepted"])
+    assert bootstrap._verified_pyz(releases, slot) == previous
+    for directory in (previous.parent, releases):
+        directory.chmod(mode)
+        with pytest.raises(bootstrap.BootstrapError, match="slot_path_invalid"):
+            bootstrap._verified_pyz(releases, slot)
+        directory.chmod(0o755)

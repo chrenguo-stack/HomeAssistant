@@ -296,13 +296,37 @@ def _verified_package(package: Path, expected: str) -> tuple[str, dict[str, byte
     return document["source_head"], payload
 
 
-def _validate_path(root: Path, target: Path, content: bytes) -> bool:
+def _chmod_directory(path: Path, mode: int) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+
+
+def _check_directory(path: Path, *, public: bool) -> None:
+    entry = path.lstat()
+    if (not stat.S_ISDIR(entry.st_mode) or entry.st_uid != os.geteuid()
+            or entry.st_mode & 0o022 or (public and entry.st_mode & 0o055 != 0o055)):
+        raise UpdaterError("ha_recovery_install_directory_invalid")
+
+
+def _ensure_public_directory(directory: Path) -> None:
+    try:
+        directory.mkdir(mode=0o755)
+    except FileExistsError:
+        _check_directory(directory, public=True)
+    else:
+        _chmod_directory(directory, 0o755)
+
+
+def _validate_path(root: Path, target: Path, content: bytes, *, public_root: Path | None = None) -> bool:
+    if public_root is None:
+        public_root = (root / DESTINATIONS[ARCHIVE]).parent
     for path in (root, *(root / parent for parent in target.relative_to(root).parents if parent.parts)):
         if not os.path.lexists(path):
             continue
-        entry = path.lstat()
-        if not stat.S_ISDIR(entry.st_mode) or entry.st_uid != os.geteuid() or entry.st_mode & 0o022:
-            raise UpdaterError("ha_recovery_install_directory_invalid")
+        _check_directory(path, public=path.is_relative_to(public_root))
     if not os.path.lexists(target):
         return False
     entry = target.lstat()
@@ -322,12 +346,11 @@ def _sync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
-def _publish(target: Path, content: bytes, created: list[Path]) -> None:
-    target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+def _publish(target: Path, content: bytes, created: list[Path], *, mode: int = 0o644) -> None:
     fd, temporary = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
     try:
         with os.fdopen(fd, "wb") as stream:
-            os.fchmod(stream.fileno(), 0o644)
+            os.fchmod(stream.fileno(), mode)
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
@@ -337,6 +360,20 @@ def _publish(target: Path, content: bytes, created: list[Path]) -> None:
         _sync_directory(target.parent.parent)
     finally:
         Path(temporary).unlink()
+
+
+def _install_file(root: Path, target: Path, content: bytes, created: list[Path]) -> None:
+    program = (root / DESTINATIONS[ARCHIVE]).parent
+    if target.is_relative_to(program):
+        program.parent.mkdir(parents=True, exist_ok=True)
+        _ensure_public_directory(program)
+        directory = program
+        for part in target.parent.relative_to(program).parts:
+            directory /= part
+            _ensure_public_directory(directory)
+    else:
+        target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    _publish(target, content, created)
 
 
 def _systemctl(*args: str, check: bool = True) -> str:
@@ -870,7 +907,7 @@ def install(package: Path, expected: str, *, root: Path = Path("/"), systemctl=_
         try:
             for name, target in targets.items():
                 if name not in GUARDS and not existing[name]:
-                    _publish(target, payload[name], created)
+                    _install_file(root, target, payload[name], created)
             for unit in PERSISTENT_UNITS:
                 state = systemctl("is-enabled", unit, check=False)
                 if state not in {"enabled", "disabled"}:
@@ -887,7 +924,7 @@ def install(package: Path, expected: str, *, root: Path = Path("/"), systemctl=_
             _sync_directory(targets[RECOVERY_TIMER].parent)
             for guard_name in GUARDS:
                 if not existing[guard_name]:
-                    _publish(targets[guard_name], payload[guard_name], created)
+                    _install_file(root, targets[guard_name], payload[guard_name], created)
             systemctl("daemon-reload")
             if not all(_validate_path(root, target, payload[name]) for name, target in targets.items()):
                 raise UpdaterError("ha_recovery_install_readback_failed")
@@ -1024,11 +1061,12 @@ def _enroll_factory(root, payload, files, manifest, slot, trust):
                 _validate_path(root, root / destination, payload[name])
         existing = {path: _validate_path(root, path, data) for path, data in targets.items()}
         _validate_path(root, releases / slot.version / ARCHIVE, payload[ARCHIVE])
-        releases.mkdir(mode=0o755, parents=True, exist_ok=True)
+        releases.parent.parent.mkdir(parents=True, exist_ok=True)
+        _ensure_public_directory(releases.parent)
         _stage_trial_pyz(releases, slot.version, payload[ARCHIVE])
         for path, data in targets.items():
             if not existing[path]:
-                _publish(path, data, [])
+                _install_file(root, path, data, [])
         for name, document in records.items():
             path = state / name
             path.parent.mkdir(mode=0o700, exist_ok=True)

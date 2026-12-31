@@ -37,7 +37,11 @@ def _ensure_root(root: Path) -> Path:
         if parent.is_symlink() or not parent.is_dir():
             raise FailureForensicsError("evidence_parent_invalid")
         root.mkdir(mode=0o700)
-        os.chmod(root, 0o700, follow_symlinks=False)
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fchmod(fd, 0o700)
+        finally:
+            os.close(fd)
         _fsync_directory(parent)
         metadata = root.stat()
         if metadata.st_uid != os.geteuid():
@@ -57,7 +61,7 @@ def _fsync_directory(path: Path) -> None:
 
 def _atomic_private_write(path: Path, document: Any, *, refuse_existing: bool) -> None:
     root = _ensure_root(path.parent)
-    if refuse_existing and (path.exists() or path.is_symlink()):
+    if path.is_symlink() or (refuse_existing and path.exists()):
         raise FailureForensicsError(f"evidence_already_exists:{path.name}")
     payload = canonical_json_bytes(document)
     descriptor, raw_temp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=root)
@@ -78,7 +82,6 @@ def _atomic_private_write(path: Path, document: Any, *, refuse_existing: bool) -
             temp.unlink()
         else:
             os.replace(temp, path)
-        os.chmod(path, 0o600, follow_symlinks=False)
         _fsync_directory(root)
     finally:
         if descriptor >= 0:

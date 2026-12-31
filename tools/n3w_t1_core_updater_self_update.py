@@ -281,12 +281,15 @@ def _verify_bootstrap_enrollment(state_root: Path, host_root: Path) -> None:
 
 def _stage_trial_pyz(releases: Path, version: str, payload: bytes) -> None:
     from n3w_t1_core_updater_common import UpdaterError
-    from n3w_t1_core_updater_ha_recovery_deploy import ARCHIVE, _publish, _sync_directory, _validate_path
+    from n3w_t1_core_updater_ha_recovery_deploy import (
+        ARCHIVE, _chmod_directory, _ensure_public_directory, _publish, _sync_directory, _validate_path,
+    )
 
     destination = releases / version
     try:
+        _ensure_public_directory(releases)
         if os.path.lexists(destination):
-            if not _validate_path(releases, destination / ARCHIVE, payload):
+            if not _validate_path(releases, destination / ARCHIVE, payload, public_root=releases):
                 raise UpdaterV2Error("updater_trial_slot_incomplete")
             # The previous publication may have renamed the slot before syncing its parent.
             _sync_directory(releases)
@@ -294,6 +297,7 @@ def _stage_trial_pyz(releases: Path, version: str, payload: bytes) -> None:
         with tempfile.TemporaryDirectory(prefix=".updater-trial-", dir=releases) as temporary:
             staged = Path(temporary) / version
             staged.mkdir(mode=0o755)
+            _chmod_directory(staged, 0o755)
             _publish(staged / ARCHIVE, payload, [])
             staged.rename(destination)
             _sync_directory(Path(temporary))
@@ -441,19 +445,20 @@ def archive_verified_updater_release(release: VerifiedUpdaterRelease, archive_ro
         if os.path.lexists(destination):
             if (
                 destination.is_symlink() or not destination.is_dir()
+                or stat.S_IMODE(destination.lstat().st_mode) != 0o700
                 or {entry.name for entry in destination.iterdir()} != {RELEASE_MANIFEST, RELEASE_SIGNATURE}
-                or _read_local_file(destination / RELEASE_MANIFEST, RELEASE_LIMIT) != release.manifest
-                or _read_local_file(destination / RELEASE_SIGNATURE, 64) != release.signature
+                or _read_local_file(destination / RELEASE_MANIFEST, RELEASE_LIMIT, protected=True) != release.manifest
+                or _read_local_file(destination / RELEASE_SIGNATURE, 64, protected=True) != release.signature
             ):
                 raise UpdaterV2Error("updater_release_archive_version_conflict")
             os.fsync(directory)
             return destination
         with tempfile.TemporaryDirectory(prefix=".updater-release-", dir=archive_root) as scratch:
             staged = Path(scratch) / release.updater_version
-            staged.mkdir(mode=0o755)
+            staged.mkdir(mode=0o700)
             created: list[Path] = []
-            _publish(staged / RELEASE_MANIFEST, release.manifest, created)
-            _publish(staged / RELEASE_SIGNATURE, release.signature, created)
+            _publish(staged / RELEASE_MANIFEST, release.manifest, created, mode=0o600)
+            _publish(staged / RELEASE_SIGNATURE, release.signature, created, mode=0o600)
             staged.rename(destination)
             _sync_directory(Path(scratch))
             os.fsync(directory)

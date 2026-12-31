@@ -191,3 +191,30 @@ def test_marker_file_sha_is_raw_file_binding(tmp_path):
     import hashlib
 
     assert marker.marker_sha256(path) == hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize("mask", [0o077, 0o022])
+def test_private_marker_create_replace_and_refuse_links(tmp_path, mask):
+    root = tmp_path / "authority"
+    path = root / "run.json"
+    previous = os.umask(mask)
+    try:
+        marker._atomic_create(path, b"start")
+        assert stat.S_IMODE(root.stat().st_mode) == 0o700
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        marker._atomic_replace(path, b"accepted")
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    finally:
+        os.umask(previous)
+    target = path.rename(tmp_path / "object")
+    target.chmod(0o644)
+    path.symlink_to(target)
+    alias = tmp_path / "alias"
+    alias.symlink_to(root)
+    for write in (marker._atomic_create, marker._atomic_replace):
+        for invalid in (path, alias / "other"):
+            with pytest.raises(marker.ProductionMarkerError):
+                write(invalid, b"bad")
+        assert path.is_symlink() and stat.S_IMODE(target.stat().st_mode) == 0o644
+        assert target.read_bytes() == b"accepted" and not (root / "other").exists()
+        assert stat.S_IMODE(root.stat().st_mode) == 0o700
