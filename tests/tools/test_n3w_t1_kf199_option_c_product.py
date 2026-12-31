@@ -13,7 +13,7 @@ Covers:
   forbidden), persistent fault (0 candidate starts, 0 business writes), storage recovery
   with strict lock-internal re-verification & durable 1->0 consume (at most 1 read-only
   trial within original deadline), expiry independent recovery.
-- FIX-03: Strict tx_id, TTL (default 60s, max 300s, reject 301/0/-1/bool), auth expiry
+- FIX-03: Strict tx_id, TTL (default 300s, min remaining 265s, max 300s, reject 301/0/-1/bool and <265s), auth expiry
   clamping, digests, version monotonicity, watermark, consumed_authorizations replay.
 - FIX-04: Strict systemd list-jobs/show/MainPID/(ActiveState, SubState) whitelist validation
   and hard-enforced ZERO systemctl calls inside state_dir_lock.
@@ -83,6 +83,7 @@ def _init_sandbox(tmp_path: Path):
     state_root.mkdir(mode=0o700)
     releases = tmp_path / "releases"
     releases.mkdir(mode=0o755)
+    os.chmod(releases, 0o755)
 
     p10, sha10 = _make_slot(releases, "1.0.0", "print('accepted-1.0.0')\n")
     p11, sha11 = _make_slot(releases, "1.1.0", "print('candidate-1.1.0')\n")
@@ -270,7 +271,7 @@ def test_fix02_a2_dual_persistence_fault_and_storage_recovery_lifecycle(tmp_path
         real_sync(fd)
 
     fn = boot.issue_trial_systemd_guarded if via_guarded else boot.issue_trial
-    opts: dict = {"host_root": sb.host_root, "ttl_seconds": 45, "now_monotonic": 1000}
+    opts: dict = {"host_root": sb.host_root, "ttl_seconds": 270, "now_monotonic": 1000}
     if via_guarded:
         opts.update(query_runner=_review_query("normal"), allow_self_activate_unit=True)
 
@@ -302,10 +303,10 @@ def test_fix02_a2_dual_persistence_fault_and_storage_recovery_lifecycle(tmp_path
         # Failing flow MUST NOT trigger active restart.
         assert active_restarts == []
 
-        # Natural on-disk state preserves remaining_attempts=1 & original deadline=1045 (NO manual rewrite!).
+        # Natural on-disk state preserves remaining_attempts=1 & original deadline=1270 (NO manual rewrite!).
         cur = json.loads((sb.state_root / boot.ACTIVATION_RECORD).read_bytes())
         assert cur["trial"]["remaining_attempts"] == 1
-        assert cur["trial"]["deadline_monotonic"] == 1045
+        assert cur["trial"]["deadline_monotonic"] == 1270
         assert (sb.state_root / boot.TRIAL_AUTHORIZATION_RECORD).is_file()
 
         # 2. While storage remains broken: candidate starts = 0, business writes = 0!
@@ -328,7 +329,7 @@ def test_fix02_a2_dual_persistence_fault_and_storage_recovery_lifecycle(tmp_path
     first = boot.select_updater_with_context(sb.state_root, sb.releases, ipc=True, now=1020)
     assert first["role"] == "candidate"
     assert first["path"] == sb.slots["1.1.0"][0]
-    assert first["deadline_monotonic"] == 1045  # Original deadline preserved, NEVER renewed!
+    assert first["deadline_monotonic"] == 1270  # Original deadline preserved, NEVER renewed!
 
     # During trial: business writes MUST remain 0.
     with V2StateStore(sb.state_root, releases_root=sb.releases).lock():
@@ -348,7 +349,7 @@ def test_fix02_a2_dual_persistence_fault_and_storage_recovery_lifecycle(tmp_path
             return {}
 
         def restart_ipc(self):
-            p, _ = boot.select_updater(sb.state_root, sb.releases, ipc=True, now=1050)
+            p, _ = boot.select_updater(sb.state_root, sb.releases, ipc=True, now=1275)
             restarts.append(p)
 
         def verify_ipc(self, path):
@@ -358,12 +359,12 @@ def test_fix02_a2_dual_persistence_fault_and_storage_recovery_lifecycle(tmp_path
             assert path == identity
 
     # Periodic recovery BEFORE expiry does not preempt live trial.
-    early = boot.resume_recovery(sb.state_root, sb.releases, StubRuntime(), force=False, now=1030, expected_unit=None)
+    early = boot.resume_recovery(sb.state_root, sb.releases, StubRuntime(), force=False, now=1250, expected_unit=None)
     assert early["recovery_required"] is True
     assert restarts == []
 
     # Periodic recovery AFTER expiry restores accepted cleanly and cleans up bound grant file.
-    recovered = boot.resume_recovery(sb.state_root, sb.releases, StubRuntime(), force=False, now=1050, expected_unit=None)
+    recovered = boot.resume_recovery(sb.state_root, sb.releases, StubRuntime(), force=False, now=1275, expected_unit=None)
     assert recovered["phase"] == "ROLLED_BACK"
     assert recovered["logical_state"] == boot.STATE_NORMAL
     assert recovered["recovery_required"] is False
@@ -398,11 +399,12 @@ def test_fix02_a2_dual_persistence_fault_and_storage_recovery_lifecycle(tmp_path
 
 
 # ---------------------------------------------------------------------------
-# FIX-03: Product default TTL (60s), strict bounds, expiry clamping, tx_id
+# FIX-03: Product default TTL (300s), min remaining (265s), strict bounds, expiry clamping, tx_id
 # ---------------------------------------------------------------------------
 
 def test_fix03_ttl_defaults_bounds_expiry_clamping_and_tx_validation(tmp_path):
-    assert boot.DEFAULT_TRIAL_TTL_SECONDS == 60
+    assert boot.DEFAULT_TRIAL_TTL_SECONDS == 300
+    assert boot.MIN_REMAINING_TRIAL_SECONDS == 265
     assert boot.MAX_TRIAL_TTL_SECONDS == 300
     sb = _init_sandbox(tmp_path)
 
@@ -420,6 +422,23 @@ def test_fix03_ttl_defaults_bounds_expiry_clamping_and_tx_validation(tmp_path):
                 host_root=sb.host_root,
             )
 
+    for short_ttl in (25, 45, 264):
+        with pytest.raises(boot.BootstrapError, match="updater_trial_authorization_expired"):
+            boot.issue_trial(
+                sb.state_root,
+                sb.releases,
+                transaction_id=f"tx-short-{short_ttl}",
+                candidate_version="1.1.0",
+                candidate_expected_sha256=sb.slots["1.1.0"][1],
+                manifest_sha256=_sha("m"),
+                authorization_sha256=_sha("a"),
+                ttl_seconds=short_ttl,
+                now_monotonic=500,
+                host_root=sb.host_root,
+            )
+    assert json.loads((sb.state_root / boot.INSTALLED_RECORD).read_bytes())["highest_accepted_version"] == "1.0.0"
+    assert boot.readonly_inspect_state(sb.state_root)["trial"] is None
+
     for bad_tx in ("", "a", "../bad", "tx with spaces", 12345):
         with pytest.raises(boot.BootstrapError, match="updater_tx_id_invalid"):
             boot.issue_trial(
@@ -433,22 +452,24 @@ def test_fix03_ttl_defaults_bounds_expiry_clamping_and_tx_validation(tmp_path):
                 host_root=sb.host_root,
             )
 
-    # Expired authorization rejected.
-    with pytest.raises(boot.BootstrapError, match="updater_trial_authorization_expired"):
-        boot.issue_trial(
-            sb.state_root,
-            sb.releases,
-            transaction_id="tx-exp-0001",
-            candidate_version="1.1.0",
-            candidate_expected_sha256=sb.slots["1.1.0"][1],
-            manifest_sha256=_sha("m"),
-            authorization_sha256=_sha("a"),
-            expires_at_unix=1000,
-            now_wall=1000.0,
-            host_root=sb.host_root,
-        )
+    # Expired or sub-265s authorization rejected without raising watermark.
+    for short_expiry in (1000, 1264):
+        with pytest.raises(boot.BootstrapError, match="updater_trial_authorization_expired"):
+            boot.issue_trial(
+                sb.state_root,
+                sb.releases,
+                transaction_id=f"tx-exp-{short_expiry}",
+                candidate_version="1.1.0",
+                candidate_expected_sha256=sb.slots["1.1.0"][1],
+                manifest_sha256=_sha("m"),
+                authorization_sha256=_sha("a"),
+                expires_at_unix=short_expiry,
+                now_wall=1000.0,
+                host_root=sb.host_root,
+            )
+    assert json.loads((sb.state_root / boot.INSTALLED_RECORD).read_bytes())["highest_accepted_version"] == "1.0.0"
 
-    # Authorization shorter than product default (60s) MUST clamp effective deadline!
+    # Authorization shorter than product default (300s) but >= 265s MUST clamp effective deadline!
     rec = boot.issue_trial(
         sb.state_root,
         sb.releases,
@@ -457,12 +478,29 @@ def test_fix03_ttl_defaults_bounds_expiry_clamping_and_tx_validation(tmp_path):
         candidate_expected_sha256=sb.slots["1.1.0"][1],
         manifest_sha256=_sha("m"),
         authorization_sha256=_sha("a"),
-        expires_at_unix=2025,
+        expires_at_unix=2280,
         now_wall=2000.0,
         now_monotonic=500,
         host_root=sb.host_root,
     )
-    assert rec["trial"]["deadline_monotonic"] == 525  # min(60, 25) = 25s, not 60s or 300s!
+    assert rec["trial"]["deadline_monotonic"] == 780  # min(300, 280) = 280s, clamped from 300s!
+
+    # Exact 265s lower boundary accepted cleanly.
+    sb_min = _init_sandbox(tmp_path / "min265")
+    rec_min = boot.issue_trial(
+        sb_min.state_root,
+        sb_min.releases,
+        transaction_id="tx-min-0265",
+        candidate_version="1.1.0",
+        candidate_expected_sha256=sb_min.slots["1.1.0"][1],
+        manifest_sha256=_sha("m-min"),
+        authorization_sha256=_sha("a-min"),
+        expires_at_unix=2265,
+        now_wall=2000.0,
+        now_monotonic=500,
+        host_root=sb_min.host_root,
+    )
+    assert rec_min["trial"]["deadline_monotonic"] == 765
 
 
 # ---------------------------------------------------------------------------
@@ -541,7 +579,7 @@ def test_fix_c_activator_killed_and_independent_recovery_under_wedged_maintenanc
         candidate_expected_sha256=sb.slots["1.1.0"][1],
         manifest_sha256=_sha("m-kill"),
         authorization_sha256=_sha("a-kill"),
-        ttl_seconds=30,
+        ttl_seconds=270,
         now_monotonic=2000,
         host_root=sb.host_root,
     )
@@ -562,7 +600,7 @@ def test_fix_c_activator_killed_and_independent_recovery_under_wedged_maintenanc
                 return {}
 
             def restart_ipc(self):
-                p, _ = boot.select_updater(sb.state_root, sb.releases, ipc=True, now=2040)
+                p, _ = boot.select_updater(sb.state_root, sb.releases, ipc=True, now=2280)
                 restarts.append(p)
 
             def verify_ipc(self, path):
@@ -571,7 +609,7 @@ def test_fix_c_activator_killed_and_independent_recovery_under_wedged_maintenanc
             def require_same_process(self, path, identity):
                 assert path == identity
 
-        recovered = boot.resume_recovery(sb.state_root, sb.releases, StubRuntime(), force=False, now=2040, expected_unit=None)
+        recovered = boot.resume_recovery(sb.state_root, sb.releases, StubRuntime(), force=False, now=2280, expected_unit=None)
         assert recovered["phase"] == "ROLLED_BACK"
         assert recovered["logical_state"] == boot.STATE_NORMAL
         assert restarts == [sb.slots["1.0.0"][0]]
@@ -655,7 +693,7 @@ def test_ipc_main_loop_sd_notify_watchdog_and_trial_timeout_nonzero_exit(tmp_pat
         candidate_expected_sha256=sb.slots["1.1.0"][1],
         manifest_sha256=_sha("m-n"),
         authorization_sha256=_sha("a-n"),
-        ttl_seconds=60,
+        ttl_seconds=boot.DEFAULT_TRIAL_TTL_SECONDS,
         host_root=sb.host_root,
     )
     boot.select_updater_with_context(sb.state_root, sb.releases, ipc=True)
@@ -768,7 +806,7 @@ def test_fix01_arm_prepared_trial_shares_same_core_for_ttl_and_eio(tmp_path):
             authorization_sha256=_sha("auth-arm-missing"),
             manifest_sha256=manifest_eio,
             expires_at_unix=expiry_eio,
-            ttl_seconds=60,
+            ttl_seconds=boot.DEFAULT_TRIAL_TTL_SECONDS,
         )
     assert json.loads((sb.state_root / boot.INSTALLED_RECORD).read_bytes())["highest_accepted_version"] == "1.0.0"
 
@@ -807,7 +845,7 @@ def test_fix01_arm_prepared_trial_shares_same_core_for_ttl_and_eio(tmp_path):
                 authorization_sha256=auth_eio_sha,
                 manifest_sha256=manifest_eio,
                 expires_at_unix=expiry_eio,
-                ttl_seconds=60,
+                ttl_seconds=boot.DEFAULT_TRIAL_TTL_SECONDS,
             )
 
     assert faults == 1
@@ -1155,11 +1193,13 @@ def test_prod_fix04_expiry_during_watermark_rejected_at_issue(tmp_path):
     """PROD-FIX-04 (Review #4a): Monotonic & wall deadline anchored before watermark; expiry during watermark rejects."""
     sb = _init_sandbox(tmp_path)
     wall = [1000]
+    watermark_called: list[bool] = []
     orig_watermark = boot._raise_watermark
 
     def slow_watermark(*args, **kwargs):
+        watermark_called.append(True)
         result = orig_watermark(*args, **kwargs)
-        wall[0] += 3
+        wall[0] += 271
         return result
 
     with (
@@ -1168,8 +1208,10 @@ def test_prod_fix04_expiry_during_watermark_rejected_at_issue(tmp_path):
         patch.object(boot, "_raise_watermark", slow_watermark),
     ):
         with pytest.raises(boot.BootstrapError, match="updater_trial_authorization_expired"):
-            _issue_review_ticket(sb, expires_at_unix=1002)
+            _issue_review_ticket(sb, expires_at_unix=1270)
 
+    assert watermark_called == [True]
+    assert json.loads((sb.state_root / boot.INSTALLED_RECORD).read_bytes())["highest_accepted_version"] == "1.1.0"
     assert boot.readonly_inspect_state(sb.state_root)["trial"] is None
 
 
@@ -1177,13 +1219,13 @@ def test_prod_fix04_consume_expiry_before_and_after_persist_never_launches_or_re
     """PROD-FIX-04 (Review #4b): Expiry during pre-write checks OR post-persist pre-execve forbids candidate & never restores."""
     # Case A: Expiry during _verified_pyz BEFORE 1->0 write -> revokes & returns accepted.
     sb_a = _init_sandbox(tmp_path / "case_a")
-    _issue_review_ticket(sb_a, now_monotonic=100, ttl_seconds=2)
-    ticks_a = [101]
+    _issue_review_ticket(sb_a, now_monotonic=100, ttl_seconds=265)
+    ticks_a = [364]
     orig_pyz = boot._verified_pyz
 
     def delayed_pyz(*args, **kwargs):
         res = orig_pyz(*args, **kwargs)
-        ticks_a[0] = 103
+        ticks_a[0] = 366
         return res
 
     with (
@@ -1197,14 +1239,14 @@ def test_prod_fix04_consume_expiry_before_and_after_persist_never_launches_or_re
 
     # Case B: Expiry DURING/AFTER durable 1->0 write -> returns accepted, NEVER launches candidate, NEVER restores 1!
     sb_b = _init_sandbox(tmp_path / "case_b")
-    _issue_review_ticket(sb_b, now_monotonic=200, ttl_seconds=2)
-    ticks_b = [201]
+    _issue_review_ticket(sb_b, now_monotonic=200, ttl_seconds=265)
+    ticks_b = [464]
     orig_write = boot._write_record_staged
 
     def delayed_write(root, directory, name, doc):
         orig_write(root, directory, name, doc)
         if name == boot.ACTIVATION_RECORD and doc.get("trial", {}).get("remaining_attempts") == 0:
-            ticks_b[0] = 205
+            ticks_b[0] = 468
 
     with (
         patch.object(boot.time, "monotonic", side_effect=lambda: ticks_b[0]),
@@ -1217,13 +1259,13 @@ def test_prod_fix04_consume_expiry_before_and_after_persist_never_launches_or_re
 
     # Case C: Expiry right between select_updater_with_context returning candidate and os.execve in main()!
     sb_c = _init_sandbox(tmp_path / "case_c")
-    _issue_review_ticket(sb_c, now_monotonic=300, ttl_seconds=2)
-    ticks_c = [301]
+    _issue_review_ticket(sb_c, now_monotonic=300, ttl_seconds=265)
+    ticks_c = [564]
     orig_select = boot.select_updater_with_context
 
     def select_then_expire(*args, **kwargs):
         res = orig_select(*args, **kwargs)
-        ticks_c[0] = 305
+        ticks_c[0] = 568
         return res
 
     with (
@@ -1511,6 +1553,7 @@ def test_r2_03_prepared_authorization_never_auto_rebuilt_and_rejects_auto_genera
     accepted = boot.Slot("0.1.0", offer.installed_record["updater_pyz_sha256"])
     cand_dir = releases / "0.2.0"
     cand_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(cand_dir, 0o755)
     cand_path = cand_dir / "ha-recovery.pyz"
     cand_path.write_bytes(offer.members["ha-recovery.pyz"])
     cand_path.chmod(0o644)
@@ -1610,13 +1653,13 @@ def test_r2_03_programmatic_orphan_cleanup_on_abort_sigkill_and_external_preserv
 def test_r2_04_final_clock_adjacent_to_execve_blocks_expiry_during_env_copy(tmp_path, capsys):
     """R2-04: Clock expiring during os.environ.copy() is caught immediately before os.execve(); attempts stay 0."""
     sb = _init_sandbox(tmp_path)
-    _issue_review_ticket(sb, now_monotonic=100, ttl_seconds=2)
-    tick = [101.99]
+    _issue_review_ticket(sb, now_monotonic=100, ttl_seconds=265)
+    tick = [364.99]
     orig_copy = os.environ.copy
 
     def slow_copy():
         env = orig_copy()
-        tick[0] = 102.01
+        tick[0] = 365.01
         return env
 
     with (
@@ -1645,7 +1688,7 @@ def test_r2_04_candidate_ipc_expired_at_entry_never_emits_ready_or_watchdog(tmp_
         candidate_expected_sha256=sb.slots["1.1.0"][1],
         manifest_sha256=_sha("m-r204-entry"),
         authorization_sha256=_sha("a-r204-entry"),
-        ttl_seconds=60,
+        ttl_seconds=boot.DEFAULT_TRIAL_TTL_SECONDS,
         host_root=sb.host_root,
     )
     boot.select_updater_with_context(sb.state_root, sb.releases, ipc=True)
@@ -1712,7 +1755,7 @@ def test_p1_r2_01_normal_commit_before_deadline_succeeds_without_rehash(tmp_path
         candidate_expected_sha256=sb.slots["1.1.0"][1],
         manifest_sha256=_sha("m-p1r201-normal"),
         authorization_sha256=_sha("a-p1r201-normal"),
-        ttl_seconds=10,
+        ttl_seconds=boot.DEFAULT_TRIAL_TTL_SECONDS,
         host_root=sb.host_root,
     )
     deadline = issued["trial"]["deadline_monotonic"]
@@ -1791,7 +1834,8 @@ def test_p1_r2_01_terminal_fsync_crossing_deadline_blocks_replace_and_rolls_back
         candidate_expected_sha256=sb.slots["1.1.0"][1],
         manifest_sha256=_sha("m-p1r201-stall"),
         authorization_sha256=_sha("a-p1r201-stall"),
-        ttl_seconds=2,
+        ttl_seconds=270,
+        now_monotonic=int(time.monotonic()) - 268,
         host_root=sb.host_root,
     )
     deadline = issued["trial"]["deadline_monotonic"]
@@ -1893,7 +1937,8 @@ def test_p1_r2_01_expired_real_ipc_child_exiting_75_during_terminal_fsync_cannot
         candidate_expected_sha256=sb.slots["1.1.0"][1],
         manifest_sha256=_sha("m-p1r201-child75"),
         authorization_sha256=_sha("a-p1r201-child75"),
-        ttl_seconds=3,
+        ttl_seconds=270,
+        now_monotonic=int(time.monotonic()) - 267,
         host_root=sb.host_root,
     )
     deadline = issued["trial"]["deadline_monotonic"]
@@ -2020,7 +2065,7 @@ def test_p1_r2_01_post_replace_dir_fsync_failure_preserves_existing_persistence_
         candidate_expected_sha256=sb.slots["1.1.0"][1],
         manifest_sha256=_sha("m-p1r201-dirfsync"),
         authorization_sha256=_sha("a-p1r201-dirfsync"),
-        ttl_seconds=10,
+        ttl_seconds=boot.DEFAULT_TRIAL_TTL_SECONDS,
         host_root=sb.host_root,
     )
     orig_fsync = os.fsync

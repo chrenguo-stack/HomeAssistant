@@ -39,8 +39,11 @@ def host(tmp_path):
     releases = tmp_path / "releases"
     previous = releases / "0.1.0" / "ha-recovery.pyz"
     previous.parent.mkdir(parents=True)
+    releases.chmod(0o755)
+    previous.parent.chmod(0o755)
     with ZipFile(previous, "w") as archive:
         archive.writestr("__main__.py", "print('accepted predecessor process')\n")
+    previous.chmod(0o644)
     prev_sha = hashlib.sha256(previous.read_bytes()).hexdigest()
     activation = state / bootstrap.ACTIVATION_RECORD
     auth_sha = "c" * 64
@@ -307,8 +310,10 @@ def ready_switch(host):
     state, releases, previous, activation, record = host
     candidate = releases / "0.2.0" / "ha-recovery.pyz"
     candidate.parent.mkdir()
+    candidate.parent.chmod(0o755)
     with ZipFile(candidate, "w") as archive:
         archive.writestr("__main__.py", "print('trial candidate process')\n")
+    candidate.chmod(0o644)
     grant_path = state / bootstrap.TRIAL_AUTHORIZATION_RECORD
     write_record(grant_path, {
         "schema": bootstrap.TRIAL_AUTHORIZATION_SCHEMA,
