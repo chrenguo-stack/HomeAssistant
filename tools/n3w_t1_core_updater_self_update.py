@@ -788,7 +788,7 @@ def _verify_bootstrap_enrollment(state_root: Path, host_root: Path) -> None:
 
 def _stage_trial_pyz(releases: Path, version: str, payload: bytes) -> None:
     from n3w_t1_core_updater_artifact_contract import (
-        ARCHIVE, RECOVERY_ARCHIVE, _publish, _sync_directory, _validate_directory, _validate_path,
+        ARCHIVE, RECOVERY_ARCHIVE, _chmod_directory, _publish, _sync_directory, _validate_directory, _validate_path,
     )
     from n3w_t1_core_updater_common import UpdaterError
 
@@ -807,7 +807,7 @@ def _stage_trial_pyz(releases: Path, version: str, payload: bytes) -> None:
         with tempfile.TemporaryDirectory(prefix=".updater-trial-", dir=releases) as temporary:
             staged = Path(temporary) / version
             staged.mkdir(mode=0o755)
-            os.chmod(staged, 0o755, follow_symlinks=False)
+            _chmod_directory(staged, 0o755)
             _publish(staged / ARCHIVE, payload, [], public=True)
             staged.rename(destination)
             _sync_directory(Path(temporary))

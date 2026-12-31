@@ -1275,7 +1275,7 @@ def test_install_umask_and_public_drift(package, tmp_path, restrictive_umask):
         assert stat.S_IMODE((root / relative).stat().st_mode) == 0o644
     for external in (root, root / "opt", root / "etc", root / "etc/systemd/system"):
         assert stat.S_IMODE(external.stat().st_mode) == 0o700
-    for mode in (0o700, 0o750, 0o775):
+    for mode in (0o700, 0o711, 0o750, 0o775):
         program.chmod(mode)
         with pytest.raises(UpdaterError, match="^ha_recovery_install_directory_invalid$"):
             deploy.install(staged, digest, root=root, systemctl=service)
@@ -1355,3 +1355,15 @@ def test_trial_stage_and_private_archive_umask(tmp_path, restrictive_umask):
     published = update.archive_verified_updater_release(release, archive)
     assert stat.S_IMODE(archive.stat().st_mode) == stat.S_IMODE(published.stat().st_mode) == 0o700
     assert all(stat.S_IMODE(p.stat().st_mode) == 0o600 for p in published.iterdir())
+
+    def snapshot():
+        return {p.name: (p.stat().st_ino, stat.S_IMODE(p.stat().st_mode), p.read_bytes())
+                for p in published.iterdir()}
+
+    inode = published.stat().st_ino
+    original = snapshot()
+    assert set(original) == {update.RELEASE_MANIFEST, update.RELEASE_SIGNATURE}
+    assert update.archive_verified_updater_release(release, archive) == published
+    assert published.stat().st_ino == inode
+    assert stat.S_IMODE(published.stat().st_mode) == 0o700
+    assert snapshot() == original

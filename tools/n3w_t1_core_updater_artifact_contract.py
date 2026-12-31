@@ -137,12 +137,20 @@ def _distribution_policy(trust_policy: Path, *, private: bool) -> tuple[str, str
 def _validate_directory(path: Path, *, public: bool) -> None:
     entry = path.lstat()
     if (not stat.S_ISDIR(entry.st_mode) or entry.st_uid != os.geteuid() or entry.st_mode & 0o022
-            or (public and entry.st_mode & 0o011 != 0o011)):
+            or (public and entry.st_mode & 0o055 != 0o055)):
         raise UpdaterError("ha_recovery_install_directory_invalid")
 
 
 def _program_dir(root: Path) -> Path:
     return root / Path(DESTINATIONS[ARCHIVE]).parent
+
+
+def _chmod_directory(path: Path, mode: int) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
 
 
 def _ensure_program_dir(root: Path, directory: Path) -> None:
@@ -160,7 +168,7 @@ def _ensure_program_dir(root: Path, directory: Path) -> None:
         except FileExistsError:
             _validate_directory(current, public=True)
         else:
-            os.chmod(current, 0o755, follow_symlinks=False)
+            _chmod_directory(current, 0o755)
 
 
 def _validate_parents(root: Path, target: Path) -> None:
@@ -192,6 +200,7 @@ def _sync_directory(path: Path) -> None:
 
 def _publish(target: Path, content: bytes, created: list[Path], *, install_root: Path | None = None,
              public: bool = False) -> None:
+    """Publish into a prepared private archive unless this is an install or public slot."""
     if install_root is not None:
         if target.is_relative_to(_program_dir(install_root)):
             _ensure_program_dir(install_root, target.parent)
