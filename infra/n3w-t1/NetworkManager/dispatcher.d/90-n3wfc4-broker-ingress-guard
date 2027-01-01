@@ -18,13 +18,55 @@ esac
 
 marker="/run/n3wfc4-guard-stopped-services"
 
+current_boot_id() {
+    if [ -r /proc/sys/kernel/random/boot_id ]; then
+        IFS= read -r _boot_id < /proc/sys/kernel/random/boot_id || _boot_id=""
+        printf '%s' "$_boot_id"
+    fi
+}
+
+marker_has_services_intent() {
+    [ -f "$marker" ] && [ ! -L "$marker" ] || return 1
+    if [ ! -s "$marker" ]; then
+        return 0
+    fi
+    _cur_boot="$(current_boot_id)"
+    _m_boot=""
+    _m_services=""
+    while IFS='=' read -r _k _v || [ -n "$_k" ]; do
+        case "$_k" in
+            boot_id) _m_boot="$_v" ;;
+            services) _m_services="$_v" ;;
+        esac
+    done < "$marker"
+    if [ -n "$_m_boot" ] && [ -n "$_cur_boot" ] && [ "$_m_boot" != "$_cur_boot" ]; then
+        return 1
+    fi
+    [ "$_m_services" = "1" ]
+}
+
+record_guard_stop_intent() {
+    if ! /usr/bin/systemctl --quiet is-active n3wfc4-services-activation.service; then
+        return 0
+    fi
+    if marker_has_services_intent; then
+        return 0
+    fi
+    if [ -L "$marker" ]; then
+        return 0
+    fi
+    _boot_id="$(current_boot_id)"
+    _tmp_marker="${marker}.tmp.$$"
+    if printf 'version=1\nboot_id=%s\nservices=1\nbroker=1\n' "$_boot_id" > "$_tmp_marker" 2>/dev/null; then
+        mv -f "$_tmp_marker" "$marker" 2>/dev/null || rm -f "$_tmp_marker" 2>/dev/null || true
+    fi
+}
+
 if /usr/bin/timeout 20s /usr/bin/systemctl reload-or-restart n3wfc4-broker-ingress-guard.service; then
     if /usr/bin/timeout 20s /usr/bin/systemctl reload-or-restart n3wfc4-registration-ingress-guard.service; then
         if /usr/bin/timeout 30s /usr/bin/systemctl start n3wfc4-broker-activation.service; then
-            if [ -f "$marker" ]; then
-                if /usr/bin/systemctl --quiet is-active n3wfc4-services-activation.service; then
-                    /usr/bin/rm -f "$marker" || true
-                else
+            if marker_has_services_intent; then
+                if ! /usr/bin/systemctl --quiet is-active n3wfc4-services-activation.service; then
                     /usr/bin/timeout 30s /usr/bin/systemctl start --no-block n3wfc4-services-activation.service || true
                 fi
             fi
@@ -33,8 +75,6 @@ if /usr/bin/timeout 20s /usr/bin/systemctl reload-or-restart n3wfc4-broker-ingre
     fi
 fi
 
-if /usr/bin/systemctl --quiet is-active n3wfc4-services-activation.service; then
-    : > "$marker" || true
-fi
+record_guard_stop_intent
 /usr/bin/timeout 30s /usr/bin/systemctl stop n3wfc4-broker-activation.service || true
 exit 1

@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import argparse
 import copy
+import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -16,13 +18,15 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager, suppress
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
 
 from n3w_t1_core_updater_common import (
+    BROKER_UNIT,
     IMAGE_ID,
     PROJECT,
+    REGISTRATION_GUARD_UNIT,
     SERVICES_UNIT,
     UpdaterError,
     canonical,
@@ -62,7 +66,11 @@ from n3w_t1_core_updater_ha_usb_state import (
     TARGET_BINDING, TARGET_WRITES_POSSIBLE, U1, U2, U3, U4, U5, U6, U9, U10, HaUsbStateStore,
     record_usb_capacity_event,
 )
-from n3w_t1_core_updater_host import DEFAULT_SERVICES_READINESS_TIMEOUT_SECONDS, LocalHost
+from n3w_t1_core_updater_host import (
+    BROKER_INGRESS_GUARD_UNIT,
+    DEFAULT_SERVICES_READINESS_TIMEOUT_SECONDS,
+    LocalHost,
+)
 from n3w_t1_core_updater_release_contract import InstallAuthorization, LocalComponentInstall, require_unexpired
 from n3w_t1_core_updater_v2_common import (
     AUTHORIZATION_ID, COMPONENTS, HA_OTA_INSTALLED_VERSION_KEY, SHA256, ComponentTarget, UpdaterV2Error,
@@ -1750,43 +1758,567 @@ def maintenance_submit_approved_release(
 
 
 _GUARD_STOPPED_SERVICES_MARKER = Path("/run/n3wfc4-guard-stopped-services")
+_GUARD_BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
+_GUARD_DEFAULT_MAINT_DIR = Path("/var/lib/n3w-t1-maintenance")
+_GUARD_DEFAULT_MIN_RETRY_INTERVAL_SECONDS = 20.0
+_GUARD_MARKER_MAX_BYTES = 4096
+_GUARD_VALID_TARGETS = frozenset({"services", "broker"})
+_GUARD_BROKER_AUTH_PROBE = (
+    "/usr/local/sbin/n3w-t1-broker-authenticated-readiness",
+    "--metadata-file",
+    "/opt/greenhouse-secrets/mqtt/homeassistant/mqtt-bootstrap.json",
+    "--password-file",
+    "/opt/greenhouse-secrets/mqtt/homeassistant/password",
+    "--timeout-seconds",
+    "5",
+    "--retry-seconds",
+    "1",
+    "--socket-timeout-seconds",
+    "3",
+)
+
+
+@dataclass(frozen=True)
+class _GuardRecoveryMarker:
+    services: bool
+    broker: bool
+    boot_id: str | None = None
+    last_broker_attempt_mono: float | None = None
+    last_services_attempt_mono: float | None = None
+
+
+def _current_boot_id(boot_id_path: Path = _GUARD_BOOT_ID_PATH) -> str | None:
+    try:
+        value = boot_id_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return value or None
+
+
+def _parse_nonnegative_float(raw: Any) -> float:
+    if isinstance(raw, bool):
+        raise TypeError("guard_marker_timestamp_invalid")
+    value = float(raw)
+    if not math.isfinite(value) or value < 0.0:
+        raise ValueError("guard_marker_timestamp_invalid")
+    return value
+
+
+def _parse_guard_marker(marker: Path) -> _GuardRecoveryMarker | None:
+    try:
+        fd = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise ValueError("guard_marker_invalid") from error
+    with os.fdopen(fd, "rb") as stream:
+        metadata = os.fstat(stream.fileno())
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > _GUARD_MARKER_MAX_BYTES:
+            raise ValueError("guard_marker_invalid")
+        raw = stream.read(_GUARD_MARKER_MAX_BYTES + 1)
+    if len(raw) > _GUARD_MARKER_MAX_BYTES:
+        raise ValueError("guard_marker_invalid")
+    try:
+        text = raw.decode("utf-8").strip()
+    except UnicodeDecodeError as error:
+        raise ValueError("guard_marker_invalid") from error
+    if not text:
+        # Legacy empty marker (e.g. touch) represents services + broker recovery intent.
+        return _GuardRecoveryMarker(services=True, broker=True)
+    if text.startswith("{"):
+        try:
+            doc = json.loads(text, object_pairs_hook=reject_duplicate_fields)
+        except ValueError as error:
+            raise ValueError("guard_marker_invalid") from error
+        if not isinstance(doc, dict):
+            raise ValueError("guard_marker_invalid")
+        allowed = {
+            "version", "boot_id", "services", "broker",
+            "last_broker_attempt_mono", "last_services_attempt_mono",
+        }
+        if not set(doc).issubset(allowed):
+            raise ValueError("guard_marker_invalid")
+        services = doc.get("services", False)
+        broker = doc.get("broker", False)
+        if not isinstance(services, bool) or not isinstance(broker, bool):
+            raise ValueError("guard_marker_invalid")
+        boot_id = doc.get("boot_id")
+        if boot_id is not None and not isinstance(boot_id, str):
+            raise ValueError("guard_marker_invalid")
+        try:
+            last_broker = (
+                _parse_nonnegative_float(doc["last_broker_attempt_mono"])
+                if doc.get("last_broker_attempt_mono") is not None
+                else None
+            )
+            last_services = (
+                _parse_nonnegative_float(doc["last_services_attempt_mono"])
+                if doc.get("last_services_attempt_mono") is not None
+                else None
+            )
+        except (TypeError, ValueError) as error:
+            raise ValueError("guard_marker_invalid") from error
+        return _GuardRecoveryMarker(
+            services=services,
+            broker=broker,
+            boot_id=(boot_id.strip() or None) if isinstance(boot_id, str) else None,
+            last_broker_attempt_mono=last_broker,
+            last_services_attempt_mono=last_services,
+        )
+
+    values: dict[str, str] = {}
+    allowed_keys = {
+        "version", "boot_id", "services", "broker",
+        "last_broker_attempt_mono", "last_services_attempt_mono",
+    }
+    for line in text.splitlines():
+        entry = line.strip()
+        if not entry:
+            continue
+        if "=" not in entry:
+            raise ValueError("guard_marker_invalid")
+        key, value = entry.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if key not in allowed_keys or key in values:
+            raise ValueError("guard_marker_invalid")
+        values[key] = value
+    if "services" not in values and "broker" not in values:
+        raise ValueError("guard_marker_invalid")
+    bool_map = {"0": False, "1": True}
+    if "services" in values and values["services"] not in bool_map:
+        raise ValueError("guard_marker_invalid")
+    if "broker" in values and values["broker"] not in bool_map:
+        raise ValueError("guard_marker_invalid")
+    services = bool_map.get(values.get("services", "0"), False)
+    broker = bool_map.get(values.get("broker", "0"), False)
+    boot_id = values.get("boot_id") or None
+    try:
+        last_broker = (
+            _parse_nonnegative_float(values["last_broker_attempt_mono"])
+            if values.get("last_broker_attempt_mono")
+            else None
+        )
+        last_services = (
+            _parse_nonnegative_float(values["last_services_attempt_mono"])
+            if values.get("last_services_attempt_mono")
+            else None
+        )
+    except (TypeError, ValueError) as error:
+        raise ValueError("guard_marker_invalid") from error
+    return _GuardRecoveryMarker(
+        services=services,
+        broker=broker,
+        boot_id=boot_id,
+        last_broker_attempt_mono=last_broker,
+        last_services_attempt_mono=last_services,
+    )
+
+
+def _write_guard_marker(marker: Path, state: _GuardRecoveryMarker) -> None:
+    if marker.is_symlink():
+        raise ValueError("guard_marker_symlink")
+    lines = [
+        "version=1",
+        f"boot_id={state.boot_id or ''}",
+        f"services={1 if state.services else 0}",
+        f"broker={1 if state.broker else 0}",
+    ]
+    if state.last_broker_attempt_mono is not None:
+        lines.append(f"last_broker_attempt_mono={state.last_broker_attempt_mono:.6f}")
+    if state.last_services_attempt_mono is not None:
+        lines.append(f"last_services_attempt_mono={state.last_services_attempt_mono:.6f}")
+    payload = ("\n".join(lines) + "\n").encode("utf-8")
+    fd, raw_path = tempfile.mkstemp(prefix=f".{marker.name}.", dir=marker.parent)
+    temp = Path(raw_path)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, marker)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _discard_stale_boot_guard_marker(
+    marker: Path | None = None,
+    *,
+    boot_id: str | None = None,
+) -> bool:
+    """Discard a leftover guard marker from a previous boot without starting anything."""
+    target_marker = _GUARD_STOPPED_SERVICES_MARKER if marker is None else marker
+    if not os.path.lexists(target_marker) or target_marker.is_symlink():
+        return False
+    try:
+        state = _parse_guard_marker(target_marker)
+    except ValueError:
+        return False
+    if state is None:
+        return False
+    current = _current_boot_id() if boot_id is None else boot_id
+    if state.boot_id and current and state.boot_id != current:
+        target_marker.unlink(missing_ok=True)
+        return True
+    return False
+
+
+def cancel_guard_recovery_intent(
+    marker: Path | None = None,
+    *,
+    targets: Sequence[str] = ("services", "broker"),
+    stop_units: bool = False,
+    systemctl: Callable[..., subprocess.CompletedProcess[bytes]] = subprocess.run,
+) -> dict[str, Any]:
+    """Cancel guard-recovery intent for manual operator stops so recovery never overrides them."""
+    target_marker = _GUARD_STOPPED_SERVICES_MARKER if marker is None else marker
+    target_set = set(targets)
+    if not target_set or not target_set.issubset(_GUARD_VALID_TARGETS):
+        raise ValueError("guard_recovery_cancel_targets_invalid")
+    if target_marker.is_symlink():
+        raise ValueError("guard_marker_symlink")
+    status = "NO_MARKER"
+    remaining: list[str] = []
+    if os.path.lexists(target_marker):
+        try:
+            state = _parse_guard_marker(target_marker)
+        except ValueError:
+            target_marker.unlink(missing_ok=True)
+            status = "CANCELED_ALL"
+            state = None
+        if state is not None:
+            new_services = state.services and ("services" not in target_set)
+            new_broker = state.broker and ("broker" not in target_set)
+            remaining = [
+                name
+                for name, enabled in (("broker", new_broker), ("services", new_services))
+                if enabled
+            ]
+            if not remaining:
+                target_marker.unlink(missing_ok=True)
+                status = "CANCELED_ALL"
+            else:
+                _write_guard_marker(
+                    target_marker,
+                    _GuardRecoveryMarker(
+                        services=new_services,
+                        broker=new_broker,
+                        boot_id=state.boot_id,
+                        last_broker_attempt_mono=state.last_broker_attempt_mono,
+                        last_services_attempt_mono=state.last_services_attempt_mono,
+                    ),
+                )
+                status = "CANCELED_PARTIAL"
+    if stop_units:
+        if "services" in target_set:
+            systemctl(
+                ("/usr/bin/systemctl", "stop", SERVICES_UNIT),
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+            )
+        if "broker" in target_set:
+            systemctl(
+                ("/usr/bin/systemctl", "stop", BROKER_UNIT),
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+            )
+    return {
+        "status": status,
+        "canceled": sorted(target_set),
+        "remaining_intents": remaining,
+        "marker_present": target_marker.exists(),
+    }
+
+
+def _guard_recovery_maintenance_active(
+    *,
+    state_root: Path | None = None,
+    maint_dir: Path | None = _GUARD_DEFAULT_MAINT_DIR,
+) -> bool:
+    """Return True when maintenance or any core component OTA transaction is active."""
+    if maint_dir is not None and os.path.lexists(maint_dir):
+        if maint_dir.is_symlink() or not maint_dir.is_dir():
+            return True
+        lock_path = maint_dir / ".maintenance.lock"
+        if os.path.lexists(lock_path):
+            try:
+                fd = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except OSError:
+                return True
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    return True
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return True
+                with suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+        tx_dir = maint_dir / "transactions"
+        if os.path.lexists(tx_dir):
+            if tx_dir.is_symlink() or not tx_dir.is_dir():
+                return True
+            from n3w_t1_maintenance_transaction import (
+                ACTIVE_STATES,
+                MaintenanceTransactionError,
+                TransactionStore,
+            )
+
+            for path in sorted(tx_dir.glob("*.json")):
+                try:
+                    tx = TransactionStore(path).load()
+                except (OSError, MaintenanceTransactionError):
+                    return True
+                if path.stem != tx["transaction_id"] or tx["state"] in ACTIVE_STATES | {"BLOCKED"}:
+                    return True
+
+    root = Path("/var/lib/n3w-t1-core-updater") if state_root is None else state_root
+    if os.path.lexists(root):
+        if root.is_symlink() or not root.is_dir():
+            return True
+        try:
+            dir_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError:
+            return True
+        try:
+            try:
+                fcntl.flock(dir_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            with suppress(OSError):
+                fcntl.flock(dir_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(dir_fd)
+        from n3w_t1_core_updater_v2_state import V2StateStore
+
+        try:
+            V2StateStore(root).require_idle()
+        except (OSError, UpdaterV2Error):
+            return True
+    return False
+
+
+def _default_broker_auth_ready() -> bool:
+    try:
+        result = subprocess.run(
+            _GUARD_BROKER_AUTH_PROBE,
+            check=False,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
+
+
+def _default_services_health_ready() -> bool:
+    try:
+        host = LocalHost(
+            allow_boot_starting=True,
+            allow_pre_reboot_deferred_units=True,
+        )
+        snapshot = host.observe_v2()
+        return LocalHost._converged_health_v2(snapshot)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return False
 
 
 def _resume_guard_stopped_services(
-    marker: Path = _GUARD_STOPPED_SERVICES_MARKER,
+    marker: Path | None = None,
     *,
     systemctl: Callable[..., subprocess.CompletedProcess[bytes]] = subprocess.run,
+    maintenance_active: Callable[[], bool] | None = None,
+    broker_auth_ready: Callable[[], bool] | None = None,
+    services_health_ready: Callable[[], bool] | None = None,
+    broker_start_allowed: Callable[[], bool] | None = None,
+    application_start_allowed: Callable[[], bool] | None = None,
+    state_root: Path | None = None,
+    maint_dir: Path | None = _GUARD_DEFAULT_MAINT_DIR,
+    boot_id: str | None = None,
+    clock: Callable[[], float] = time.monotonic,
+    min_retry_interval_seconds: float = _GUARD_DEFAULT_MIN_RETRY_INTERVAL_SECONDS,
 ) -> str:
-    """Resume application services stopped by the network guard once Broker is active."""
-    if not marker.exists():
+    """Resume guard-stopped services only after guards, auth, and Manager/HA health pass."""
+    target_marker = _GUARD_STOPPED_SERVICES_MARKER if marker is None else marker
+    if not os.path.lexists(target_marker):
         return "NO_MARKER"
-    services = systemctl(
-        ("/usr/bin/systemctl", "--quiet", "is-active", SERVICES_UNIT),
-        check=False,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        timeout=15,
+    try:
+        state = _parse_guard_marker(target_marker)
+    except ValueError:
+        return "INVALID_MARKER"
+    if state is None:
+        return "NO_MARKER"
+    current_boot = _current_boot_id() if boot_id is None else boot_id
+    if state.boot_id and current_boot and state.boot_id != current_boot:
+        target_marker.unlink(missing_ok=True)
+        return "STALE_BOOT_CLEARED"
+    if not state.services and not state.broker:
+        target_marker.unlink(missing_ok=True)
+        return "NO_INTENT"
+
+    maint_check = (
+        maintenance_active
+        if maintenance_active is not None
+        else (lambda: _guard_recovery_maintenance_active(state_root=state_root, maint_dir=maint_dir))
     )
-    if services.returncode == 0:
-        marker.unlink(missing_ok=True)
-        return "CLEARED_ACTIVE"
-    broker = systemctl(
-        ("/usr/bin/systemctl", "--quiet", "is-active", "n3wfc4-broker-activation.service"),
-        check=False,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        timeout=15,
-    )
-    if broker.returncode == 0:
+    if maint_check():
+        return "PAUSED_MAINTENANCE"
+
+    def _is_active(unit: str) -> bool:
+        result = systemctl(
+            ("/usr/bin/systemctl", "--quiet", "is-active", unit),
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+        )
+        return result.returncode == 0
+
+    def _guards_active() -> bool:
+        return _is_active(BROKER_INGRESS_GUARD_UNIT) and _is_active(REGISTRATION_GUARD_UNIT)
+
+    def _fail_safe_stop_broker() -> None:
         systemctl(
+            ("/usr/bin/systemctl", "stop", BROKER_UNIT),
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+        )
+
+    broker_active = _is_active(BROKER_UNIT)
+    if not _guards_active():
+        if broker_active or _is_active(SERVICES_UNIT):
+            _fail_safe_stop_broker()
+            return "GUARD_FAILED_STOPPED"
+        return "WAITING_BROKER"
+
+    if not broker_active:
+        if not state.broker:
+            return "WAITING_BROKER"
+        if broker_start_allowed is not None and not broker_start_allowed():
+            return "PAUSED_MAINTENANCE"
+        now = float(clock())
+        if (
+            state.last_broker_attempt_mono is not None
+            and 0.0 <= (now - state.last_broker_attempt_mono) < min_retry_interval_seconds
+        ):
+            return "RATE_LIMITED"
+        started = systemctl(
+            ("/usr/bin/systemctl", "start", BROKER_UNIT),
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+        )
+        state = _GuardRecoveryMarker(
+            services=state.services,
+            broker=state.broker,
+            boot_id=state.boot_id or current_boot,
+            last_broker_attempt_mono=now,
+            last_services_attempt_mono=state.last_services_attempt_mono,
+        )
+        _write_guard_marker(target_marker, state)
+        if started.returncode != 0:
+            return "WAITING_BROKER"
+        if not _guards_active():
+            _fail_safe_stop_broker()
+            return "GUARD_FAILED_STOPPED"
+        if not _is_active(BROKER_UNIT):
+            return "WAITING_BROKER"
+
+    services_active = _is_active(SERVICES_UNIT)
+
+    # Active-connection auth probe uses HA's MQTT client_id, so only run the default
+    # probe while application services are stopped; when services are active,
+    # LocalHost.observe_v2() verifies both Manager and HA authenticated sessions
+    # without disconnecting live Home Assistant.
+    if broker_auth_ready is not None or not services_active:
+        auth_check = broker_auth_ready if broker_auth_ready is not None else _default_broker_auth_ready
+        try:
+            auth_ok = bool(auth_check())
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            auth_ok = False
+        if not auth_ok:
+            if not _guards_active():
+                _fail_safe_stop_broker()
+                return "GUARD_FAILED_STOPPED"
+            return "WAITING_BROKER_AUTH"
+
+    if not state.services:
+        if services_active and broker_auth_ready is None:
+            health_check = (
+                services_health_ready
+                if services_health_ready is not None
+                else _default_services_health_ready
+            )
+            try:
+                if not bool(health_check()):
+                    return "WAITING_BROKER_AUTH"
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                return "WAITING_BROKER_AUTH"
+        if not _guards_active():
+            _fail_safe_stop_broker()
+            return "GUARD_FAILED_STOPPED"
+        target_marker.unlink(missing_ok=True)
+        return "CLEARED_READY"
+
+    if not services_active:
+        if application_start_allowed is not None and not application_start_allowed():
+            return "PAUSED_MAINTENANCE"
+        now = float(clock())
+        if (
+            state.last_services_attempt_mono is not None
+            and 0.0 <= (now - state.last_services_attempt_mono) < min_retry_interval_seconds
+        ):
+            return "RATE_LIMITED"
+        started = systemctl(
             ("/usr/bin/systemctl", "start", "--no-block", SERVICES_UNIT),
             check=False,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=30,
         )
+        state = _GuardRecoveryMarker(
+            services=state.services,
+            broker=state.broker,
+            boot_id=state.boot_id or current_boot,
+            last_broker_attempt_mono=state.last_broker_attempt_mono,
+            last_services_attempt_mono=now,
+        )
+        _write_guard_marker(target_marker, state)
+        if started.returncode != 0:
+            return "START_FAILED"
+        if not _guards_active():
+            _fail_safe_stop_broker()
+            return "GUARD_FAILED_STOPPED"
         return "START_REQUESTED"
-    return "WAITING_BROKER"
+
+    health_check = (
+        services_health_ready
+        if services_health_ready is not None
+        else _default_services_health_ready
+    )
+    try:
+        health_ok = bool(health_check())
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        health_ok = False
+    if not _guards_active():
+        _fail_safe_stop_broker()
+        return "GUARD_FAILED_STOPPED"
+    if not health_ok:
+        return "WAITING_SERVICES_READY"
+    target_marker.unlink(missing_ok=True)
+    return "CLEARED_READY"
 
 
 def main(
@@ -1881,11 +2413,13 @@ def main(
             ).advance_or_recover(pending_only=pending_only)
             if broker_result.get("status") != "NO_PENDING_RECOVERY":
                 status = f"BROKER_{broker_result.get('status')}"
+        if not pending_only:
+            _discard_stale_boot_guard_marker()
         if pending_only and status == "NO_PENDING_RECOVERY":
             from n3w_t1_core_updater_product_intent import ProductIntents
             status = ProductIntents(manager_store).dispatch(LocalHost())
             if status == "NO_PENDING_RECOVERY":
-                _resume_guard_stopped_services()
+                _resume_guard_stopped_services(state_root=store.root)
     except HaRecoveryMediaRequired:
         print(json.dumps({"status": "RECOVERY_MEDIA_REQUIRED"}))
         return 0
@@ -1942,11 +2476,20 @@ def cli(argv: Sequence[str] | None = None) -> int:
     action.add_argument("--issue-install-authority", type=Path, metavar="PRIVATE_REQUEST")
     action.add_argument("--retire-precutover-failure", action="store_true")
     action.add_argument(
+        "--cancel-guard-recovery",
+        choices=("all", "services", "broker"),
+        nargs="?",
+        const="all",
+        default=None,
+        metavar="TARGET",
+    )
+    action.add_argument(
         "--maintenance-submit-approved-release",
         choices=("PREPARE", "INSTALL"),
         metavar="ACTION",
     )
     parser.add_argument("--release-identity")
+    parser.add_argument("--stop-units", action="store_true")
     args = parser.parse_args(argv)
     if args.manager_recovery_capability:
         from n3w_t1_core_updater_manager_data import report_recovery_capability
@@ -1961,6 +2504,29 @@ def cli(argv: Sequence[str] | None = None) -> int:
         from n3w_t1_core_updater_manager_data import report_target_capability
 
         return report_target_capability()
+    if args.cancel_guard_recovery is not None:
+        if os.geteuid() != 0:
+            parser.error("guard recovery cancellation requires root")
+        targets = (
+            ("services", "broker")
+            if args.cancel_guard_recovery == "all"
+            else (args.cancel_guard_recovery,)
+        )
+        try:
+            result = cancel_guard_recovery_intent(
+                targets=targets,
+                stop_units=args.stop_units,
+            )
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            print(json.dumps({
+                "status": "GUARD_RECOVERY_CANCEL_FAILED",
+                "reason": type(error).__name__,
+            }, sort_keys=True))
+            return 1
+        print(json.dumps(result, sort_keys=True))
+        return 0
+    if args.stop_units:
+        parser.error("--stop-units requires --cancel-guard-recovery")
     if args.retire_precutover_failure:
         if os.geteuid() != 0:
             parser.error("pre-cutover failure retirement requires root")
