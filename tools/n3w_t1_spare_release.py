@@ -28,6 +28,7 @@ from n3w_t1_core_updater_v2_common import (
     safe_error_code,
     sha256_bytes,
 )
+from n3w_t1_portable_image_identity import factory_identity_from_oci
 
 REPO = Path(__file__).resolve().parents[1]
 ORIGIN = "https://spare-test.invalid/releases"
@@ -68,8 +69,11 @@ def _write(path: Path, data: bytes) -> None:
         stream.write(data)
 
 
-def _factory(root: Path, head: str, manager: str, policy: dict) -> None:
-    digest = deploy.build_factory(REPO, head, root / "ota-factory", manager)
+def _factory(root: Path, head: str, manager: str, policy: dict, archive: Path | None) -> None:
+    digest = deploy.build_factory(
+        REPO, head, root / "ota-factory", manager,
+        factory_identity_from_oci(archive, manager) if archive else deploy.factory_manager_identity(manager),
+    )
     _write(root / "factory-public-policy.json", canonical(policy))
     bound = dict(
         policy, schema=deploy.FACTORY_SCHEMA, source_head=head, manifest_sha256=digest
@@ -171,6 +175,7 @@ def build(
                     signer.public_key(),
                     business,
                 ),
+                getattr(args, "manager_image_archive", None),
             )
 
         state = work / "verification"
@@ -275,6 +280,7 @@ def main(argv=None) -> int:
             cmd.add_argument("--factory", type=Path, required=True)
         else:
             cmd.add_argument("--manager-image-id", required=True)
+            cmd.add_argument("--manager-image-archive", type=Path, help="offline greenhouse-manager-arm64.tar (OCI)")
         if action != "factory":
             cmd.add_argument("--target-version", required=True)
             cmd.add_argument("--artifact-id", type=int, required=True)

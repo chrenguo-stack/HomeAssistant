@@ -41,7 +41,10 @@ from n3w_t1_core_updater_v2_common import (
     SHA256, UpdaterV2Error, canonical, converge_homeassistant_ota_version_env,
 )
 from n3w_t1_core_updater_v2_state import STATE_ROOT_V2, V2StateStore
-from n3w_t1_portable_image_identity import parse_verified_load_archive
+from n3w_t1_portable_image_identity import (
+    DIGEST, PortableImageIdentityError, factory_identity, observe_docker_image, parse_verified_load_archive,
+    valid_factory_identity, verify_runtime_document,
+)
 
 
 SCHEMA = "gh.n3w-t1-ha-recovery-install/1"
@@ -961,12 +964,27 @@ FACTORY_SCHEMA = "gh.n3w-t1-factory-ota/1"
 FACTORY_ARCHIVES = {"recovery": "recovery.pyz", "launcher": "launcher.pyz"}
 
 
-def build_factory(repo: Path, source_head: str, destination: Path, manager_image_id: str) -> str:
+def factory_manager_identity(image_id: str) -> dict[str, str]:
+    if not DIGEST.fullmatch(image_id):
+        raise UpdaterError("factory_manager_image_invalid")
+    observation = observe_docker_image(image_id)
+    doc = observation.document
+    if observation.status != "AVAILABLE" or not doc or doc.get("Id") != image_id:
+        raise UpdaterError("factory_manager_image_invalid")
+    return factory_identity(doc)
+
+
+def build_factory(repo: Path, source_head: str, destination: Path, manager_image_id: str,
+                  manager_image_identity: dict[str, str] | None = None) -> str:
     if not re.fullmatch(r"sha256:[a-f0-9]{64}", manager_image_id):
         raise UpdaterError("factory_manager_image_invalid")
     destination.mkdir(mode=0o755)
     binding = {"schema": FACTORY_SCHEMA, "source_head": source_head, "platform": "linux/arm64",
                "manager_image_id": manager_image_id}
+    if manager_image_identity is not None:
+        if not valid_factory_identity(manager_image_identity):
+            raise UpdaterError("factory_manager_image_invalid")
+        binding["manager_image_identity"] = manager_image_identity
     for role, builder in (("recovery", build), ("launcher", build_updater_bootstrap)):
         folder = destination / role
         binding[role] = builder(repo, source_head, folder)
@@ -994,7 +1012,9 @@ def _factory_inputs(package: Path, authority: Path, work: Path, machine: str):
             or set(policy) != {"schema", "source_head", "manifest_sha256", "updater_version",
                                "updater_trust", "business_trust"}
             or not isinstance(binding, dict)
-            or set(binding) != {"schema", "source_head", "platform", "manager_image_id", "recovery", "launcher"}
+            or set(binding) - {"manager_image_identity"} != {
+                "schema", "source_head", "platform", "manager_image_id", "recovery", "launcher"}
+            or ("manager_image_identity" in binding and not valid_factory_identity(binding["manager_image_identity"]))
             or machine not in ("aarch64", "arm64") or binding["platform"] != "linux/arm64"
             or binding["schema"] != FACTORY_SCHEMA or policy["schema"] != FACTORY_SCHEMA
             or policy["manifest_sha256"] != sha256_bytes(raw)
@@ -1439,6 +1459,25 @@ def _factory_ready(systemctl):
         raise BootstrapError("factory_ipc_start_failed") from error
 
 
+def _factory_role_image(runtime, binding, local_id):
+    if isinstance(local_id, str) and DIGEST.fullmatch(local_id):
+        if local_id == binding["manager_image_id"]:
+            return local_id
+        identity = binding.get("manager_image_identity")
+        if identity is not None:
+            try:
+                doc = runtime.image_document(local_id)
+                if isinstance(doc, dict) and doc.get("Id") == local_id:
+                    verdict = verify_runtime_document(
+                        identity, doc, factory_config_digest=binding["manager_image_id"],
+                    )
+                    if verdict.status == "VERIFIED":
+                        return local_id
+            except (PortableImageIdentityError, UpdaterError, OSError, subprocess.SubprocessError) as error:
+                raise UpdaterError("factory_manager_binding_invalid") from error
+    raise UpdaterError("factory_manager_binding_invalid")
+
+
 def install_factory(package, authority, *, root=Path("/"), systemctl=_systemctl, runtime=None,
                     machine=None, render=_render_candidate_compose, sync_roles=_sync_factory_roles,
                     plan_roles=None, rollback_roles=None):
@@ -1460,9 +1499,9 @@ def install_factory(package, authority, *, root=Path("/"), systemctl=_systemctl,
         registered = os.path.lexists(root / boot.STATE_ROOT.relative_to("/") / boot.ACTIVATION_RECORD)
         manager = runtime._runtime("manager")
         if (not re.fullmatch(r"[A-Za-z0-9_-]{3,64}", system_id)
-                or (enabled and not registered)
-                or (not enabled and manager["image_id"] != binding["manager_image_id"])):
+                or (enabled and not registered)):
             raise UpdaterError("factory_manager_binding_invalid")
+        role_image = _factory_role_image(runtime, binding, manager.get("image_id"))
 
         use_default_roles = sync_roles is _sync_factory_roles
         plan_fn = _plan_factory_roles if (plan_roles is None and use_default_roles) else plan_roles
@@ -1476,7 +1515,7 @@ def install_factory(package, authority, *, root=Path("/"), systemctl=_systemctl,
             _write_factory_role_diff(state, system_id=system_id, phase="rolling_back", role_diff=role_diff)
             try:
                 result = rollback_fn(
-                    binding["manager_image_id"],
+                    role_image,
                     system_id,
                     role_diff,
                     allow_partial_applied=allow_partial_applied,
@@ -1535,15 +1574,15 @@ def install_factory(package, authority, *, root=Path("/"), systemctl=_systemctl,
         def _sync_roles_with_backup() -> dict | None:
             if plan_fn is not None:
                 planned = _validate_ota_role_diff(
-                    plan_fn(binding["manager_image_id"], system_id),
+                    plan_fn(role_image, system_id),
                     system_id=system_id,
                 )
                 _write_factory_role_diff(state, system_id=system_id, phase="syncing", role_diff=planned)
                 try:
                     if sync_roles is _sync_factory_roles:
-                        returned = sync_roles(binding["manager_image_id"], system_id, expected_diff=planned)
+                        returned = sync_roles(role_image, system_id, expected_diff=planned)
                     else:
-                        returned = sync_roles(binding["manager_image_id"], system_id)
+                        returned = sync_roles(role_image, system_id)
                 except Exception as sync_error:
                     if rollback_fn is not None:
                         _invoke_role_rollback(planned, allow_partial_applied=True, primary_error=sync_error)
@@ -1556,7 +1595,7 @@ def install_factory(package, authority, *, root=Path("/"), systemctl=_systemctl,
                         raise UpdaterError("factory_role_external_drift")
                 _write_factory_role_diff(state, system_id=system_id, phase="applied", role_diff=planned)
                 return planned
-            returned = sync_roles(binding["manager_image_id"], system_id)
+            returned = sync_roles(role_image, system_id)
             if returned is not None:
                 validated = _validate_ota_role_diff(returned, system_id=system_id)
                 _write_factory_role_diff(state, system_id=system_id, phase="applied", role_diff=validated)
@@ -1567,7 +1606,7 @@ def install_factory(package, authority, *, root=Path("/"), systemctl=_systemctl,
             if plan_fn is None:
                 raise UpdaterError("factory_role_external_drift")
             live_plan = _validate_ota_role_diff(
-                plan_fn(binding["manager_image_id"], system_id),
+                plan_fn(role_image, system_id),
                 system_id=system_id,
             )
             drifted_roles: dict[str, dict] = {}
@@ -1921,13 +1960,14 @@ def main() -> int:
     parser.add_argument("--destination", required=True, type=Path)
     parser.add_argument("--updater-bootstrap", action="store_true", help="build the separate bootstrap artifact")
     parser.add_argument("--factory-manager-image-id")
+    parser.add_argument("--factory-manager-portable", action="store_true")
     parser.add_argument(
         "--require-activatable", "--formal-delivery", dest="require_activatable", action="store_true",
         help="fail closed when N3W_T1_FACTORY_PUBLIC_POLICY is absent instead of emitting REVIEW_ONLY",
     )
     args = parser.parse_args()
-    if args.require_activatable and not args.factory_manager_image_id:
-        parser.error("--require-activatable requires --factory-manager-image-id")
+    if (args.require_activatable or args.factory_manager_portable) and not args.factory_manager_image_id:
+        parser.error("factory options require --factory-manager-image-id")
     if args.factory_manager_image_id:
         if args.updater_bootstrap:
             parser.error("factory already includes the bootstrap")
@@ -1939,7 +1979,9 @@ def main() -> int:
         else:
             policy = _parse_factory_public_policy(public)
         digest = build_factory(Path(__file__).resolve().parents[1], args.source_head, args.destination,
-                               args.factory_manager_image_id)
+                               args.factory_manager_image_id,
+                               factory_manager_identity(args.factory_manager_image_id)
+                               if args.factory_manager_portable else None)
         print(digest)
         if policy is not None:
             policy.update(schema=FACTORY_SCHEMA, source_head=args.source_head, manifest_sha256=digest)

@@ -33,6 +33,7 @@ from n3w_t1_failure_forensics import (
     reflash_disposition,
 )
 from n3w_t1_fresh_armbian_qualification import collect as collect_qualification
+from n3w_t1_portable_image_identity import FACTORY_HASHES, valid_factory_identity
 from n3w_t1_post_reboot_acceptance import (
     MAX_SAMPLE_GAP_SECONDS,
     SAMPLE_INTERVAL_SECONDS,
@@ -426,7 +427,9 @@ def _check_factory_payload(payload: Path, head: str) -> None:
         binding = _parse_factory_json(binding_raw, "factory_authority_invalid")
         if (
             set(policy) != {"schema", "source_head", "manifest_sha256", "updater_version", "updater_trust", "business_trust"}
-            or set(binding) != {"schema", "source_head", "platform", "manager_image_id", "recovery", "launcher"}
+            or set(binding) - {"manager_image_identity"} != {
+                "schema", "source_head", "platform", "manager_image_id", "recovery", "launcher"}
+            or ("manager_image_identity" in binding and not valid_factory_identity(binding["manager_image_identity"]))
             or policy["schema"] != _FACTORY_SCHEMA
             or binding["schema"] != _FACTORY_SCHEMA
             or policy["source_head"] != head
@@ -469,6 +472,9 @@ def _check_factory_payload(payload: Path, head: str) -> None:
         ):
             raise ProductionExecutorError("factory_authority_invalid")
 
+        identity = binding.get("manager_image_identity")
+        if identity is not None and payload_manifest_raw is None:
+            raise ProductionExecutorError("factory_authority_invalid")
         if payload_manifest_raw is not None:
             outer_manifest = _parse_factory_json(payload_manifest_raw, "factory_authority_invalid")
             mgr = (outer_manifest.get("images") or {}).get("manager") if isinstance(outer_manifest.get("images"), dict) else None
@@ -477,6 +483,8 @@ def _check_factory_payload(payload: Path, head: str) -> None:
                 or not isinstance(mgr, dict)
                 or mgr.get("platform") != "linux/arm64"
                 or mgr.get("image_id") != binding["manager_image_id"]
+                or (identity is None and any(key in mgr for key in FACTORY_HASHES))
+                or (identity is not None and any(mgr.get(k) != v for k, v in identity.items()))
             ):
                 raise ProductionExecutorError("factory_authority_invalid")
 

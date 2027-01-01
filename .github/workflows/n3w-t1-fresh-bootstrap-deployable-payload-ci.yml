@@ -162,7 +162,7 @@ jobs:
           cp tools/n3w_t1_device_provisioning_host.py "$PAYLOAD/runtime-source/opt/HomeAssistant/tools/"
           cp host/greenhouse-manager/src/greenhouse_manager/bootstrap/device_firstboot.py "$PAYLOAD/runtime-source/opt/HomeAssistant/tools/n3w_t1_device_firstboot.py"
           python tools/n3w_t1_core_updater_ha_recovery_deploy.py \
-            --source-head "$SOURCE_HEAD" --factory-manager-image-id "$MANAGER_IMAGE_ID" \
+            --source-head "$SOURCE_HEAD" --factory-manager-image-id "$MANAGER_IMAGE_ID" --factory-manager-portable \
             --destination "$PAYLOAD/runtime-source/opt/HomeAssistant/ota-factory"
           cp infra/n3w-t1/production/docker-compose.fresh.yml "$PAYLOAD/runtime-source/opt/HomeAssistant/infra/n3w-t1/production/"
           cp infra/n3w-t1/production/homeassistant-configuration.yaml "$PAYLOAD/runtime-source/opt/HomeAssistant/infra/n3w-t1/production/"

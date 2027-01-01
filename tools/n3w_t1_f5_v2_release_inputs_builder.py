@@ -81,6 +81,7 @@ MAC_TOOL_FILES = (
     "tools/n3w_t1_fresh_host_baseline.py",
     "tools/n3w_t1_fresh_product_bootstrap.py",
     "tools/n3w_t1_fresh_product_staging_host.py",
+    "tools/n3w_t1_portable_image_identity.py",
     "tools/n3w_t1_post_reboot_acceptance.py",
     "tools/n3w_t1_production_marker.py",
     "tools/n3w_t1_production_v2.py",

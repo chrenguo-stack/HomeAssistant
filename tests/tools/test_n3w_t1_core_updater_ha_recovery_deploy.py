@@ -809,8 +809,16 @@ def test_recovery_install_can_retry_after_reload_failure(package, tmp_path):
     assert deploy.install(staged, digest, root=root, systemctl=manager)["installed"]
 
 
+LOCAL_MANAGER = "sha256:" + "f" * 64
+
+
+def manager_doc(image_id):
+    return {"Id": image_id, "Os": "linux", "Architecture": "arm64", "Config": {"Cmd": ["manager"]},
+            "RootFS": {"Layers": ["sha256:" + "b" * 64]}}
+
+
 @pytest.fixture
-def factory(tmp_path):
+def factory(tmp_path, request):
     import base64
 
     import n3w_t1_core_updater_self_update as updater
@@ -820,7 +828,11 @@ def factory(tmp_path):
     head = subprocess.check_output(("git", "rev-parse", "HEAD"), cwd=REPO, text=True).strip()
     folder = tmp_path / "factory"
     image = "sha256:" + "a" * 64
-    digest = deploy.build_factory(REPO, head, folder, image)
+    cross_store = getattr(request, "param", False)
+    identity = deploy.factory_identity(manager_doc(image)) if cross_store else None
+    digest = deploy.build_factory(REPO, head, folder, image, identity)
+    if cross_store:
+        image = LOCAL_MANAGER
     policy = tmp_path / "authority.json"
 
     def key():
@@ -913,6 +925,7 @@ def test_factory_enrollment_retry_and_watermark(factory, tmp_path, monkeypatch, 
 
 
 @pytest.mark.parametrize("failure", [False, True])
+@pytest.mark.parametrize("factory", [False, True], indirect=True, ids=["legacy", "cross-store"])
 def test_empty_factory_composes_and_retries_with_real_manager(factory, monkeypatch, failure):
     if not shutil.which("docker"):
         pytest.skip("Docker Compose unavailable")
@@ -1025,6 +1038,7 @@ def test_empty_factory_composes_and_retries_with_real_manager(factory, monkeypat
     proof = SimpleNamespace(verdict="FAIL" if failure else "PASS", sha256="a" * 64)
     runtime = SimpleNamespace(
         _runtime=lambda name: {"image_ref": ref, "image_id": image},
+        image_document=lambda local_id: manager_doc(local_id) if local_id == image else None,
         image_binding_modes_v2=lambda: {"homeassistant": "dynamic"},
         capture_start_binding=lambda doc: binding,
         candidate_manager_monitoring_self_test_available=lambda: True,
@@ -1099,7 +1113,16 @@ def test_factory_ipc_unit_includes_notify_and_protection_contract(package):
 
 # Exercise the standalone spare CLI in the same exact-source suite as build_factory.
 @pytest.fixture
-def spare_args(tmp_path):
+def spare_args(tmp_path, monkeypatch):
+    # Emulate the build daemon for CLI subprocesses. Never query the developer's Docker store.
+    image = "sha256:" + "a" * 64
+    docker = tmp_path / "docker"
+    docker.write_text(f"""#!/bin/sh
+test "$*" = "image inspect {image}" || exit 1
+echo '{json.dumps([manager_doc(image)])}'
+""")
+    docker.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
     import time
 
     return SimpleNamespace(
@@ -1124,6 +1147,8 @@ def test_spare_release_cli_reproducible_and_verified_by_product(spare_args, tmp_
     raw = subprocess.check_output((*tool, "kit", *common, *candidate, "--output", factory,
                                    "--manager-image-id", args.manager_image_id), input=seed)
     receipt = json.loads(raw)
+    binding = json.loads((factory / "ota-factory/manifest.json").read_bytes())
+    assert binding["manager_image_identity"] == deploy.factory_identity(manager_doc(args.manager_image_id))
     assert receipt["scope"] == "SPARE_TEST_ONLY" and receipt["production_authority"] is False
     assert receipt["candidate"]["status"] == "PASS"
     assert json.loads((factory / "SPARE_TEST_ONLY.json").read_bytes()) == receipt
@@ -1354,6 +1379,7 @@ def _sample_role_diff(system_id: str = "fixture", *, added: bool = True) -> dict
         "corrupt_diff_file",
     ],
 )
+@pytest.mark.parametrize("factory", [False, True], indirect=True, ids=["legacy", "cross-store"])
 def test_factory_role_sync_ordering_and_stepwise_fault_injection(factory, monkeypatch, fault):
     """Step-by-step KF-190 fault injection for preflight ordering, sync, IPC, monitoring, rollback, drift, and re-entry."""
     import n3w_t1_core_updater_bootstrap as boot
@@ -1449,6 +1475,7 @@ def test_factory_role_sync_ordering_and_stepwise_fault_injection(factory, monkey
     )
     runtime = SimpleNamespace(
         _runtime=lambda name: {"image_ref": ref, "image_id": image},
+        image_document=lambda local_id: manager_doc(local_id) if local_id == image else None,
         image_binding_modes_v2=lambda: {"homeassistant": "dynamic"},
         capture_start_binding=lambda doc: copy.deepcopy(binding),
         candidate_manager_monitoring_self_test_available=lambda: fault != "preflight_before_sync",
@@ -1478,10 +1505,12 @@ def test_factory_role_sync_ordering_and_stepwise_fault_injection(factory, monkey
             deploy._write_factory_role_diff(state, system_id="fixture", phase=phase, role_diff=diff)
 
     def plan_cb(img, sid):
+        assert img == image
         events.append("plan")
         return copy.deepcopy(diff)
 
     def sync_cb(img, sid):
+        assert img == image
         events.append("sync")
         assert diff_file.is_file() and stat.S_IMODE(diff_file.stat().st_mode) == 0o600
         if fault == "sync_failure":
@@ -1491,6 +1520,7 @@ def test_factory_role_sync_ordering_and_stepwise_fault_injection(factory, monkey
     rollback_calls = []
 
     def rollback_cb(img, sid, role_diff, *, allow_partial_applied=False):
+        assert img == image
         events.append(f"rollback:{allow_partial_applied}")
         rollback_calls.append((sid, allow_partial_applied, role_diff))
         if fault == "rollback_failure":
@@ -1621,6 +1651,7 @@ def test_factory_role_docker_helpers_and_error_codes(monkeypatch):
         "clean_enabled_adds_then_monitoring_fails",
     ],
 )
+@pytest.mark.parametrize("factory", [False, True], indirect=True, ids=["legacy", "cross-store"])
 def test_factory_enabled_reentry_pending_role_diff_closure(factory, monkeypatch, scenario):
     """Enabled-host re-entry must verify existing applied diffs read-only without overwriting them."""
     import n3w_t1_core_updater_bootstrap as boot
@@ -1711,6 +1742,7 @@ def test_factory_enabled_reentry_pending_role_diff_closure(factory, monkeypatch,
 
     runtime = SimpleNamespace(
         _runtime=lambda name: {"image_ref": ref, "image_id": image},
+        image_document=lambda local_id: manager_doc(local_id) if local_id == image else None,
         image_binding_modes_v2=lambda: {"homeassistant": "dynamic"},
         capture_start_binding=lambda doc: copy.deepcopy(binding),
         candidate_manager_monitoring_self_test_available=lambda: True,
@@ -1769,6 +1801,7 @@ def test_factory_enabled_reentry_pending_role_diff_closure(factory, monkeypatch,
     )
 
     def reentry_plan(img, sid):
+        assert img == image
         events.append("plan")
         if interrupted:
             assert not diff_file.exists()
@@ -1780,10 +1813,12 @@ def test_factory_enabled_reentry_pending_role_diff_closure(factory, monkeypatch,
         return copy.deepcopy(live_matching_plan)
 
     def reentry_sync(img, sid):
+        assert img == image
         events.append("sync")
         return copy.deepcopy(initial_diff)
 
     def reentry_rollback(img, sid, role_diff, *, allow_partial_applied=False):
+        assert img == image
         events.append(f"rollback:{allow_partial_applied}")
         rollback_calls.append((sid, allow_partial_applied, role_diff))
         if interrupted and scenario.endswith("_drift"):
@@ -1849,3 +1884,123 @@ def test_factory_enabled_reentry_pending_role_diff_closure(factory, monkeypatch,
     assert events == ["plan", "sync", "monitoring", "rollback:False"]
     assert rollback_calls == [("fixture", False, initial_diff)]
     assert not diff_file.exists()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("fault", ["layers", "config", "platform", "missing", "wrong_id", "legacy"])
+@pytest.mark.parametrize("factory", [True], indirect=True)
+def test_cross_store_rejects_before_role_work(factory, enabled, fault):
+    import n3w_t1_core_updater_bootstrap as boot
+
+    folder, policy, root, local = factory
+    doc = manager_doc(local)
+    if fault == "layers":
+        doc["RootFS"]["Layers"] = ["sha256:" + "d" * 64]
+    elif fault == "config":
+        doc["Config"]["Cmd"] = ["other"]
+    elif fault == "platform":
+        doc["Architecture"] = "amd64"
+    elif fault == "missing":
+        doc = None
+    elif fault == "wrong_id":
+        doc["Id"] = "sha256:" + "d" * 64
+    else:
+        rebind_identity(folder, policy, None)
+    if enabled:
+        (root / "var/lib/n3w-t1-maintenance").mkdir(mode=0o700, parents=True)
+        activation = root / boot.STATE_ROOT.relative_to("/") / boot.ACTIVATION_RECORD
+        activation.parent.mkdir(parents=True)
+        activation.touch()
+    env = {"GH_SYSTEM_ID": "fixture", "GH_N3W_T1_OTA_ENABLED": str(enabled).lower()}
+    runtime = SimpleNamespace(_runtime=lambda _: {"image_id": local}, image_document=lambda _: doc)
+    with pytest.raises(UpdaterError, match="^factory_manager_binding_invalid$"):
+        deploy.install_factory(
+            folder, policy, root=root, machine="arm64", runtime=runtime,
+            render=lambda _: {"services": {"manager": {"environment": env}}},
+            sync_roles=lambda *_: pytest.fail("unexpected role change"),
+        )
+
+
+def rebind_identity(folder, policy, value):
+    binding = json.loads((folder / deploy.MANIFEST).read_bytes())
+    if value is None:
+        del binding["manager_image_identity"]
+    else:
+        binding["manager_image_identity"] = value
+    data = json.dumps(binding).encode()
+    (folder / deploy.MANIFEST).write_bytes(data)
+    policy.write_text(json.dumps({**json.loads(policy.read_bytes()), "manifest_sha256": sha256_bytes(data)}))
+
+
+@pytest.mark.parametrize("fault", ["valid", "platform", "config_contract_sha256", "rootfs_layers_sha256",
+                                   "extra", "legacy", "partial", "malformed"])
+@pytest.mark.parametrize("factory", [True], indirect=True)
+def test_factory_portable_outer_binding(factory, fault, tmp_path):
+    import n3w_t1_production_v2_executor as executor
+
+    folder, policy, _, local = factory
+    binding = json.loads((folder / deploy.MANIFEST).read_bytes())
+    head = binding["source_head"]
+    identity = binding["manager_image_identity"]
+    assert identity == deploy.factory_identity(manager_doc(local))
+    manager = {"image_id": binding["manager_image_id"], **identity}
+    if fault in {"extra", "malformed"}:
+        identity["other" if fault == "extra" else "rootfs_layers_sha256"] = "invalid"
+        rebind_identity(folder, policy, identity)
+        with pytest.raises(UpdaterError, match="factory_binding_invalid"):
+            deploy._factory_inputs(folder, policy, tmp_path, "arm64")
+    elif fault == "legacy":
+        rebind_identity(folder, policy, None)
+    elif fault == "partial":
+        del manager["rootfs_layers_sha256"]
+    elif fault != "valid":
+        manager[fault] = "linux/amd64" if fault == "platform" else "d" * 64
+    outer = tmp_path / "payload-manifest.json"
+    outer.write_text(json.dumps({"source_head": head, "images": {"manager": manager}}))
+    runtime = tmp_path / "runtime-payload.tar.gz"
+    with tarfile.open(runtime, "w:gz") as archive:
+        archive.add(outer, outer.name)
+        archive.add(folder, "runtime-source/opt/HomeAssistant/ota-factory")
+        archive.add(policy, "runtime-source/opt/HomeAssistant/ota-factory-policy.json")
+    sidecar = tmp_path / "runtime-payload.sha256"
+    sidecar.write_text(sha256_bytes(runtime.read_bytes()))
+    payload = tmp_path / "f3"
+    with tarfile.open(payload, "w") as archive:
+        archive.add(runtime, runtime.name)
+        archive.add(sidecar, sidecar.name)
+    if fault == "valid":
+        executor._check_factory_payload(payload, head)
+    else:
+        with pytest.raises(executor.ProductionExecutorError, match="^factory_authority_invalid$"):
+            executor._check_factory_payload(payload, head)
+
+
+def test_f3_portable_factory_cli(spare_args, tmp_path):
+    head = subprocess.check_output(("git", "rev-parse", "HEAD"), cwd=REPO, text=True).strip()
+    destination = tmp_path / "portable"
+    subprocess.run((sys.executable, deploy.__file__, "--source-head", head, "--destination", destination,
+                    "--factory-manager-image-id", spare_args.manager_image_id, "--factory-manager-portable"),
+                   check=True, env={**os.environ, "N3W_T1_FACTORY_PUBLIC_POLICY": ""})
+    binding = json.loads((destination / deploy.MANIFEST).read_bytes())
+    assert binding["manager_image_id"] == spare_args.manager_image_id
+    assert binding["manager_image_identity"] == deploy.factory_identity(manager_doc(LOCAL_MANAGER))
+
+
+def test_spare_factory_offline_oci_matches_containerd(tmp_path):
+    import n3w_t1_portable_image_identity as portable
+    from test_n3w_t1_portable_image_identity import _oci_archive, _runtime
+
+    archive = tmp_path / "greenhouse-manager-arm64.tar"
+    config = _oci_archive(archive)
+    parsed = portable.parse_image_archive(archive)
+    output = tmp_path / "kit"
+    tool = (sys.executable, REPO / "tools/n3w_t1_spare_release.py", "factory", "--predecessor-version", "1.0.0",
+            "--manager-image-archive", archive, "--output", output, "--manager-image-id")
+    with pytest.raises(portable.PortableImageIdentityError, match="factory_manager_image_invalid"):
+        portable.factory_identity_from_oci(archive, LOCAL_MANAGER)
+    subprocess.run((*tool, parsed.config_digest), check=True, capture_output=True)
+    binding = json.loads((output / "ota-factory/manifest.json").read_bytes())
+    for local in (parsed.manifest_digest, parsed.index_digest):
+        assert local and local != parsed.config_digest
+        runtime = SimpleNamespace(image_document=lambda image: _runtime(config, runtime_id=image))
+        assert deploy._factory_role_image(runtime, binding, local) == local

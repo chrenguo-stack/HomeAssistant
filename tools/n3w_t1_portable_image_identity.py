@@ -852,11 +852,61 @@ def _runtime_semantics(document: dict[str, Any]) -> tuple[str, str, str | None, 
     return os_name, architecture, variant, semantics, tuple(layers)
 
 
+FACTORY_HASHES = ("rootfs_layers_sha256", "config_contract_sha256")
+
+
+def valid_factory_identity(value: Any) -> bool:
+    return (
+        isinstance(value, dict) and set(value) == {"platform", *FACTORY_HASHES}
+        and value["platform"] == "linux/arm64"
+        and all(isinstance(value[k], str) and SHA256.fullmatch(value[k]) for k in FACTORY_HASHES)
+    )
+
+
+def factory_identity(document: dict[str, Any]) -> dict[str, str]:
+    """Use the F3 payload's JSON encoding, including ASCII escaping of non-ASCII labels."""
+    os_name, arch, _, config, layers = _runtime_semantics(document)
+    if (os_name, arch) != ("linux", "arm64") or not all(DIGEST.fullmatch(layer) for layer in layers):
+        raise PortableImageIdentityError("factory_manager_image_invalid")
+
+    def digest(value: Any) -> str:
+        return _sha256_bytes(json.dumps(value, sort_keys=True, separators=(",", ":")).encode())
+
+    return {"platform": "linux/arm64", "rootfs_layers_sha256": digest(layers),
+            "config_contract_sha256": digest(config)}
+
+
+def factory_identity_from_oci(path: Path, image_id: str) -> dict[str, str]:
+    """Verify the spare build's OCI graph and bind the selected ARM64 config to the supplied ID."""
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_ARCHIVE_BYTES:
+        raise PortableImageIdentityError("archive_invalid")
+    with SafeTar(path) as archive:
+        parsed = _parse_oci(
+            archive, archive_sha256=sha256_file(path), archive_size_bytes=path.stat().st_size,
+            platform_os="linux", platform_architecture="arm64", platform_variant=None,
+        )
+        if parsed.config_digest != image_id:
+            raise PortableImageIdentityError("factory_manager_image_invalid")
+        config = strict_json(archive.read(_digest_blob_path(image_id)), name="manager_config")
+        return factory_identity({"Os": parsed.os, "Architecture": parsed.architecture,
+                                 "Config": config.get("config"), "RootFS": {"Layers": list(parsed.rootfs_diff_ids)}})
+
+
 def verify_runtime_document(
-    identity: PortableImageIdentity,
+    identity: PortableImageIdentity | dict[str, str],
     document: dict[str, Any],
+    *,
+    factory_config_digest: str | None = None,
 ) -> VerificationVerdict:
     runtime_id = document.get("Id") if isinstance(document.get("Id"), str) else None
+    if isinstance(identity, dict):
+        if not valid_factory_identity(identity) or not DIGEST.fullmatch(factory_config_digest or ""):
+            raise PortableImageIdentityError("factory_manager_image_invalid")
+        if factory_identity(document) != identity:
+            return VerificationVerdict(VERDICT_SCHEMA, "MISMATCH", "factory_identity_mismatch",
+                                       runtime_id, factory_config_digest)
+        return VerificationVerdict(VERDICT_SCHEMA, "VERIFIED", "portable_identity_match",
+                                   runtime_id, factory_config_digest)
     try:
         os_name, architecture, variant, semantics, layers = _runtime_semantics(document)
     except PortableImageIdentityError as error:

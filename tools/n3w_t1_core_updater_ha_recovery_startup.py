@@ -964,6 +964,10 @@ class LocalHaPredecessorRuntime(LocalHost):
             and self._running_count("homeassistant") == 0
         )
 
+    def image_document(self, image_id: str) -> dict[str, Any] | None:
+        """Read by immutable local ID, never by a potentially retagged service reference."""
+        return self._release_image(image_id)
+
     def _release_image(self, reference: str) -> dict[str, Any] | None:
         observation = observe_docker_image(reference, runner=lambda argv, **kwargs: self._run(
             argv, timeout=kwargs["timeout"], check=False,
