@@ -359,10 +359,14 @@ def enrolled_host(offer, tmp_path):
 
     host = tmp_path / "host"
     (host / "var/lib/n3w-t1-maintenance").mkdir(parents=True, mode=0o700)
+    public_root = (host / deploy.DESTINATIONS[deploy.ARCHIVE]).parent
     releases = host / "opt/n3w-t1-core-updater/releases"
     previous = releases / "0.1.0" / deploy.ARCHIVE
     previous.parent.mkdir(parents=True)
+    for directory in (public_root, releases, previous.parent):
+        directory.chmod(0o755)
     previous.write_bytes(offer.installed.read_bytes())
+    previous.chmod(0o644)
     put(offer.state / bootstrap.ACTIVATION_RECORD, bootstrap.new_idle_activation_record(
         bootstrap.Slot("0.1.0", offer.installed_record["updater_pyz_sha256"]),
     ))
@@ -381,6 +385,11 @@ def enrolled_host(offer, tmp_path):
         if name != deploy.ARCHIVE:
             path = host / relative
             path.parent.mkdir(parents=True, exist_ok=True)
+            if path.parent.is_relative_to(public_root):
+                for parent in (path.parent, *path.parent.parents):
+                    if not parent.is_relative_to(public_root):
+                        break
+                    parent.chmod(0o755)
             path.write_bytes(offer.members[name])
             path.chmod(0o644)
     grant = {

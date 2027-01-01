@@ -118,11 +118,15 @@ def test_grant_before_watermark(tmp_path, seconds):
     root = tmp_path / "state"
     root.mkdir(mode=0o700)
     releases = tmp_path / "slots"
+    releases.mkdir(mode=0o755)
+    releases.chmod(0o755)
 
     def slot(version):
         path = releases / version / "ha-recovery.pyz"
         path.parent.mkdir(parents=True)
+        path.parent.chmod(0o755)
         path.write_bytes(version.encode())
+        path.chmod(0o644)
         return boot.Slot(version, hashlib.sha256(path.read_bytes()).hexdigest())
 
     def put(name, data):
