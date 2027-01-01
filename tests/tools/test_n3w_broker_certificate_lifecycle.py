@@ -875,3 +875,636 @@ def test_kf191_expired_predecessor_rollback_reports_expired(tmp_path: Path, monk
     assert code == 2
     assert document["result"] == "renewal_failed_rolled_back_expired"
     assert document["rollback_attempted"] is True
+    assert document["rollback_verified"] is False
+    assert document["backup_preserved"] is True
+    assert document["alarm"] == "rollback_certificate_expired"
+    assert document["server_state"] == "EXPIRED"
+    backup_dirs = [
+        path
+        for path in tmp_path.iterdir()
+        if path.is_dir() and path.name.startswith(".n3w-certificate-lifecycle.")
+    ]
+    assert len(backup_dirs) == 1
+    assert (backup_dirs[0] / "server.previous.pem").is_file()
+
+
+def test_kf191_simulated_110s_plus_80s_restarts_respect_shared_budget_and_verify_reserves(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    tool = load_tool()
+    material = make_material(tmp_path, server_days=20)
+    config = config_for(tool, tmp_path, material)
+    old_bytes = config.server_cert.read_bytes()
+    old_fp = tool._certificate_info(config.server_cert).fingerprint
+    now = [0.0]
+    restart_timeouts: list[float] = []
+    real_run = tool._run
+
+    def simulated_run(argv, **kwargs):
+        if argv[0] != "systemctl":
+            return real_run(argv, **kwargs)
+        assert argv[1] == "restart"
+        limit = kwargs["timeout"]
+        restart_timeouts.append(limit)
+        delay = (110.0, 80.0)[len(restart_timeouts) - 1]
+        now[0] += min(limit, delay)
+        if delay > limit:
+            raise tool.LifecycleError("subprocess_unavailable")
+        return ""
+
+    monkeypatch.setattr(tool, "_run", simulated_run)
+    monkeypatch.setattr(tool, "_unit_is_active", lambda _unit: True)
+    monkeypatch.setattr(tool, "_inspect_restart_job_state", lambda _unit, **_kw: "settled")
+    monkeypatch.setattr(tool, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(tool, "_probe_unverified", lambda *_a, **_kw: old_fp)
+    monkeypatch.setattr(tool, "_probe_verified", lambda *_a, **_kw: old_fp)
+
+    document, code = tool.auto_renew(config)
+    assert restart_timeouts == [95.0, 45.0]
+    assert now[0] == 140.0
+    assert now[0] <= config.total_budget_seconds
+    assert config.server_cert.read_bytes() == old_bytes
+    assert code == 3
+    assert document["result"] == "rollback_unproven"
+    assert document["rollback_attempted"] is True
+    assert document["rollback_verified"] is False
+    assert document["backup_preserved"] is True
+    assert document["alarm"] == "subprocess_unavailable"
+    assert any(
+        (path / "server.previous.pem").is_file()
+        for path in tmp_path.iterdir()
+        if path.is_dir() and path.name.startswith(".n3w-certificate-lifecycle.")
+    )
+
+
+def test_kf191_slow_listener_timeout_and_refused_retry_within_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tool = load_tool()
+    material = make_material(tmp_path, server_days=20)
+    config = _fast_config(tool, config_for(tool, tmp_path, material))
+    old_fp = tool._certificate_info(config.server_cert).fingerprint
+    restarts: list[str] = []
+    probe_timeouts: list[float] = []
+    post_attempts = 0
+
+    monkeypatch.setattr(tool, "_unit_is_active", lambda _unit: True)
+    monkeypatch.setattr(tool, "_restart_activation", lambda unit: restarts.append(unit))
+    monkeypatch.setattr(tool, "_probe_unverified", lambda *_a, **_kw: old_fp)
+
+    def flaky_verified(*_a, **kw):
+        nonlocal post_attempts
+        if not restarts:
+            return old_fp
+        probe_timeouts.append(kw["timeout"])
+        post_attempts += 1
+        if post_attempts == 1:
+            err = tool.LifecycleError("tls_verified_probe_failed")
+            err.__cause__ = ConnectionRefusedError("listener starting")
+            raise err
+        if post_attempts == 2:
+            err = tool.LifecycleError("tls_verified_probe_failed")
+            err.__cause__ = TimeoutError("handshake timed out")
+            raise err
+        return tool._certificate_info(config.server_cert).fingerprint
+
+    monkeypatch.setattr(tool, "_probe_verified", flaky_verified)
+    document, code = tool.auto_renew(config)
+    assert code == 0
+    assert document["result"] == "renewed"
+    assert len(restarts) == 1
+    assert post_attempts == 3
+    assert all(0 < t <= config.total_budget_seconds - config.rollback_reserve_seconds for t in probe_timeouts)
+
+
+@pytest.mark.parametrize(
+    "failure_kind",
+    [
+        "ssl_chain",
+        "ssl_hostname",
+        "ssl_expired",
+        "connection_reset",
+        "host_unreachable",
+        "net_unreachable",
+        "wrong_fingerprint",
+    ],
+)
+def test_kf191_non_transient_probe_errors_fail_immediately_with_zero_retries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_kind: str,
+) -> None:
+    import errno
+    import ssl
+
+    tool = load_tool()
+    material = make_material(tmp_path, server_days=20)
+    config = _fast_config(tool, config_for(tool, tmp_path, material))
+    old_bytes = config.server_cert.read_bytes()
+    old_fp = tool._certificate_info(config.server_cert).fingerprint
+    restarts: list[str] = []
+    post_renew_calls = 0
+
+    monkeypatch.setattr(tool, "_unit_is_active", lambda _unit: True)
+    monkeypatch.setattr(tool, "_restart_activation", lambda unit: restarts.append(unit))
+    monkeypatch.setattr(tool, "_probe_unverified", lambda *_a, **_kw: old_fp)
+
+    def fake_verified(*_a, **_kw):
+        nonlocal post_renew_calls
+        if len(restarts) == 0:
+            return old_fp
+        if len(restarts) == 1:
+            post_renew_calls += 1
+            if failure_kind == "wrong_fingerprint":
+                return "0" * 64
+            err = tool.LifecycleError("tls_verified_probe_failed")
+            if failure_kind == "ssl_chain":
+                err.__cause__ = ssl.SSLCertVerificationError("unable to get local issuer certificate")
+            elif failure_kind == "ssl_hostname":
+                err.__cause__ = ssl.SSLCertVerificationError("Hostname mismatch")
+            elif failure_kind == "ssl_expired":
+                err.__cause__ = ssl.SSLCertVerificationError("certificate has expired")
+            elif failure_kind == "connection_reset":
+                err.__cause__ = ConnectionResetError("connection reset by peer")
+            elif failure_kind == "host_unreachable":
+                err.__cause__ = OSError(errno.EHOSTUNREACH, "host unreachable")
+            elif failure_kind == "net_unreachable":
+                err.__cause__ = OSError(errno.ENETUNREACH, "network unreachable")
+            raise err
+        return old_fp
+
+    monkeypatch.setattr(tool, "_probe_verified", fake_verified)
+    document, code = tool.auto_renew(config)
+    assert post_renew_calls == 1
+    assert code == 2
+    assert document["result"] == "renewal_failed_rolled_back"
+    assert document["rollback_verified"] is True
+    assert config.server_cert.read_bytes() == old_bytes
+
+
+def test_kf191_slow_rollback_start_within_reserve_proves_verified_healthy_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    tool = load_tool()
+    material = make_material(tmp_path, server_days=20)
+    config = config_for(tool, tmp_path, material)
+    old_bytes = config.server_cert.read_bytes()
+    old_fp = tool._certificate_info(config.server_cert).fingerprint
+    now = [0.0]
+    restart_limits: list[float] = []
+    rollback_probes = 0
+    real_run = tool._run
+
+    def fake_sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    def simulated_run(argv, **kwargs):
+        if argv[0] != "systemctl":
+            return real_run(argv, **kwargs)
+        limit = kwargs["timeout"]
+        restart_limits.append(limit)
+        # Forward restart takes 30s; slow rollback restart takes 35s within rollback reserve.
+        delay = 30.0 if len(restart_limits) == 1 else 35.0
+        assert delay <= limit
+        now[0] += delay
+        return ""
+
+    monkeypatch.setattr(tool, "_run", simulated_run)
+    monkeypatch.setattr(tool, "_unit_is_active", lambda _unit: True)
+    monkeypatch.setattr(
+        tool,
+        "time",
+        SimpleNamespace(monotonic=lambda: now[0], sleep=fake_sleep),
+    )
+
+    def fake_unverified(*_a, **kw):
+        nonlocal rollback_probes
+        if len(restart_limits) == 0:
+            now[0] += 5.0
+            return old_fp
+        rollback_probes += 1
+        assert 0 < kw["timeout"] <= config.total_budget_seconds - now[0]
+        if rollback_probes <= 2:
+            err = tool.LifecycleError("tls_probe_failed")
+            err.__cause__ = ConnectionRefusedError("broker container booting")
+            raise err
+        return old_fp
+
+    def fake_verified(*_a, **_kw):
+        if len(restart_limits) == 0:
+            return old_fp
+        if len(restart_limits) == 1:
+            return "f" * 64  # Candidate fingerprint mismatch triggers rollback.
+        return old_fp
+
+    monkeypatch.setattr(tool, "_probe_unverified", fake_unverified)
+    monkeypatch.setattr(tool, "_probe_verified", fake_verified)
+
+    document, code = tool.auto_renew(config)
+    assert code == 2
+    assert document["result"] == "renewal_failed_rolled_back"
+    assert document["rollback_attempted"] is True
+    assert document["rollback_verified"] is True
+    assert document["backup_preserved"] is False
+    assert restart_limits == [90.0, 105.0]
+    assert rollback_probes == 3
+    assert now[0] <= config.total_budget_seconds
+    assert config.server_cert.read_bytes() == old_bytes
+    assert not any(
+        path.name.startswith(".n3w-certificate-lifecycle.")
+        for path in tmp_path.iterdir()
+    )
+
+
+def test_kf191_rollback_budget_exhausted_proves_unproven_path_with_backup_and_alarm(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    tool = load_tool()
+    material = make_material(tmp_path, server_days=20)
+    config = config_for(tool, tmp_path, material)
+    old_bytes = config.server_cert.read_bytes()
+    old_fp = tool._certificate_info(config.server_cert).fingerprint
+    now = [0.0]
+    restart_limits: list[float] = []
+    real_run = tool._run
+
+    def fake_sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    def simulated_run(argv, **kwargs):
+        if argv[0] != "systemctl":
+            return real_run(argv, **kwargs)
+        limit = kwargs["timeout"]
+        restart_limits.append(limit)
+        delay = 90.0 if len(restart_limits) == 1 else 34.0
+        assert delay <= limit
+        now[0] += delay
+        return ""
+
+    monkeypatch.setattr(tool, "_run", simulated_run)
+    monkeypatch.setattr(tool, "_unit_is_active", lambda _unit: True)
+    monkeypatch.setattr(
+        tool,
+        "time",
+        SimpleNamespace(monotonic=lambda: now[0], sleep=fake_sleep),
+    )
+
+    def fake_unverified(*_a, **kw):
+        if len(restart_limits) == 0:
+            return old_fp
+        # Consume 2s per refused rollback attempt until total 150s budget is exhausted.
+        step = min(2.0, kw["timeout"])
+        now[0] += step
+        err = tool.LifecycleError("tls_probe_failed")
+        err.__cause__ = ConnectionRefusedError("still down")
+        raise err
+
+    def fake_verified(*_a, **kw):
+        if len(restart_limits) == 0:
+            return old_fp
+        step = min(5.0, kw["timeout"])
+        now[0] += step
+        err = tool.LifecycleError("tls_verified_probe_failed")
+        err.__cause__ = ConnectionRefusedError("forward probe refused")
+        raise err
+
+    monkeypatch.setattr(tool, "_probe_unverified", fake_unverified)
+    monkeypatch.setattr(tool, "_probe_verified", fake_verified)
+
+    document, code = tool.auto_renew(config)
+    assert code == 3
+    assert document["result"] == "rollback_unproven"
+    assert document["rollback_verified"] is False
+    assert document["backup_preserved"] is True
+    assert document["alarm"] in {"tls_probe_failed", "tls_readiness_timeout"}
+    assert now[0] <= config.total_budget_seconds + 1e-6
+    assert config.server_cert.read_bytes() == old_bytes
+    assert any(
+        (path / "server.previous.pem").is_file()
+        for path in tmp_path.iterdir()
+        if path.is_dir() and path.name.startswith(".n3w-certificate-lifecycle.")
+    )
+
+
+def test_kf191_forward_restart_timeout_waits_for_inflight_job_then_recovers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    tool = load_tool()
+    material = make_material(tmp_path, server_days=20)
+    config = config_for(tool, tmp_path, material)
+    old_bytes = config.server_cert.read_bytes()
+    old_fp = tool._certificate_info(config.server_cert).fingerprint
+    now = [0.0]
+    restart_limits: list[float] = []
+    job_states = iter(("in_flight", "in_flight", "settled"))
+    job_timeouts: list[float] = []
+    real_run = tool._run
+
+    def fake_sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    def simulated_run(argv, **kwargs):
+        if argv[0] != "systemctl":
+            return real_run(argv, **kwargs)
+        limit = kwargs["timeout"]
+        restart_limits.append(limit)
+        if len(restart_limits) == 1:
+            now[0] += limit
+            raise tool.LifecycleError("subprocess_unavailable")
+        now[0] += 10.0
+        return ""
+
+    def fake_inspect_job(_unit: str, *, timeout: float):
+        job_timeouts.append(timeout)
+        return next(job_states)
+
+    monkeypatch.setattr(tool, "_run", simulated_run)
+    monkeypatch.setattr(tool, "_unit_is_active", lambda _unit: True)
+    monkeypatch.setattr(tool, "_inspect_restart_job_state", fake_inspect_job)
+    monkeypatch.setattr(
+        tool,
+        "time",
+        SimpleNamespace(monotonic=lambda: now[0], sleep=fake_sleep),
+    )
+    monkeypatch.setattr(tool, "_probe_unverified", lambda *_a, **_kw: old_fp)
+    monkeypatch.setattr(tool, "_probe_verified", lambda *_a, **_kw: old_fp)
+
+    document, code = tool.auto_renew(config)
+    assert code == 2
+    assert document["result"] == "renewal_failed_rolled_back"
+    assert document["rollback_verified"] is True
+    assert len(job_timeouts) == 3
+    assert restart_limits == [95.0, 44.0]
+    assert now[0] == 106.0
+    assert config.server_cert.read_bytes() == old_bytes
+
+
+@pytest.mark.parametrize("job_state", ["in_flight", "unknown"])
+def test_kf191_forward_restart_timeout_unsettled_job_prevents_overlap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    job_state: str,
+) -> None:
+    from types import SimpleNamespace
+
+    tool = load_tool()
+    material = make_material(tmp_path, server_days=20)
+    config = config_for(tool, tmp_path, material)
+    old_bytes = config.server_cert.read_bytes()
+    old_fp = tool._certificate_info(config.server_cert).fingerprint
+    now = [0.0]
+    restart_calls = 0
+    real_run = tool._run
+
+    def fake_sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    def simulated_run(argv, **kwargs):
+        nonlocal restart_calls
+        if argv[0] != "systemctl":
+            return real_run(argv, **kwargs)
+        restart_calls += 1
+        now[0] += kwargs["timeout"]
+        raise tool.LifecycleError("subprocess_unavailable")
+
+    monkeypatch.setattr(tool, "_run", simulated_run)
+    monkeypatch.setattr(tool, "_unit_is_active", lambda _unit: True)
+    monkeypatch.setattr(tool, "_inspect_restart_job_state", lambda _u, **_kw: job_state)
+    monkeypatch.setattr(
+        tool,
+        "time",
+        SimpleNamespace(monotonic=lambda: now[0], sleep=fake_sleep),
+    )
+    monkeypatch.setattr(tool, "_probe_unverified", lambda *_a, **_kw: old_fp)
+    monkeypatch.setattr(tool, "_probe_verified", lambda *_a, **_kw: old_fp)
+
+    document, code = tool.auto_renew(config)
+    assert code == 3
+    assert restart_calls == 1  # Never overlaps a second restart while job is unsettled/unknown.
+    assert document["result"] == "rollback_unproven"
+    assert document["rollback_verified"] is False
+    assert document["backup_preserved"] is True
+    assert document["alarm"] == (
+        "restart_job_still_active" if job_state == "in_flight" else "restart_job_state_unknown"
+    )
+    assert now[0] <= config.total_budget_seconds
+    assert config.server_cert.read_bytes() != old_bytes
+    backup_files = [
+        path / "server.previous.pem"
+        for path in tmp_path.iterdir()
+        if path.is_dir() and path.name.startswith(".n3w-certificate-lifecycle.")
+    ]
+    assert len(backup_files) == 1
+    assert backup_files[0].read_bytes() == old_bytes
+
+
+@pytest.mark.parametrize(
+    ("returncode", "stdout", "expected"),
+    [
+        (0, "ActiveState=active\nSubState=running\nResult=success\nJob=\n", "settled"),
+        (0, "ActiveState=inactive\nSubState=dead\nResult=success\nJob=0\n", "settled"),
+        (0, "ActiveState=failed\nSubState=failed\nResult=exit-code\nJob=\n", "settled"),
+        (0, "ActiveState=activating\nSubState=start\nResult=success\nJob=42\n", "in_flight"),
+        (0, "ActiveState=active\nSubState=running\nResult=success\nJob=99\n", "in_flight"),
+        (0, "ActiveState=deactivating\nSubState=stop-sigterm\nResult=success\nJob=\n", "in_flight"),
+        (0, "ActiveState=active\nSubState=auto-restart\nResult=success\nJob=\n", "in_flight"),
+        (1, "", "unknown"),
+        (0, "ActiveState=\nSubState=\nJob=\n", "unknown"),
+    ],
+)
+def test_kf191_inspect_restart_job_state_parses_systemd_properties(
+    monkeypatch: pytest.MonkeyPatch,
+    returncode: int,
+    stdout: str,
+    expected: str,
+) -> None:
+    from types import SimpleNamespace
+
+    tool = load_tool()
+    monkeypatch.setattr(
+        tool.subprocess,
+        "run",
+        lambda *_a, **_kw: SimpleNamespace(returncode=returncode, stdout=stdout, stderr=""),
+    )
+    assert tool._inspect_restart_job_state(tool.EXPECTED_ACTIVATION_UNIT, timeout=5.0) == expected
+
+
+def test_kf191_boundary_insufficient_forward_budget_before_swap_aborts_without_mutation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    tool = load_tool()
+    material = make_material(tmp_path, server_days=20)
+    config = config_for(tool, tmp_path, material)
+    old_bytes = config.server_cert.read_bytes()
+    old_fp = tool._certificate_info(config.server_cert).fingerprint
+    now = [0.0]
+    restarts: list[str] = []
+    real_generate = tool._generate_candidate
+
+    def slow_generate(cfg, workspace):
+        result = real_generate(cfg, workspace)
+        now[0] = 92.0  # Only 13s < 15s (verify reserve 10s + min restart 5s) left before 105s.
+        return result
+
+    monkeypatch.setattr(tool, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(tool, "_unit_is_active", lambda _unit: True)
+    monkeypatch.setattr(tool, "_probe_unverified", lambda *_a, **_kw: old_fp)
+    monkeypatch.setattr(tool, "_probe_verified", lambda *_a, **_kw: old_fp)
+    monkeypatch.setattr(tool, "_generate_candidate", slow_generate)
+    monkeypatch.setattr(tool, "_restart_activation", lambda unit: restarts.append(unit))
+
+    document, code = tool.auto_renew(config)
+    assert code == 2
+    assert document["result"] == "forward_budget_insufficient_before_swap"
+    assert document["rollback_attempted"] is False
+    assert restarts == []
+    assert config.server_cert.read_bytes() == old_bytes
+
+
+def test_kf191_boundary_insufficient_budget_after_swap_before_restart_rolls_back(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    tool = load_tool()
+    material = make_material(tmp_path, server_days=20)
+    config = config_for(tool, tmp_path, material)
+    old_bytes = config.server_cert.read_bytes()
+    old_fp = tool._certificate_info(config.server_cert).fingerprint
+    now = [0.0]
+    restarts: list[str] = []
+    real_fsync = tool._fsync_directory
+    fsync_calls = 0
+
+    def slow_fsync(path: Path) -> None:
+        nonlocal fsync_calls
+        fsync_calls += 1
+        real_fsync(path)
+        if fsync_calls == 1:
+            now[0] = 96.0  # Remaining forward 9s <= 10s forward verify reserve.
+
+    monkeypatch.setattr(tool, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(tool, "_unit_is_active", lambda _unit: True)
+    monkeypatch.setattr(tool, "_probe_unverified", lambda *_a, **_kw: old_fp)
+    monkeypatch.setattr(tool, "_probe_verified", lambda *_a, **_kw: old_fp)
+    monkeypatch.setattr(tool, "_fsync_directory", slow_fsync)
+    monkeypatch.setattr(tool, "_restart_activation", lambda unit: restarts.append(unit))
+
+    document, code = tool.auto_renew(config)
+    assert code == 2
+    assert document["result"] == "renewal_failed_rolled_back"
+    assert document["renewal_failure_reason"] == "forward_restart_budget_exhausted"
+    assert document["rollback_verified"] is True
+    assert restarts == [tool.EXPECTED_ACTIVATION_UNIT]  # Only the rollback restart ran.
+    assert config.server_cert.read_bytes() == old_bytes
+
+
+def test_kf191_precheck_openssl_and_probes_receive_capped_timeouts_from_entry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    tool = load_tool()
+    material = make_material(tmp_path, server_days=20)
+    config = config_for(tool, tmp_path, material)
+    old_fp = tool._certificate_info(config.server_cert).fingerprint
+    now = [0.0]
+    openssl_timeouts: list[float] = []
+    probe_timeouts: list[float] = []
+    real_run = tool._run
+
+    def tracking_run(argv, **kwargs):
+        openssl_timeouts.append(kwargs["timeout"])
+        if len(openssl_timeouts) == 1:
+            now[0] = 98.0  # Only 7.0s left before forward_deadline (105.0s).
+        return real_run(argv, **kwargs)
+
+    def tracking_probe(*_a, **kwargs):
+        probe_timeouts.append(kwargs["timeout"])
+        return old_fp
+
+    monkeypatch.setattr(tool, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(tool, "_run", tracking_run)
+    monkeypatch.setattr(tool, "_unit_is_active", lambda _unit: True)
+    monkeypatch.setattr(tool, "_probe_unverified", tracking_probe)
+    monkeypatch.setattr(tool, "_probe_verified", tracking_probe)
+
+    document, code = tool.auto_renew(config)
+    assert code == 2
+    assert document["result"] == "forward_budget_insufficient_before_swap"
+    assert openssl_timeouts[0] == 20.0
+    assert all(t == 7.0 for t in openssl_timeouts[1:])
+    assert probe_timeouts == [7.0, 7.0]
+
+
+def test_kf191_maintenance_lock_and_broker_ota_mutual_exclusion_preserved(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import fcntl
+
+    tool = load_tool()
+    material = make_material(tmp_path, server_days=20)
+    config = config_for(tool, tmp_path, material)
+    old_bytes = config.server_cert.read_bytes()
+    lock_path = config.status_file.parent / ".certificate-lifecycle.lock"
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        rc = tool.main(
+            [
+                "auto-renew",
+                "--server-cert",
+                str(config.server_cert),
+                "--server-key",
+                str(config.server_key),
+                "--ca-cert",
+                str(config.ca_cert),
+                "--ca-key",
+                str(config.ca_key),
+                "--server-name",
+                config.server_name,
+                "--status-file",
+                str(config.status_file),
+                "--allowed-root",
+                str(tmp_path),
+            ]
+        )
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+    output = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert rc == 2
+    assert output["result"] == "lifecycle_lock_busy"
+    assert config.server_cert.read_bytes() == old_bytes
+
+    f4_unit = (
+        ROOT / "infra/n3w-t1/f4/n3wfc4-broker-certificate-lifecycle.service"
+    ).read_text(encoding="utf-8")
+    assert "TimeoutStartSec=180" in f4_unit
+    assert "ExecStartPre=/usr/local/sbin/n3w-t1-f4-activation eligibility --phase certificate" in f4_unit
+    ota_dropin = (
+        ROOT
+        / "infra/n3w-t1/systemd/n3wfc4-broker-certificate-lifecycle.service.d/"
+        "ota-broker-recovery.conf"
+    ).read_text(encoding="utf-8")
+    assert "--check-broker-cert-lifecycle" in ota_dropin
