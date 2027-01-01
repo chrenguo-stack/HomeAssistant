@@ -984,13 +984,22 @@ def _factory_inputs(package: Path, authority: Path, work: Path, machine: str):
     def read(path, limit=16384, private=False):
         return read_local_release_input(path, limit=limit, private=private)
 
-    policy = json.loads(read(authority, private=True), object_pairs_hook=_unique_fields)
-    raw = read(package / MANIFEST)
-    binding = json.loads(raw, object_pairs_hook=_unique_fields)
-    if (machine not in ("aarch64", "arm64") or binding["platform"] != "linux/arm64"
+    try:
+        policy = json.loads(read(authority, private=True), object_pairs_hook=_unique_fields)
+        raw = read(package / MANIFEST)
+        binding = json.loads(raw, object_pairs_hook=_unique_fields)
+    except (json.JSONDecodeError, ValueError) as error:
+        raise UpdaterError("factory_binding_invalid") from error
+    if (not isinstance(policy, dict)
+            or set(policy) != {"schema", "source_head", "manifest_sha256", "updater_version",
+                               "updater_trust", "business_trust"}
+            or not isinstance(binding, dict)
+            or set(binding) != {"schema", "source_head", "platform", "manager_image_id", "recovery", "launcher"}
+            or machine not in ("aarch64", "arm64") or binding["platform"] != "linux/arm64"
             or binding["schema"] != FACTORY_SCHEMA or policy["schema"] != FACTORY_SCHEMA
             or policy["manifest_sha256"] != sha256_bytes(raw)
             or binding["source_head"] != policy["source_head"]
+            or not isinstance(binding["manager_image_id"], str)
             or not re.fullmatch(r"sha256:[0-9a-f]{64}", binding["manager_image_id"])
             or {p.name for p in package.iterdir()} != {MANIFEST, *FACTORY_ARCHIVES}):
         raise UpdaterError("factory_binding_invalid")
@@ -1673,6 +1682,7 @@ factory_monitoring_failed factory_mount_invalid factory_ota_authorization_invali
 factory_ota_authorization_replay factory_ota_compose_drift factory_ota_not_ready
 factory_ota_payload_drift factory_ota_policy_invalid factory_ota_readback_failed
 factory_ota_replay factory_ota_stage_invalid factory_public_policy_invalid
+factory_public_policy_missing
 factory_role_diff_invalid factory_role_external_drift factory_role_rollback_failed
 factory_role_rollback_unverified factory_role_sync_failed factory_state_conflict
 factory_state_path_invalid factory_unit_unverified
@@ -1884,28 +1894,54 @@ def bundle_main() -> int:
     return 0
 
 
+def _parse_factory_public_policy(raw: str) -> dict[str, object]:
+    from n3w_t1_core_updater_bootstrap import _unique_fields
+
+    try:
+        policy = json.loads(raw, object_pairs_hook=_unique_fields)
+    except (json.JSONDecodeError, ValueError) as error:
+        raise UpdaterError("factory_public_policy_invalid") from error
+    if (
+        not isinstance(policy, dict)
+        or set(policy) != {"updater_version", "updater_trust", "business_trust"}
+        or not isinstance(policy["updater_trust"], dict)
+        or not isinstance(policy["business_trust"], dict)
+        or set(policy["updater_trust"]) != {"schema", "public_key_der_base64"}
+        or set(policy["business_trust"]) != {
+            "schema", "public_key_der_base64", "base_url", "minimum_index_sequence",
+        }
+    ):
+        raise UpdaterError("factory_public_policy_invalid")
+    return policy
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--source-head", required=True)
     parser.add_argument("--destination", required=True, type=Path)
     parser.add_argument("--updater-bootstrap", action="store_true", help="build the separate bootstrap artifact")
     parser.add_argument("--factory-manager-image-id")
+    parser.add_argument(
+        "--require-activatable", "--formal-delivery", dest="require_activatable", action="store_true",
+        help="fail closed when N3W_T1_FACTORY_PUBLIC_POLICY is absent instead of emitting REVIEW_ONLY",
+    )
     args = parser.parse_args()
+    if args.require_activatable and not args.factory_manager_image_id:
+        parser.error("--require-activatable requires --factory-manager-image-id")
     if args.factory_manager_image_id:
         if args.updater_bootstrap:
             parser.error("factory already includes the bootstrap")
+        public = (os.environ.get("N3W_T1_FACTORY_PUBLIC_POLICY") or "").strip()
+        if not public:
+            if args.require_activatable:
+                raise UpdaterError("factory_public_policy_missing")
+            policy = None
+        else:
+            policy = _parse_factory_public_policy(public)
         digest = build_factory(Path(__file__).resolve().parents[1], args.source_head, args.destination,
                                args.factory_manager_image_id)
         print(digest)
-        public = os.environ.get("N3W_T1_FACTORY_PUBLIC_POLICY")
-        if public:
-            policy = json.loads(public)
-            if (set(policy) != {"updater_version", "updater_trust", "business_trust"}
-                    or set(policy["updater_trust"]) != {"schema", "public_key_der_base64"}
-                    or set(policy["business_trust"]) != {
-                        "schema", "public_key_der_base64", "base_url", "minimum_index_sequence"
-                    }):
-                raise UpdaterError("factory_public_policy_invalid")
+        if policy is not None:
             policy.update(schema=FACTORY_SCHEMA, source_head=args.source_head, manifest_sha256=digest)
             path = args.destination.parent / "ota-factory-policy.json"
             with tempfile.TemporaryDirectory() as tmp:
@@ -1913,7 +1949,9 @@ def main() -> int:
                 candidate.write_bytes(canonical(policy))
                 candidate.chmod(0o600)
                 _factory_inputs(args.destination.resolve(), candidate, Path(tmp), "aarch64")
-                with path.open("xb") as output:
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                with os.fdopen(fd, "wb") as output:
+                    os.fchmod(output.fileno(), 0o600)
                     output.write(candidate.read_bytes())
         else:
             print("REVIEW_ONLY: missing factory public policy, activation unavailable", file=sys.stderr)

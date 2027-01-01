@@ -13,6 +13,7 @@ import tarfile
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from n3w_t1_f5_v2_release_builder import ReleaseBuildError, verify_factory_payload
 from n3w_t1_production_v2_contract import (
     RELEASE_INPUT_ARTIFACT_PATHS,
     REQUIRED_RELEASE_ARTIFACTS,
@@ -713,6 +714,10 @@ def verify_inputs_directory(destination: Path) -> dict[str, Any]:
     }
     release_id = canonical_sha256(material)
     validate_release({"release_id": release_id, **material})
+    try:
+        verify_factory_payload(destination / RELEASE_INPUT_ARTIFACT_PATHS["f3_payload"], document["source_head"])
+    except ReleaseBuildError as error:
+        raise ReleaseInputsBuildError(str(error)) from error
     return {
         "status": "PASS",
         "source_head": document["source_head"],

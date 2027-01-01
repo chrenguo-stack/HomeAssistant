@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import http.client
+import io
 import json
 import os
 import re
@@ -17,9 +19,11 @@ import sys
 import tarfile
 import tempfile
 import time
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 from n3w_t1_f5_v2_release_builder import verify_release_directory
 from n3w_t1_failure_forensics import (
@@ -290,31 +294,229 @@ def _tar_member_text(path: Path, member_name: str) -> str:
         ) from error
 
 
+_FACTORY_SCHEMA = "gh.n3w-t1-factory-ota/1"
+_FACTORY_UPDATER_TRUST_SCHEMA = "gh.n3w-t1-core-updater-trust/1"
+_FACTORY_BUSINESS_TRUST_SCHEMA = "gh.n3w-t1-ota-release-trust/1"
+_FACTORY_ED25519_SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
+_FACTORY_SEMVER_RE = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
+_FACTORY_GIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
+_FACTORY_IMAGE_ID_RE = re.compile(r"sha256:[0-9a-f]{64}")
+_FACTORY_ORIGIN_RE = re.compile(r"https://[A-Za-z0-9.-]+(/[A-Za-z0-9_.\-/]+)?")
+_FACTORY_HOST_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")
+_FACTORY_PATH_SEGMENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+_FACTORY_ROLES: dict[str, tuple[str, frozenset[str], frozenset[str], frozenset[str]]] = {
+    "launcher": (
+        "gh.n3w-t1-updater-bootstrap-install/1",
+        frozenset({
+            "ha-recovery.pyz",
+            "n3w-t1-updater-recovery.service",
+            "n3w-t1-updater-recovery.timer",
+            "n3w-t1-updater-activate.service",
+        }),
+        frozenset({"__main__.py", "n3w_t1_maintenance_transaction.py"}),
+        frozenset({"n3w_t1_core_updater_ha_recovery_deploy.py"}),
+    ),
+    "recovery": (
+        "gh.n3w-t1-ha-recovery-install/1",
+        frozenset({
+            "ha-recovery.pyz",
+            "n3w-t1-ha-recovery-startup.service",
+            "n3w-t1-ha-recovery-retry.service",
+            "n3w-t1-ha-recovery-retry.timer",
+            "n3w-t1-ha-ota-ipc.socket",
+            "n3w-t1-ha-ota-ipc.service",
+            "ota-ha-recovery.conf",
+            "ota-broker-activation-recovery.conf",
+            "ota-broker-cert-lifecycle-recovery.conf",
+            "ha-ota-candidate.compose.yml",
+            "ha-ota-monitoring.configuration.yaml",
+            "ha-ota-monitoring.py",
+            "ha-ota-monitoring.manifest.json",
+        }),
+        frozenset({"__main__.py", "n3w_t1_core_updater_ha_recovery_deploy.py"}),
+        frozenset(),
+    ),
+}
+
+
+def _unique_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate_json_key")
+        result[key] = value
+    return result
+
+
+def _parse_factory_json(raw: bytes, error_code: str) -> dict[str, Any]:
+    try:
+        doc = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_json_pairs)
+    except (UnicodeError, json.JSONDecodeError, ValueError) as error:
+        raise ProductionExecutorError(error_code) from error
+    if not isinstance(doc, dict):
+        raise ProductionExecutorError(error_code)
+    return doc
+
+
+def _validate_ed25519_key(value: Any) -> bytes:
+    if not isinstance(value, str):
+        raise ProductionExecutorError("factory_authority_invalid")
+    try:
+        key = base64.b64decode(value, validate=True)
+    except ValueError as error:
+        raise ProductionExecutorError("factory_authority_invalid") from error
+    if len(key) != len(_FACTORY_ED25519_SPKI_PREFIX) + 32 or not key.startswith(_FACTORY_ED25519_SPKI_PREFIX):
+        raise ProductionExecutorError("factory_authority_invalid")
+    return key
+
+
 def _check_factory_payload(payload: Path, head: str) -> None:
-    """Reject review-only packages before SSH, approval or the production marker."""
+    """Reject review-only, unbound, tampered, swapped, or unsafe packages before SSH/approval."""
+    if not isinstance(head, str) or _FACTORY_GIT_SHA_RE.fullmatch(head) is None:
+        raise ProductionExecutorError("factory_authority_invalid")
     with tempfile.TemporaryDirectory() as directory:
         archive = Path(directory) / "runtime.tar.gz"
         archive.write_bytes(_tar_member_bytes(payload, "runtime-payload.tar.gz"))
         if _sha256(archive) != _tar_member_text(payload, "runtime-payload.sha256").split()[0]:
             raise ProductionExecutorError("factory_archive_drift")
         base = "runtime-source/opt/HomeAssistant/"
-        policy = json.loads(_tar_member_text(archive, base + "ota-factory-policy.json"))
+        policy_name = base + "ota-factory-policy.json"
         prefix = base + "ota-factory/"
-        raw = _tar_member_bytes(archive, prefix + "manifest.json")
-        binding = json.loads(raw)
-        if (policy.get("source_head") != head or binding.get("source_head") != head
-                or binding.get("platform") != "linux/arm64"
-                or policy.get("manifest_sha256") != hashlib.sha256(raw).hexdigest()
-                or not all(policy.get(k) for k in ("business_trust", "updater_trust", "updater_version"))):
+        files: dict[str, bytes] = {}
+        payload_manifest_raw: bytes | None = None
+        try:
+            with tarfile.open(archive, "r:*") as bundle:
+                seen: set[str] = set()
+                for member in bundle.getmembers():
+                    name = member.name.lstrip("./")
+                    if name == "payload-manifest.json" and member.isfile():
+                        stream = bundle.extractfile(member)
+                        if stream is None:
+                            raise ProductionExecutorError("factory_authority_invalid")
+                        payload_manifest_raw = stream.read()
+                        continue
+                    if name != policy_name and name != prefix.rstrip("/") and not name.startswith(prefix):
+                        continue
+                    if name in seen:
+                        raise ProductionExecutorError("factory_archive_drift")
+                    seen.add(name)
+                    if member.isdir():
+                        if (member.mode & 0o022) or (member.mode & 0o700) != 0o700:
+                            raise ProductionExecutorError("factory_permissions_invalid")
+                        continue
+                    if not member.isfile():
+                        raise ProductionExecutorError("factory_permissions_invalid")
+                    if (member.mode & 0o022) or (member.mode & 0o400) != 0o400:
+                        raise ProductionExecutorError("factory_permissions_invalid")
+                    if name == policy_name and (member.mode & 0o077):
+                        raise ProductionExecutorError("factory_permissions_invalid")
+                    stream = bundle.extractfile(member)
+                    if stream is None:
+                        raise ProductionExecutorError("factory_archive_drift")
+                    files[name] = stream.read()
+        except tarfile.TarError as error:
+            raise ProductionExecutorError("release_tar_invalid") from error
+
+        if policy_name not in files:
+            raise ProductionExecutorError("factory_policy_missing")
+        binding_raw = files.get(prefix + "manifest.json")
+        if binding_raw is None:
             raise ProductionExecutorError("factory_authority_invalid")
-        for role in ("launcher", "recovery"):
+        policy = _parse_factory_json(files[policy_name], "factory_authority_invalid")
+        binding = _parse_factory_json(binding_raw, "factory_authority_invalid")
+        if (
+            set(policy) != {"schema", "source_head", "manifest_sha256", "updater_version", "updater_trust", "business_trust"}
+            or set(binding) != {"schema", "source_head", "platform", "manager_image_id", "recovery", "launcher"}
+            or policy["schema"] != _FACTORY_SCHEMA
+            or binding["schema"] != _FACTORY_SCHEMA
+            or policy["source_head"] != head
+            or binding["source_head"] != head
+            or binding["platform"] != "linux/arm64"
+            or policy["manifest_sha256"] != hashlib.sha256(binding_raw).hexdigest()
+            or not isinstance(binding["manager_image_id"], str)
+            or _FACTORY_IMAGE_ID_RE.fullmatch(binding["manager_image_id"]) is None
+            or not isinstance(policy["updater_version"], str)
+            or _FACTORY_SEMVER_RE.fullmatch(policy["updater_version"]) is None
+        ):
+            raise ProductionExecutorError("factory_authority_invalid")
+
+        updater_trust = policy["updater_trust"]
+        business_trust = policy["business_trust"]
+        if (
+            not isinstance(updater_trust, dict)
+            or not isinstance(business_trust, dict)
+            or set(updater_trust) != {"schema", "public_key_der_base64"}
+            or set(business_trust) != {"schema", "public_key_der_base64", "base_url", "minimum_index_sequence"}
+            or updater_trust["schema"] != _FACTORY_UPDATER_TRUST_SCHEMA
+            or business_trust["schema"] != _FACTORY_BUSINESS_TRUST_SCHEMA
+        ):
+            raise ProductionExecutorError("factory_authority_invalid")
+        updater_key = _validate_ed25519_key(updater_trust["public_key_der_base64"])
+        business_key = _validate_ed25519_key(business_trust["public_key_der_base64"])
+        base_url = business_trust["base_url"]
+        min_seq = business_trust["minimum_index_sequence"]
+        location = urlsplit(base_url) if isinstance(base_url, str) else None
+        url_prefix = location.path.rstrip("/") if location is not None else ""
+        if (
+            updater_key == business_key
+            or not isinstance(base_url, str)
+            or _FACTORY_ORIGIN_RE.fullmatch(base_url) is None
+            or location is None
+            or _FACTORY_HOST_RE.fullmatch(location.netloc) is None
+            or (url_prefix and not all(_FACTORY_PATH_SEGMENT_RE.fullmatch(seg) for seg in url_prefix[1:].split("/")))
+            or type(min_seq) is not int
+            or min_seq <= 0
+        ):
+            raise ProductionExecutorError("factory_authority_invalid")
+
+        if payload_manifest_raw is not None:
+            outer_manifest = _parse_factory_json(payload_manifest_raw, "factory_authority_invalid")
+            mgr = (outer_manifest.get("images") or {}).get("manager") if isinstance(outer_manifest.get("images"), dict) else None
+            if (
+                outer_manifest.get("source_head") != head
+                or not isinstance(mgr, dict)
+                or mgr.get("platform") != "linux/arm64"
+                or mgr.get("image_id") != binding["manager_image_id"]
+            ):
+                raise ProductionExecutorError("factory_authority_invalid")
+
+        expected_factory_files: set[str] = {prefix + "manifest.json"}
+        role_pyz_digests: dict[str, str] = {}
+        for role, (schema, expected_files, required_zip, forbidden_zip) in _FACTORY_ROLES.items():
             folder = prefix + role + "/"
-            manifest = _tar_member_bytes(archive, folder + "manifest.json")
-            data = json.loads(manifest)
-            if (hashlib.sha256(manifest).hexdigest() != binding.get(role)
-                    or data["source_head"] != head
-                    or _tar_member_sha256(archive, folder + role + ".pyz") != data["files"]["ha-recovery.pyz"]):
+            manifest_raw = files.get(folder + "manifest.json")
+            if manifest_raw is None or hashlib.sha256(manifest_raw).hexdigest() != binding.get(role):
                 raise ProductionExecutorError("factory_program_drift")
+            data = _parse_factory_json(manifest_raw, "factory_program_drift")
+            manifest_files = data.get("files")
+            if (
+                set(data) != {"schema", "source_head", "files"}
+                or data["schema"] != schema
+                or data["source_head"] != head
+                or not isinstance(manifest_files, dict)
+                or set(manifest_files) != expected_files
+            ):
+                raise ProductionExecutorError("factory_program_drift")
+            expected_factory_files.add(folder + "manifest.json")
+            for name in expected_files:
+                member_path = folder + (f"{role}.pyz" if name == "ha-recovery.pyz" else name)
+                expected_factory_files.add(member_path)
+                content = files.get(member_path)
+                if content is None or hashlib.sha256(content).hexdigest() != manifest_files[name]:
+                    raise ProductionExecutorError("factory_program_drift")
+            pyz_bytes = files[folder + f"{role}.pyz"]
+            role_pyz_digests[role] = hashlib.sha256(pyz_bytes).hexdigest()
+            try:
+                with zipfile.ZipFile(io.BytesIO(pyz_bytes), "r") as zf:
+                    members = set(zf.namelist())
+            except zipfile.BadZipFile as error:
+                raise ProductionExecutorError("factory_program_drift") from error
+            if not required_zip <= members or not forbidden_zip.isdisjoint(members):
+                raise ProductionExecutorError("factory_program_drift")
+
+        observed_factory_files = {name for name in files if name.startswith(prefix)}
+        if observed_factory_files != expected_factory_files or role_pyz_digests["launcher"] == role_pyz_digests["recovery"]:
+            raise ProductionExecutorError("factory_program_drift")
 
 
 def _target_failure_record(
@@ -714,7 +916,6 @@ class LiveProductionAdapter:
         if validate_release(release) != self.release:
             raise ProductionExecutorError("release_document_mismatch")
         report = verify_release_directory(self.release_root)
-        _check_factory_payload(self._artifact("f3_payload"), release["source_head"])
         return {"status": "PASS", **report}
 
     def start_ssh_epoch(self) -> dict[str, Any]:

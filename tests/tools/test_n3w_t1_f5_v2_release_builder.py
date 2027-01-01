@@ -45,13 +45,27 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def write_inputs(tmp_path: Path) -> Path:
+def factory_files(root: Path, head: str, **options) -> dict[str, bytes]:
+    from test_n3w_t1_production_v2_executor import _build_kf201_factory_tar
+
+    archive = _build_kf201_factory_tar(root, head=head, manager_image_id="sha256:" + "d" * 64, **options)
+    files = {name: (name + "\n").encode() for name in builder.F3_PAYLOAD_FILES}
+    with tarfile.open(archive) as bundle:
+        for member in bundle:
+            files[member.name] = bundle.extractfile(member).read()
+    return files
+
+
+def write_inputs(tmp_path: Path, **factory_options) -> Path:
     artifacts = {}
     for index, name in enumerate(sorted(contract.REQUIRED_RELEASE_ARTIFACTS), start=1):
         relative = contract.RELEASE_INPUT_ARTIFACT_PATHS[name]
         path = tmp_path / relative
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes((name + "\n").encode() * index)
+        if name == "f3_payload":
+            _write_flat_tar(path, factory_files(tmp_path, exact_source()[0], **factory_options))
+        else:
+            path.write_bytes((name + "\n").encode() * index)
         artifacts[name] = {
             "path": relative,
             "sha256": sha256(path),
@@ -498,7 +512,7 @@ def write_valid_local_bundle(
 
     _write_flat_tar(
         artifacts_root / "f3-payload.tar",
-        {name: (name + "\n").encode() for name in builder.F3_PAYLOAD_FILES},
+        factory_files(tmp_path, source_head),
     )
     _write_flat_tar(
         artifacts_root / "f3-images.tar",
@@ -660,7 +674,7 @@ def test_local_bundle_validation_binds_external_and_internal_identity(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    source_head = "a" * 40
+    source_head = exact_source()[0]
     source_tree = "b" * 40
 
     def fake_git(repository: Path, *args: str) -> str:
@@ -717,7 +731,7 @@ def test_local_bundle_validation_rejects_github_artifact_digest_mismatch(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    source_head = "a" * 40
+    source_head = exact_source()[0]
     source_tree = "b" * 40
     monkeypatch.setattr(
         builder,
@@ -766,7 +780,7 @@ def test_local_bundle_validation_rejects_mac_tool_source_drift(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    source_head = "a" * 40
+    source_head = exact_source()[0]
     source_tree = "b" * 40
     monkeypatch.setattr(
         builder,
@@ -816,7 +830,7 @@ def test_local_bundle_validation_rejects_unexpected_zip_member(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    source_head = "a" * 40
+    source_head = exact_source()[0]
     source_tree = "b" * 40
     monkeypatch.setattr(
         builder,
@@ -868,7 +882,7 @@ def test_local_bundle_validation_rejects_run_metadata_drift(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    source_head = "a" * 40
+    source_head = exact_source()[0]
     source_tree = "b" * 40
     monkeypatch.setattr(
         builder,
@@ -914,3 +928,14 @@ def test_local_bundle_validation_rejects_run_metadata_drift(
             source_head=source_head,
             source_tree=source_tree,
         )
+
+@pytest.mark.parametrize(("options", "reason"), [
+    ({"include_policy": False}, "factory_policy_missing"),
+    ({"swap_archives": True}, "factory_program_drift"),
+])
+def test_release_rejects_unusable_factory_despite_matching_outer_digests(tmp_path, options, reason):
+    head, tree = exact_source()
+    destination = tmp_path / "release"
+    with pytest.raises(builder.ReleaseBuildError, match=reason):
+        builder.build_release(ROOT, write_inputs(tmp_path, **options), destination, source_head=head, source_tree=tree)
+    assert not destination.exists()
