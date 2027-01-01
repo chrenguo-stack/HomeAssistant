@@ -374,17 +374,35 @@ def test_manifest_file_provider_rejects_symlink(tmp_path: Path) -> None:
 
 
 def test_product_panel_and_submit_use_narrow_socket_messages(tmp_path: Path) -> None:
-    from greenhouse_manager.runtime.t1_ota_manager import PRODUCT_INTENT_REQUEST_SCHEMA, PRODUCT_INTENT_SCHEMA
+    from greenhouse_manager.runtime.t1_ota_manager import (
+        JOURNAL_LIMIT_UNAVAILABLE_REASON,
+        PRODUCT_INTENT_REASONS_OPERATION,
+        PRODUCT_INTENT_REASONS_SCHEMA,
+        PRODUCT_INTENT_REQUEST_SCHEMA,
+        PRODUCT_INTENT_SCHEMA,
+    )
 
     path = tmp_path / "product.sock"
     captured: list[dict[str, Any]] = []
-    panel = {"schema": PRODUCT_INTENT_SCHEMA, "offers": {}, "usb_eject_state": "EJECT_NOT_VERIFIED"}
+    panel = {
+        "schema": PRODUCT_INTENT_REASONS_SCHEMA,
+        "offers": {
+            "manager": {
+                "offer_id": "a" * 64, "release_id": "b" * 64, "target_tag": "fresh-fixture",
+                "next_action": None, "last_result": None,
+                "unavailable_reason": JOURNAL_LIMIT_UNAVAILABLE_REASON,
+            },
+        },
+        "usb_eject_state": "EJECT_NOT_VERIFIED",
+    }
     thread = _serve_once(path, panel, captured)
     bridge = UnixSocketOtaBridge(path)
     assert bridge.get_product_intent_panel() == panel
     thread.join(2)
     path.unlink()
-    assert captured == [{"schema": PRODUCT_INTENT_REQUEST_SCHEMA, "operation": "offers"}]
+    assert captured == [
+        {"schema": PRODUCT_INTENT_REQUEST_SCHEMA, "operation": PRODUCT_INTENT_REASONS_OPERATION},
+    ]
 
     thread = _serve_once(path, {"schema": PRODUCT_INTENT_SCHEMA, "accepted": True}, captured)
     bridge.submit_product_intent("broker", "a" * 64, "INSTALL")
@@ -395,15 +413,76 @@ def test_product_panel_and_submit_use_narrow_socket_messages(tmp_path: Path) -> 
     }
 
 
+def test_kf196_product_panel_falls_back_to_v1_on_legacy_host_and_preserves_v1_for_legacy_manager(
+    tmp_path: Path,
+) -> None:
+    import socket as sock_mod
+    import threading
+
+    from greenhouse_manager.runtime.t1_ota_ipc import RESPONSE_SCHEMA
+    from greenhouse_manager.runtime.t1_ota_manager import (
+        PRODUCT_INTENT_REASONS_OPERATION,
+        PRODUCT_INTENT_REQUEST_SCHEMA,
+        PRODUCT_INTENT_SCHEMA,
+    )
+
+    # New Manager talking to Old Host (rejects offers_with_reasons -> falls back to offers v1).
+    path = tmp_path / "legacy-host.sock"
+    seen: list[dict[str, Any]] = []
+    v1_panel = {
+        "schema": PRODUCT_INTENT_SCHEMA,
+        "offers": {
+            "manager": {
+                "offer_id": "a" * 64, "release_id": "b" * 64, "target_tag": "fresh-fixture",
+                "next_action": "UPGRADE", "last_result": None,
+            },
+        },
+        "usb_eject_state": "NOT_BOUND",
+    }
+
+    ready = threading.Event()
+
+    def serve_legacy() -> None:
+        with sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM) as srv:
+            srv.bind(str(path))
+            srv.listen(2)
+            ready.set()
+            for _ in range(2):
+                conn, _ = srv.accept()
+                with conn:
+                    req = json.loads(conn.recv(4096).decode("utf-8"))
+                    seen.append(req)
+                    if req["operation"] == PRODUCT_INTENT_REASONS_OPERATION:
+                        reply = {
+                            "schema": RESPONSE_SCHEMA, "accepted": False,
+                            "code": "product_intent_fields_invalid", "phase": "DISCOVERED",
+                            "progress_percent": None, "error_code": "product_intent_fields_invalid",
+                        }
+                    else:
+                        reply = v1_panel
+                    conn.sendall(json.dumps(reply).encode("utf-8") + b"\n")
+
+    t = threading.Thread(target=serve_legacy, daemon=True)
+    t.start()
+    assert ready.wait(2.0)
+    assert UnixSocketOtaBridge(path).get_product_intent_panel() == v1_panel
+    t.join(2)
+    assert seen == [
+        {"schema": PRODUCT_INTENT_REQUEST_SCHEMA, "operation": PRODUCT_INTENT_REASONS_OPERATION},
+        {"schema": PRODUCT_INTENT_REQUEST_SCHEMA, "operation": "offers"},
+    ]
+
+
 def test_product_panel_rejects_private_or_invalid_public_fields(tmp_path: Path) -> None:
-    from greenhouse_manager.runtime.t1_ota_manager import PRODUCT_INTENT_SCHEMA
+    from greenhouse_manager.runtime.t1_ota_manager import PRODUCT_INTENT_REASONS_SCHEMA
 
     path = tmp_path / "product.sock"
     thread = _serve_once(path, {
-        "schema": PRODUCT_INTENT_SCHEMA, "usb_eject_state": "SAFE_TO_REMOVE",
+        "schema": PRODUCT_INTENT_REASONS_SCHEMA, "usb_eject_state": "SAFE_TO_REMOVE",
         "offers": {"manager": {
             "offer_id": "a" * 64, "release_id": "b" * 64, "target_tag": "latest",
-            "next_action": "INSTALL", "last_result": "PREPARED", "authorization_id": "fixture-secret",
+            "next_action": "INSTALL", "last_result": "PREPARED",
+            "unavailable_reason": None, "authorization_id": "fixture-secret",
         }},
     }, [])
     with pytest.raises(OtaControlError, match="ota_product_intent_panel_invalid"):

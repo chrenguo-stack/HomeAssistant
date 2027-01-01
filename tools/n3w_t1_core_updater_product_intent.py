@@ -34,6 +34,9 @@ from n3w_t1_core_updater_v2_state import V2StateStore
 
 REQUEST_SCHEMA = "gh.n3w-t1-ota-product-intent-request/1"
 RESPONSE_SCHEMA = "gh.n3w-t1-ota-product-intent/1"
+RESPONSE_REASONS_SCHEMA = "gh.n3w-t1-ota-product-intent/2"
+OFFERS_WITH_REASONS_OPERATION = "offers_with_reasons"
+JOURNAL_LIMIT_REASON = "journal_limit_reached"
 OFFER_SCHEMA = "gh.n3w-t1-ota-frontend-offer/1"
 GRANT_SCHEMA = "gh.n3w-t1-ota-frontend-install/1"
 APPROVAL_SCHEMA = "gh.n3w-t1-ota-product-release-approval/1"
@@ -345,7 +348,21 @@ class ProductIntents:
             return "CHECK"
         return None
 
-    def panel(self) -> dict[str, Any]:
+    def _unavailable_reason(
+        self, offer: Offer, journal: dict[str, Any], owner: str | None,
+    ) -> str | None:
+        if (
+            journal["active"] is not None
+            or owner is not None
+            or offer.key in journal["offers"]
+            or len(journal["offers"]) < MAX_OFFERS
+        ):
+            return None
+        if offer.approval is not None:
+            self._approved_expiry(offer)
+        return JOURNAL_LIMIT_REASON
+
+    def panel(self, *, include_reasons: bool = False) -> dict[str, Any]:
         from n3w_t1_core_updater_ha_eject import read_eject_state
 
         offers = {}
@@ -359,22 +376,30 @@ class ProductIntents:
                     if entry is not None and entry["digest"] != offer.digest:
                         continue
                     action = self._next(offer, before, owner)
-                    offers[component] = {
+                    item: dict[str, Any] = {
                         "offer_id": offer.offer_id, "release_id": offer.pin.release_id,
                         "target_tag": offer.target.target_image_ref.removeprefix(IMAGE_PREFIXES[component]),
                         "next_action": action, "last_result": entry["state"] if entry else None,
                     }
+                    if include_reasons:
+                        item["unavailable_reason"] = (
+                            None if action is not None else self._unavailable_reason(offer, before, owner)
+                        )
+                    offers[component] = item
                 except _INPUT_ERRORS:
                     continue
             if before != self._journal() or owner != self.store.read_transaction_snapshot()[1]:
                 offers = {}
         except _INPUT_ERRORS:
             offers = {}
-        return {"schema": RESPONSE_SCHEMA, "offers": offers, "usb_eject_state": read_eject_state(self.store)}
+        schema = RESPONSE_REASONS_SCHEMA if include_reasons else RESPONSE_SCHEMA
+        return {"schema": schema, "offers": offers, "usb_eject_state": read_eject_state(self.store)}
 
     def handle(self, document: dict[str, Any]) -> dict[str, Any]:
         if document == {"schema": REQUEST_SCHEMA, "operation": "offers"}:
             return self.panel()
+        if document == {"schema": REQUEST_SCHEMA, "operation": OFFERS_WITH_REASONS_OPERATION}:
+            return self.panel(include_reasons=True)
         if (
             set(document) != {"schema", "operation", "component", "offer_id", "action"}
             or document["schema"] != REQUEST_SCHEMA or document["operation"] != "submit" or document["component"] not in COMPONENTS

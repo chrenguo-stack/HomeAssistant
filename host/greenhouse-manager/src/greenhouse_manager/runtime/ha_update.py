@@ -8,6 +8,7 @@ from typing import Any
 from .ha_discovery import _manager_version
 from .ingest import PublishMessage
 from .t1_ota_manager import (
+    JOURNAL_LIMIT_UNAVAILABLE_REASON,
     PRODUCT_COMPONENT_NAMES,
     PRODUCT_INTENT_ACTIONS,
     PRODUCT_INTENT_COMPONENTS,
@@ -31,6 +32,8 @@ _PENDING_MESSAGES = {
     "NEEDS_RECOVERY": "正在恢复",
     "OUTCOME_UNKNOWN": "结果待核对",
 }
+_JOURNAL_LIMIT_MESSAGE = "升级记录已达上限，本次升级未开始"
+_RECEIPT_PENDING_MESSAGE = "正在核对升级结果"
 _HA_UPGRADE_NOTICE = (
     "升级前请准备 U 盘。安装期间 Home Assistant 可能暂时打不开，维护期曲线可能有缺口。"
     "请保持供电和 U 盘连接，直到系统确认可以安全拔除。"
@@ -306,10 +309,44 @@ class HomeAssistantUpdateSurface:
 
     @classmethod
     def _product_message(
-        cls, snapshot: ProductOtaSnapshot | None, panel: ProductIntentPanel | None,
+        cls,
+        snapshot: ProductOtaSnapshot | None,
+        panel: ProductIntentPanel | None,
+        *,
+        receipt_pending_component: str | None = None,
     ) -> str | None:
+        if receipt_pending_component in PRODUCT_COMPONENT_NAMES:
+            active_now = (
+                snapshot is not None
+                and snapshot.status["transaction_state_available"]
+                and snapshot.status["active_component"] == receipt_pending_component
+            )
+            offer_now = panel["offers"].get(receipt_pending_component) if panel else None
+            if not active_now and (offer_now is None or offer_now["last_result"] is None):
+                return f"{PRODUCT_COMPONENT_NAMES[receipt_pending_component]} {_RECEIPT_PENDING_MESSAGE}"
+
         if snapshot is None or not snapshot.status["transaction_state_available"]:
             return None
+
+        if snapshot.status["active_component"] is None and panel is not None:
+            in_flight = any(
+                offer["last_result"] in {"QUEUED", "RUNNING", "NEEDS_RECOVERY", "OUTCOME_UNKNOWN"}
+                for offer in panel["offers"].values()
+            )
+            if not in_flight:
+                capped = [
+                    component
+                    for component in PRODUCT_INTENT_COMPONENTS
+                    if (offer := panel["offers"].get(component)) is not None
+                    and offer["next_action"] is None
+                    and offer["last_result"] is None
+                    and offer.get("unavailable_reason") == JOURNAL_LIMIT_UNAVAILABLE_REASON
+                ]
+                if len(capped) == 1:
+                    return f"{PRODUCT_COMPONENT_NAMES[capped[0]]} {_JOURNAL_LIMIT_MESSAGE}"
+                if len(capped) > 1:
+                    return _JOURNAL_LIMIT_MESSAGE
+
         focus = cls._focus_component(snapshot, panel)
         if focus is None:
             return None
@@ -342,6 +379,7 @@ class HomeAssistantUpdateSurface:
         product_status: ProductOtaSnapshot | None = None,
         product_intents: ProductIntentPanel | None = None,
         status_url: str | None = None,
+        receipt_pending_component: str | None = None,
     ) -> tuple[PublishMessage, ...]:
         messages: list[PublishMessage] = [
             PublishMessage(
@@ -390,7 +428,11 @@ class HomeAssistantUpdateSurface:
 
         messages.extend(self._product_actions(product_intents, status_url))
         attributes = self._attributes_payload(status, product_status)
-        product_message = self._product_message(product_status, product_intents)
+        product_message = self._product_message(
+            product_status,
+            product_intents,
+            receipt_pending_component=receipt_pending_component,
+        )
         if product_message is not None:
             attributes["product_ota_message"] = product_message
         if product_intents is not None:

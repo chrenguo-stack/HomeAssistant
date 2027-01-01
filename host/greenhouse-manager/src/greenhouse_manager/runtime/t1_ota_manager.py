@@ -12,6 +12,10 @@ APPROVED_MANIFEST_SCHEMA = "gh.n3w-t1-ota-approved-manifest/1"
 TARGET_MANIFEST_SCHEMA = "gh.n3w-t1-core-updater-target/2"
 PRODUCT_INTENT_REQUEST_SCHEMA = "gh.n3w-t1-ota-product-intent-request/1"
 PRODUCT_INTENT_SCHEMA = "gh.n3w-t1-ota-product-intent/1"
+PRODUCT_INTENT_REASONS_SCHEMA = "gh.n3w-t1-ota-product-intent/2"
+PRODUCT_INTENT_REASONS_OPERATION = "offers_with_reasons"
+JOURNAL_LIMIT_UNAVAILABLE_REASON = "journal_limit_reached"
+_UNCERTAIN_IPC_ERROR_CODES = frozenset({"ota_ipc_response_invalid", "ota_ipc_unavailable"})
 PRODUCT_INTENT_COMPONENTS = ("manager", "broker")
 PRODUCT_INTENT_ACTIONS = ("CHECK", "PREPARE", "INSTALL", "UPGRADE")
 HOMEASSISTANT_COMPONENT = "homeassistant"
@@ -146,6 +150,7 @@ class ProductOffer(TypedDict):
     target_tag: str
     next_action: str | None
     last_result: str | None
+    unavailable_reason: NotRequired[str | None]
 
 
 class ProductIntentPanel(TypedDict):
@@ -226,6 +231,7 @@ class OtaProjection:
     status: OtaStatus
     product_status: ProductOtaSnapshot | None = None
     product_intents: ProductIntentPanel | None = None
+    receipt_pending_component: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -515,6 +521,7 @@ class T1OtaManager:
         self.runtime_state_provider = runtime_state_provider
         self.product_status_provider = product_status_provider
         self.product_intent_provider = product_intent_provider
+        self._pending_receipt: tuple[str, str] | None = None
 
     def _manifest(self) -> ApprovedManifest:
         try:
@@ -562,6 +569,27 @@ class T1OtaManager:
             error_code_or_null=runtime.error_code,
         )
 
+    def _reconcile_pending_receipt(
+        self,
+        product_status: ProductOtaSnapshot | None,
+        product_intents: ProductIntentPanel | None,
+    ) -> str | None:
+        if self._pending_receipt is None:
+            return None
+        comp, oid = self._pending_receipt
+        offer = product_intents["offers"].get(comp) if product_intents else None
+        if offer is not None and offer["offer_id"] == oid and offer["last_result"] is not None:
+            self._pending_receipt = None
+            return None
+        if (
+            product_status is not None
+            and product_status.status["transaction_state_available"]
+            and product_status.status["active_component"] == comp
+        ):
+            self._pending_receipt = None
+            return None
+        return comp
+
     def project(self) -> OtaProjection:
         product_intents = None
         if self.product_intent_provider is not None:
@@ -576,6 +604,7 @@ class T1OtaManager:
             except Exception:
                 # The optional projection can fail independently of the HA controls.
                 pass
+        receipt_pending = self._reconcile_pending_receipt(product_status, product_intents)
         try:
             runtime = self._runtime()
         except OtaControlError as error:
@@ -587,6 +616,7 @@ class T1OtaManager:
                 ),
                 product_status=product_status,
                 product_intents=product_intents,
+                receipt_pending_component=receipt_pending,
             )
         try:
             manifest = self._manifest()
@@ -601,6 +631,7 @@ class T1OtaManager:
             status=self._status(manifest=manifest, runtime=runtime),
             product_status=product_status,
             product_intents=product_intents,
+            receipt_pending_component=receipt_pending,
         )
 
     def handle_control(
@@ -644,5 +675,12 @@ class T1OtaManager:
         offer_id = _sha256(document["offer_id"], code="ota_product_intent_offer_invalid")
         if self.product_intent_provider is None:
             raise OtaControlError("ota_product_intent_unavailable")
-        self.product_intent_provider.submit_product_intent(component, offer_id, action)
+        try:
+            self.product_intent_provider.submit_product_intent(component, offer_id, action)
+        except OtaControlError as error:
+            if error.code in _UNCERTAIN_IPC_ERROR_CODES:
+                self._pending_receipt = (component, offer_id)
+            raise
+        if self._pending_receipt is not None and self._pending_receipt[0] == component:
+            self._pending_receipt = None
         return OtaControlIntent(action, offer_id)

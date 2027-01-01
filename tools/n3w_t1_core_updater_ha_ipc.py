@@ -721,7 +721,11 @@ class UnixSocketHaOtaServer:
         self.path = Path(path).expanduser()
         self.expected_peer_uid = expected_peer_uid
         self.mode = mode
-        self.state_root = state_root if state_root is not None else dispatcher.executor.store.root
+        self.state_root = (
+            state_root
+            if state_root is not None
+            else getattr(getattr(getattr(dispatcher, "executor", None), "store", None), "root", None)
+        )
         self.trial_tx_id = trial_tx_id
         self.trial_deadline_monotonic = trial_deadline_monotonic
         self.self_slot_sha256 = self_slot_sha256

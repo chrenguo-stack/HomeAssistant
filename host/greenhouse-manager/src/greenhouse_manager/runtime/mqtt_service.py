@@ -855,6 +855,7 @@ class ManagerMqttService:
             product_status=projection.product_status,
             product_intents=projection.product_intents,
             status_url=read_public_status_url(url_path),
+            receipt_pending_component=projection.receipt_pending_component,
         ):
             if not self._publish(outgoing):
                 _LOGGER.warning(
