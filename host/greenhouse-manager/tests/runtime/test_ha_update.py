@@ -546,3 +546,346 @@ def test_kf196_install_command_requires_update_available(
     update = messages[surface.update_discovery_topic].payload
     assert ("command_topic" in update) is expect_install
     assert ("payload_install" in update) is expect_install
+
+
+def _idle_product_snapshot(active: str | None = None, manager_status: str = "IDLE") -> ProductOtaSnapshot:
+    return ProductOtaSnapshot(
+        {
+            "schema": "gh.n3w-t1-ota-status/5",
+            "active_component": active,
+            "latest_component": "manager" if manager_status != "IDLE" else None,
+            "transaction_state_available": True,
+            "components": {
+                "manager": {
+                    "transaction_status": manager_status,
+                    "phase": "COMPLETED" if manager_status == "COMMITTED" else "IDLE",
+                    "running": True,
+                    "running_image_tag": "2026.10.0",
+                },
+                "broker": {
+                    "transaction_status": "IDLE", "running": True, "running_image_tag": "2.1.2",
+                },
+                "homeassistant": {
+                    "transaction_status": "IDLE", "running": True, "running_image_tag": "2026.10.0",
+                },
+            },
+        },
+        datetime.now(UTC),
+    )
+
+
+def test_kf196_127_vs_128_journal_limit_and_non_cap_exclusion(tmp_path: Path) -> None:
+    import sys
+
+    repo_root = Path(__file__).resolve().parents[4]
+    if str(repo_root / "tools") not in sys.path:
+        sys.path.insert(0, str(repo_root / "tools"))
+    if str(repo_root / "tests" / "tools") not in sys.path:
+        sys.path.insert(0, str(repo_root / "tests" / "tools"))
+
+    import n3w_t1_core_updater_product_intent as product
+    import test_n3w_t1_core_updater_bootstrap as boot
+    import test_n3w_t1_core_updater_release_contract as release
+    from n3w_t1_core_updater_product_intent import (
+        JOURNAL_LIMIT_REASON,
+        MAX_OFFERS,
+        OFFERS_WITH_REASONS_OPERATION,
+        REQUEST_SCHEMA,
+        RESPONSE_REASONS_SCHEMA,
+        RESPONSE_SCHEMA,
+        ProductIntents,
+    )
+    from n3w_t1_core_updater_v2_common import sha256_bytes
+    from n3w_t1_core_updater_v2_state import V2StateStore
+    from test_n3w_t1_core_updater_a2 import NEW, FakeHost, baseline, target
+
+    signer = release.make_signer(tmp_path)
+    state_root, releases, _, activation, record = boot.host.__wrapped__(tmp_path)
+    boot.write_record(activation, {**record, "trial": None})
+    store = V2StateStore(state_root, releases_root=releases)
+    intents = ProductIntents(store)
+    host = FakeHost()
+    baseline_doc = baseline()
+    proposal = target("manager", sha256_bytes(release.image_archive(NEW["manager"])))
+    proposal, private, rel, _prepared = release.write_install_bundle(
+        state_root, proposal, host.inspect_v2(), release.canonical_sha256(baseline_doc.public()), signer,
+    )
+    offer_id = "7" * 64
+    offer = {
+        "schema": product.OFFER_SCHEMA,
+        "offer_id": offer_id,
+        "expires_at_unix": release.EXPIRY,
+        "release_id": rel.pin.release_id,
+        "target": proposal.public(),
+        "baseline": baseline_doc.public(),
+    }
+    frontend = private / "frontend.json"
+    frontend.write_bytes(release.canonical(offer))
+    frontend.chmod(0o600)
+
+    # Seed 127 prior journal entries -> new offer is admitted (CHECK) with no cap reason.
+    entries_127 = {
+        f"manager:{i:064x}": {
+            "digest": f"{i:064x}", "action": "UPGRADE", "state": "COMMITTED", "transaction": None,
+        }
+        for i in range(MAX_OFFERS - 1)
+    }
+    journal_schema = "gh.n3w-t1-ota-product-intent-journal/1"
+    intents._write({"schema": journal_schema, "active": None, "offers": entries_127})
+    v2_127 = intents.handle({"schema": REQUEST_SCHEMA, "operation": OFFERS_WITH_REASONS_OPERATION})
+    assert v2_127["schema"] == RESPONSE_REASONS_SCHEMA
+    assert v2_127["offers"]["manager"]["next_action"] == "CHECK"
+    assert v2_127["offers"]["manager"]["unavailable_reason"] is None
+
+    # Seed 128th prior entry -> brand-new offer is blocked ONLY by 128 cap; journal not truncated.
+    entries_128 = {
+        **entries_127,
+        f"manager:{MAX_OFFERS:064x}": {
+            "digest": f"{MAX_OFFERS:064x}", "action": "UPGRADE", "state": "COMMITTED", "transaction": None,
+        },
+    }
+    intents._write({"schema": journal_schema, "active": None, "offers": entries_128})
+
+    # Legacy v1 operation stays strictly 5 keys (zero unnegotiated extension for old Manager).
+    v1_128 = intents.handle({"schema": REQUEST_SCHEMA, "operation": "offers"})
+    assert v1_128["schema"] == RESPONSE_SCHEMA
+    assert set(v1_128["offers"]["manager"]) == {
+        "offer_id", "release_id", "target_tag", "next_action", "last_result",
+    }
+    assert v1_128["offers"]["manager"]["next_action"] is None
+
+    # Negotiated v2 operation reports journal_limit_reached, and panel shows exact Chinese prompt.
+    v2_128 = intents.handle({"schema": REQUEST_SCHEMA, "operation": OFFERS_WITH_REASONS_OPERATION})
+    assert v2_128["offers"]["manager"]["next_action"] is None
+    assert v2_128["offers"]["manager"]["unavailable_reason"] == JOURNAL_LIMIT_REASON
+    assert len(intents._journal()["offers"]) == MAX_OFFERS
+
+    surface = HomeAssistantUpdateSurface(system_id="system-001")
+    projected = projection("DISCOVERED")
+    attrs = by_topic(surface.messages(
+        manifest=projected.manifest,
+        status=projected.status,
+        product_status=_idle_product_snapshot(manager_status="COMMITTED"),
+        product_intents=v2_128,
+    ))["gh/v1/system-001/state/t1/homeassistant/ota/attributes"].payload
+    assert "升级记录已达上限，本次升级未开始" in attrs["product_ota_message"]
+    assert len(intents._journal()["offers"]) == MAX_OFFERS
+
+    def cap_reason():
+        return intents.panel(include_reasons=True)["offers"]["manager"]["unavailable_reason"]
+
+    boot.write_record(activation, record)
+    assert cap_reason() is None
+    assert json.loads(activation.read_bytes()) == record
+    boot.write_record(activation, {})
+    assert cap_reason() is None
+    boot.write_record(activation, {**record, "trial": None})
+    assert cap_reason() == JOURNAL_LIMIT_REASON
+
+    # Active/maintenance transaction in journal MUST NOT misreport cap-full.
+    entries_active = {
+        **entries_127,
+        f"manager:{MAX_OFFERS:064x}": {
+            "digest": f"{MAX_OFFERS:064x}", "action": "UPGRADE", "state": "RUNNING", "transaction": None,
+        },
+    }
+    intents._write({
+        "schema": journal_schema,
+        "active": f"manager:{MAX_OFFERS:064x}",
+        "offers": entries_active,
+    })
+    v2_active = intents.handle({"schema": REQUEST_SCHEMA, "operation": OFFERS_WITH_REASONS_OPERATION})
+    assert v2_active["offers"]["manager"]["unavailable_reason"] is None
+
+    # Existing in-flight entry inside the 128-entry journal still resumes safely (CHECKED -> PREPARE).
+    in_flight_entries = dict(entries_127)
+    raw_offer = intents._offer("manager")
+    in_flight_entries[raw_offer.key] = {
+        "digest": raw_offer.digest, "action": "CHECK", "state": "CHECKED", "transaction": None,
+    }
+    assert len(in_flight_entries) == MAX_OFFERS
+    intents._write({"schema": journal_schema, "active": None, "offers": in_flight_entries})
+    v2_resume = intents.handle({"schema": REQUEST_SCHEMA, "operation": OFFERS_WITH_REASONS_OPERATION})
+    assert v2_resume["offers"]["manager"]["unavailable_reason"] is None
+    assert v2_resume["offers"]["manager"]["next_action"] == "PREPARE"
+    assert v2_resume["offers"]["manager"]["offer_id"] == offer_id
+
+
+def test_kf196_lost_ipc_receipt_shows_checking_message_until_readback_confirms_terminal() -> None:
+    from greenhouse_manager.runtime.t1_ota_manager import (
+        PRODUCT_INTENT_REASONS_SCHEMA,
+        PRODUCT_INTENT_REQUEST_SCHEMA,
+        OtaControlError,
+    )
+
+    offer_id = "a" * 64
+    panel_state: dict[str, object] = {
+        "schema": PRODUCT_INTENT_REASONS_SCHEMA,
+        "offers": {
+            "manager": {
+                "offer_id": offer_id, "release_id": "b" * 64, "target_tag": "2026.10.4",
+                "next_action": "UPGRADE", "last_result": None, "unavailable_reason": None,
+            },
+        },
+        "usb_eject_state": "NOT_BOUND",
+    }
+    status_state: dict[str, object] = _idle_product_snapshot().status
+
+    class FlakyIpcProvider:
+        def get_product_intent_panel(self):
+            return panel_state
+
+        def get_product_ota_status(self):
+            return status_state
+
+        def submit_product_intent(self, component: str, oid: str, action: str) -> None:
+            raise OtaControlError("ota_ipc_response_invalid")
+
+    provider = FlakyIpcProvider()
+    ota = T1OtaManager(
+        installed_version="2026.10.0",
+        manifest_provider=Provider(),
+        product_status_provider=provider,
+        product_intent_provider=provider,
+    )
+    surface = HomeAssistantUpdateSurface(system_id="system-001")
+    with pytest.raises(OtaControlError, match="ota_ipc_response_invalid"):
+        ota.handle_control(json.dumps({
+            "schema": PRODUCT_INTENT_REQUEST_SCHEMA,
+            "component": "manager", "offer_id": offer_id, "action": "UPGRADE",
+        }))
+
+    # Before host readback reflects persisted state, panel displays "正在核对升级结果".
+    p1 = ota.project()
+    assert p1.receipt_pending_component == "manager"
+    attrs1 = by_topic(surface.messages(
+        manifest=p1.manifest, status=p1.status, product_status=p1.product_status,
+        product_intents=p1.product_intents, receipt_pending_component=p1.receipt_pending_component,
+    ))["gh/v1/system-001/state/t1/homeassistant/ota/attributes"].payload
+    assert "正在核对升级结果" in attrs1["product_ota_message"]
+
+    # Once readback observes actual persisted terminal state (ROLLED_BACK), display reflects real outcome.
+    panel_state["offers"]["manager"]["next_action"] = None
+    panel_state["offers"]["manager"]["last_result"] = "ROLLED_BACK"
+    status_state = _idle_product_snapshot(manager_status="ROLLED_BACK").status
+    p2 = ota.project()
+    assert p2.receipt_pending_component is None
+    attrs2 = by_topic(surface.messages(
+        manifest=p2.manifest, status=p2.status, product_status=p2.product_status,
+        product_intents=p2.product_intents, receipt_pending_component=p2.receipt_pending_component,
+    ))["gh/v1/system-001/state/t1/homeassistant/ota/attributes"].payload
+    assert "正在核对升级结果" not in attrs2["product_ota_message"]
+    assert "已恢复升级前的版本" in attrs2["product_ota_message"]
+
+
+def test_kf196_mqtt_puback_loss_is_distinct_from_ipc_receipt_loss() -> None:
+    from unittest.mock import Mock
+
+    from greenhouse_manager.runtime.mqtt_service import ManagerMqttService
+    from greenhouse_manager.runtime.t1_ota_manager import PRODUCT_INTENT_REQUEST_SCHEMA, OtaControlError
+
+    # MQTT PUBACK loss (publish returns False) logs warning without triggering IPC receipt-pending state.
+    ota = T1OtaManager(installed_version="2026.10.0", manifest_provider=Provider())
+    service = Mock()
+    service.settings.system_id = "system-001"
+    service.ota_manager = ota
+    service._publish.return_value = False
+    service.settings.n3w_t1_ota_manifest_path = "manifest.json"
+    service.ha_update = HomeAssistantUpdateSurface(system_id="system-001")
+    ManagerMqttService._publish_ota_surface(service)
+    assert any(call.args[0].topic.endswith("/ota/attributes") for call in service._publish.call_args_list)
+
+    assert ota.project().receipt_pending_component is None
+    # Old-button replay with same-version manifest is rejected without mutating receipt_pending.
+    ota_same = T1OtaManager(
+        installed_version="2026.10.4",
+        manifest_provider=Provider(),
+        runtime_state_provider=Runtime("READY_TO_INSTALL"),
+    )
+    with pytest.raises(OtaControlError, match="ota_update_not_available"):
+        ota_same.handle_control(json.dumps({
+            "action": "INSTALL", "target_release_id": "homeassistant-2026.10.4",
+        }))
+    assert ota_same.project().receipt_pending_component is None
+    assert PRODUCT_INTENT_REQUEST_SCHEMA
+
+
+@pytest.mark.parametrize(("action", "prior"), [("PREPARE", "CHECKED"), ("INSTALL", "PREPARED")])
+@pytest.mark.parametrize("outcome", ["progress", "active", "removed", "replaced", "expired"])
+def test_kf196_multistep_uncertain_receipt(monkeypatch, action, prior, outcome):
+    from unittest.mock import Mock
+
+    from greenhouse_manager.runtime import t1_ota_manager as manager
+
+    clock = Mock()
+    clock.monotonic.return_value = 100
+    monkeypatch.setattr(manager, "time", clock)
+    provider = Mock()
+    offer = {"offer_id": "a" * 64, "last_result": prior, "next_action": action, "target_tag": "2026.10.4"}
+    offers = {"manager": offer}
+    provider.get_product_intent_panel.return_value = {"offers": offers, "usb_eject_state": "NOT_BOUND"}
+    provider.get_product_ota_status.return_value = _idle_product_snapshot().status
+    provider.submit_product_intent.side_effect = manager.OtaControlError("ota_ipc_response_invalid")
+    ota = T1OtaManager(installed_version="2026.10.0", manifest_provider=Provider(),
+                       product_status_provider=provider, product_intent_provider=provider)
+    with pytest.raises(manager.OtaControlError, match="ota_ipc_response_invalid"):
+        ota.handle_control(json.dumps({
+            "schema": manager.PRODUCT_INTENT_REQUEST_SCHEMA, "component": "manager",
+            "offer_id": offer["offer_id"], "action": action,
+        }))
+    surface = HomeAssistantUpdateSurface(system_id="system-001")
+    projection = ota.project()
+    assert projection.receipt_pending_component == "manager"
+    assert surface._product_message(
+        projection.product_status, projection.product_intents, receipt_pending_component="manager",
+    ) == "Manager 正在核对升级结果"
+    provider.get_product_ota_status.return_value = _idle_product_snapshot(active="broker").status
+    assert ota.project().receipt_pending_component is None
+    provider.get_product_ota_status.return_value = _idle_product_snapshot().status
+    assert ota.project().receipt_pending_component == "manager"
+    if outcome == "progress":
+        offer["last_result"] = "QUEUED"
+    elif outcome == "active":
+        provider.get_product_ota_status.return_value = _idle_product_snapshot(active="manager").status
+    elif outcome == "removed":
+        offers.clear()
+    elif outcome == "replaced":
+        offer["offer_id"] = "b" * 64
+    else:
+        clock.monotonic.return_value += 30
+    assert ota.project().receipt_pending_component is None
+    provider.get_product_ota_status.return_value = _idle_product_snapshot().status
+    provider.get_product_intent_panel.side_effect = manager.OtaControlError("ota_ipc_response_invalid")
+    assert ota.project().receipt_pending_component is None
+
+
+def test_kf196_render_missing_status_with_bounded_pending_receipt():
+    from datetime import timedelta
+
+    jinja2 = pytest.importorskip("jinja2")
+    surface = HomeAssistantUpdateSurface(system_id="system-001")
+    p = projection("DISCOVERED")
+    messages = by_topic(surface.messages(
+        manifest=p.manifest, status=p.status, receipt_pending_component="manager",
+    ))
+    attrs = messages["gh/v1/system-001/state/t1/homeassistant/ota/attributes"].payload
+    template = jinja2.Environment().from_string(
+        messages["homeassistant/sensor/n3w_t1_system_ota/config"].payload["value_template"]
+    )
+    observed = datetime.fromisoformat(attrs["receipt_pending_at"])
+
+    def timestamp(value, default=None):
+        if not value:
+            return default
+        return (value if isinstance(value, datetime) else datetime.fromisoformat(value)).timestamp()
+
+    def render(age):
+        return template.render(
+            value_json=attrs, now=lambda: observed + timedelta(seconds=age), as_timestamp=timestamp,
+        )
+
+    assert render(0) == "Manager 正在核对升级结果"
+    assert render(30) == "状态不可用"
+    del attrs["receipt_pending_at"]
+    attrs["product_ota_message"] = "Manager 升级成功"
+    assert render(0) == "状态不可用"

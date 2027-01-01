@@ -12,8 +12,11 @@ from typing import Any, cast
 from urllib.parse import urlsplit
 
 from .t1_ota_manager import (
+    JOURNAL_LIMIT_UNAVAILABLE_REASON,
     PRODUCT_INTENT_ACTIONS,
     PRODUCT_INTENT_COMPONENTS,
+    PRODUCT_INTENT_REASONS_OPERATION,
+    PRODUCT_INTENT_REASONS_SCHEMA,
     PRODUCT_INTENT_REQUEST_SCHEMA,
     PRODUCT_INTENT_SCHEMA,
     OtaControlError,
@@ -337,11 +340,30 @@ class UnixSocketOtaBridge:
             raise OtaControlError("ota_ipc_response_invalid") from error
 
     def get_product_intent_panel(self) -> ProductIntentPanel:
-        response = self._exchange({"schema": PRODUCT_INTENT_REQUEST_SCHEMA, "operation": "offers"})
+        response = self._exchange(
+            {"schema": PRODUCT_INTENT_REQUEST_SCHEMA, "operation": PRODUCT_INTENT_REASONS_OPERATION}
+        )
+        with_reasons = True
+        if (
+            isinstance(response, dict)
+            and response.get("schema") == RESPONSE_SCHEMA
+            and response.get("accepted") is False
+            and response.get("code") in {
+                "product_intent_fields_invalid",
+                "ha_ota_ipc_request_invalid",
+                "ha_ota_ipc_operation_invalid",
+            }
+        ):
+            response = self._exchange({"schema": PRODUCT_INTENT_REQUEST_SCHEMA, "operation": "offers"})
+            with_reasons = False
         error = "ota_product_intent_panel_invalid"
+        expected_schema = PRODUCT_INTENT_REASONS_SCHEMA if with_reasons else PRODUCT_INTENT_SCHEMA
+        expected_offer_keys = {"offer_id", "release_id", "target_tag", "next_action", "last_result"}
+        if with_reasons:
+            expected_offer_keys.add("unavailable_reason")
         if (
             not isinstance(response, dict) or set(response) != {"schema", "offers", "usb_eject_state"}
-            or response["schema"] != PRODUCT_INTENT_SCHEMA
+            or response["schema"] != expected_schema
             or response["usb_eject_state"] not in (
                 "NOT_BOUND", "UNKNOWN", "EJECT_NOT_VERIFIED", "SAFE_TO_REMOVE",
             )
@@ -351,7 +373,7 @@ class UnixSocketOtaBridge:
         for component, offer in response["offers"].items():
             if (
                 component not in PRODUCT_INTENT_COMPONENTS or not isinstance(offer, dict)
-                or set(offer) != {"offer_id", "release_id", "target_tag", "next_action", "last_result"}
+                or set(offer) != expected_offer_keys
                 or any(not isinstance(offer[key], str) or re.fullmatch(r"[0-9a-f]{64}", offer[key]) is None
                        for key in ("offer_id", "release_id"))
                 or not isinstance(offer["target_tag"], str)
@@ -360,6 +382,10 @@ class UnixSocketOtaBridge:
                 or offer["last_result"] not in (
                     None, "QUEUED", "RUNNING", "CHECKED", "PREPARED", "COMMITTED", "ROLLED_BACK",
                     "NEEDS_RECOVERY", "REJECTED", "OUTCOME_UNKNOWN",
+                )
+                or (
+                    with_reasons
+                    and offer["unavailable_reason"] not in (None, JOURNAL_LIMIT_UNAVAILABLE_REASON)
                 )
             ):
                 raise OtaControlError(error)
