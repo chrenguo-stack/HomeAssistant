@@ -1057,3 +1057,306 @@ def test_controlled_reboot_requires_old_boot_ssh_down_before_reboot_pending() ->
 
     assert reboot < down < pending
 
+
+def _build_kf201_factory_tar(
+    tmp_path: Path,
+    *,
+    head: str,
+    manager_image_id: str,
+    include_policy: bool = True,
+    policy_override: dict[str, object] | None = None,
+    include_outer_manifest: bool = True,
+    outer_manager_id: str | None = None,
+    swap_archives: bool = False,
+    tamper_companion: bool = False,
+    bad_policy_mode: int | None = None,
+    bad_pyz_mode: int | None = None,
+    extra_factory_file: bool = False,
+) -> Path:
+    import base64
+    import hashlib
+    import io
+    import json
+    import os
+    import tarfile
+
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    def _pub_b64() -> str:
+        key = Ed25519PrivateKey.generate().public_key().public_bytes(
+            serialization.Encoding.DER,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        return base64.b64encode(key).decode("ascii")
+
+    repo_root = Path(__file__).resolve().parents[2]
+    deploy_script = repo_root / "tools" / "n3w_t1_core_updater_ha_recovery_deploy.py"
+    stage = tmp_path / "stage"
+    factory_dir = stage / "ota-factory"
+    stage.mkdir(parents=True, exist_ok=True)
+
+    env = dict(os.environ)
+    if include_policy:
+        public_policy = {
+            "updater_version": "1.0.0",
+            "updater_trust": {
+                "schema": "gh.n3w-t1-core-updater-trust/1",
+                "public_key_der_base64": _pub_b64(),
+            },
+            "business_trust": {
+                "schema": "gh.n3w-t1-ota-release-trust/1",
+                "public_key_der_base64": _pub_b64(),
+                "base_url": "https://updates.example.test/n3w",
+                "minimum_index_sequence": 1,
+            },
+        }
+        env["N3W_T1_FACTORY_PUBLIC_POLICY"] = json.dumps(public_policy)
+    else:
+        env.pop("N3W_T1_FACTORY_PUBLIC_POLICY", None)
+
+    cmd = [
+        sys.executable,
+        str(deploy_script),
+        "--source-head",
+        head,
+        "--destination",
+        str(factory_dir),
+        "--factory-manager-image-id",
+        manager_image_id,
+    ]
+    if include_policy:
+        cmd.append("--require-activatable")
+    completed = subprocess.run(cmd, env=env, capture_output=True, text=True, check=True)
+    assert completed.returncode == 0
+
+    policy_path = stage / "ota-factory-policy.json"
+    if include_policy:
+        assert (policy_path.stat().st_mode & 0o777) == 0o600
+        if policy_override:
+            doc = json.loads(policy_path.read_text(encoding="utf-8"))
+            doc.update(policy_override)
+            policy_path.write_text(json.dumps(doc), encoding="utf-8")
+
+    if swap_archives:
+        lp = factory_dir / "launcher" / "launcher.pyz"
+        rp = factory_dir / "recovery" / "recovery.pyz"
+        lb, rb = lp.read_bytes(), rp.read_bytes()
+        lp.write_bytes(rb)
+        rp.write_bytes(lb)
+
+    if tamper_companion:
+        unit = factory_dir / "recovery" / "n3w-t1-ha-recovery-startup.service"
+        unit.write_bytes(unit.read_bytes() + b"\n# tampered\n")
+
+    if extra_factory_file:
+        (factory_dir / "rogue.txt").write_text("extra", encoding="utf-8")
+
+    inner_tar = tmp_path / "runtime-payload.tar.gz"
+    base_prefix = "runtime-source/opt/HomeAssistant/"
+    with tarfile.open(inner_tar, "w:gz") as archive:
+        if include_outer_manifest:
+            outer = {
+                "source_head": head,
+                "images": {
+                    "manager": {
+                        "platform": "linux/arm64",
+                        "image_id": outer_manager_id or manager_image_id,
+                    }
+                },
+            }
+            raw = json.dumps(outer).encode("utf-8")
+            info = tarfile.TarInfo("payload-manifest.json")
+            info.size = len(raw)
+            info.mode = 0o644
+            archive.addfile(info, io.BytesIO(raw))
+
+        for path in sorted(stage.rglob("*")):
+            rel = base_prefix + path.relative_to(stage).as_posix()
+            info = archive.gettarinfo(str(path), arcname=rel)
+            if path.is_dir():
+                info.mode = 0o755
+                archive.addfile(info)
+            else:
+                if path == policy_path:
+                    info.mode = bad_policy_mode if bad_policy_mode is not None else 0o600
+                elif path.suffix == ".pyz" and bad_pyz_mode is not None:
+                    info.mode = bad_pyz_mode
+                else:
+                    info.mode = 0o644
+                raw = path.read_bytes()
+                info.size = len(raw)
+                archive.addfile(info, io.BytesIO(raw))
+
+    inner_bytes = inner_tar.read_bytes()
+    inner_sha = hashlib.sha256(inner_bytes).hexdigest()
+    outer_tar = tmp_path / "release-payload.tar.gz"
+    with tarfile.open(outer_tar, "w:gz") as release_tar:
+        for arcname, data in (
+            ("runtime-payload.tar.gz", inner_bytes),
+            ("runtime-payload.sha256", f"{inner_sha}  runtime-payload.tar.gz\n".encode("ascii")),
+        ):
+            info = tarfile.TarInfo(arcname)
+            info.size = len(data)
+            info.mode = 0o644
+            release_tar.addfile(info, io.BytesIO(data))
+    return outer_tar
+
+
+def _repo_head(repo_root: Path) -> str:
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo_root, text=True).strip()
+
+
+def test_kf201_formal_delivery_requires_policy_while_dev_mode_keeps_review_only(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    repo_root = Path(__file__).resolve().parents[2]
+    deploy_script = repo_root / "tools" / "n3w_t1_core_updater_ha_recovery_deploy.py"
+    head = _repo_head(repo_root)
+    image_id = "sha256:" + "b" * 64
+    env = {k: v for k, v in os.environ.items() if k != "N3W_T1_FACTORY_PUBLIC_POLICY"}
+    (tmp_path / "formal").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "dev").mkdir(parents=True, exist_ok=True)
+
+    # Formal delivery (--require-activatable) MUST fail closed when policy is absent.
+    formal = subprocess.run(
+        [
+            sys.executable,
+            str(deploy_script),
+            "--source-head", head,
+            "--destination", str(tmp_path / "formal" / "ota-factory"),
+            "--factory-manager-image-id", image_id,
+            "--require-activatable",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert formal.returncode != 0
+    assert "factory_public_policy_missing" in formal.stderr
+
+    # Development mode (without --require-activatable) preserves REVIEW_ONLY behavior.
+    dev = subprocess.run(
+        [
+            sys.executable,
+            str(deploy_script),
+            "--source-head", head,
+            "--destination", str(tmp_path / "dev" / "ota-factory"),
+            "--factory-manager-image-id", image_id,
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "REVIEW_ONLY: missing factory public policy, activation unavailable" in dev.stderr
+    assert not (tmp_path / "dev" / "ota-factory-policy.json").exists()
+
+
+def test_kf201_f5_nested_factory_preflight_positive_and_isolated_recovery_pyz(
+    tmp_path: Path,
+) -> None:
+    import io
+    import tarfile
+
+    tool = load_tool()
+    repo_root = Path(__file__).resolve().parents[2]
+    head = _repo_head(repo_root)
+    image_id = "sha256:" + "d" * 64
+    tar_path = _build_kf201_factory_tar(tmp_path, head=head, manager_image_id=image_id)
+    tool._check_factory_payload(tar_path, head)
+
+    # Load preflight strictly from recovery.pyz under python -I (isolated mode).
+    rec_pyz = tmp_path / "extracted_recovery.pyz"
+    with tarfile.open(tar_path, "r:gz") as outer_archive:
+        inner_stream = outer_archive.extractfile("runtime-payload.tar.gz")
+        assert inner_stream is not None
+        inner_bytes = inner_stream.read()
+    with tarfile.open(fileobj=io.BytesIO(inner_bytes), mode="r:gz") as inner_archive:
+        member = inner_archive.getmember("runtime-source/opt/HomeAssistant/ota-factory/recovery/recovery.pyz")
+        stream = inner_archive.extractfile(member)
+        assert stream is not None
+        rec_pyz.write_bytes(stream.read())
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            (
+                "import sys, zipfile; "
+                "zf = zipfile.ZipFile(sys.argv[1]); "
+                "names = set(zf.namelist()); "
+                "assert '__main__.py' in names and 'n3w_t1_core_updater_ha_recovery_startup.py' in names; "
+                "assert 'n3w_t1_core_updater_bootstrap.py' in names"
+            ),
+            str(rec_pyz),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert probe.returncode == 0
+
+
+@pytest.mark.parametrize(
+    ("case", "kwargs", "expected_error"),
+    [
+        ("review_only_missing_policy", {"include_policy": False}, "factory_policy_missing"),
+        (
+            "invalid_ed25519_key",
+            {
+                "policy_override": {
+                    "updater_trust": {
+                        "schema": "gh.n3w-t1-core-updater-trust/1",
+                        "public_key_der_base64": "not-a-key",
+                    }
+                }
+            },
+            "factory_authority_invalid",
+        ),
+        ("invalid_semver", {"policy_override": {"updater_version": "../1"}}, "factory_authority_invalid"),
+        (
+            "non_https_url",
+            {
+                "policy_override": {
+                    "business_trust": {
+                        "schema": "gh.n3w-t1-ota-release-trust/1",
+                        "public_key_der_base64": "AAAA",
+                        "base_url": "http://updates.example.test/n3w",
+                        "minimum_index_sequence": 1,
+                    }
+                }
+            },
+            "factory_authority_invalid",
+        ),
+        ("outer_manager_mismatch", {"outer_manager_id": "sha256:" + "f" * 64}, "factory_authority_invalid"),
+        ("swapped_launcher_recovery", {"swap_archives": True}, "factory_program_drift"),
+        ("tampered_companion_unit", {"tamper_companion": True}, "factory_program_drift"),
+        ("extra_factory_file", {"extra_factory_file": True}, "factory_program_drift"),
+        ("policy_world_readable", {"bad_policy_mode": 0o644}, "factory_permissions_invalid"),
+        ("pyz_world_writable", {"bad_pyz_mode": 0o666}, "factory_permissions_invalid"),
+    ],
+)
+def test_kf201_f5_nested_factory_preflight_rejects_invalid_packages(
+    tmp_path: Path,
+    case: str,
+    kwargs: dict[str, object],
+    expected_error: str,
+) -> None:
+    tool = load_tool()
+    repo_root = Path(__file__).resolve().parents[2]
+    head = _repo_head(repo_root)
+    image_id = "sha256:" + "1" * 64
+    tar_path = _build_kf201_factory_tar(tmp_path / case, head=head, manager_image_id=image_id, **kwargs)
+    with pytest.raises(tool.ProductionExecutorError, match=expected_error):
+        tool._check_factory_payload(tar_path, head)
+
+
+def test_kf201_paho_mqtt_dependency_is_pinned_to_verified_2_2_series() -> None:
+    pyproject = (Path(__file__).resolve().parents[2] / "host" / "greenhouse-manager" / "pyproject.toml").read_text(
+        encoding="utf-8"
+    )
+    assert '"paho-mqtt>=2.2,<2.3"' in pyproject

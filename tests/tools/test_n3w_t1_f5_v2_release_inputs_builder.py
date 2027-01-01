@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import subprocess
 import sys
 import tarfile
 from pathlib import Path
@@ -32,7 +33,7 @@ builder = load(
     "n3w_t1_f5_v2_release_inputs_builder.py",
 )
 
-HEAD = "a" * 40
+HEAD = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
 TREE = "b" * 40
 
 
@@ -105,7 +106,13 @@ def profile_fixture(tmp_path: Path) -> Path:
     return path
 
 
-def f3_fixture(tmp_path: Path) -> Path:
+def f3_fixture(tmp_path: Path, *, include_policy=True, swap_archives=False) -> Path:
+    from test_n3w_t1_production_v2_executor import _build_kf201_factory_tar
+
+    image = "sha256:" + "d" * 64
+    _build_kf201_factory_tar(
+        tmp_path, head=HEAD, manager_image_id=image, include_policy=include_policy, swap_archives=swap_archives,
+    )
     root = tmp_path / "f3"
     root.mkdir()
     image_records = {}
@@ -150,11 +157,14 @@ def f3_fixture(tmp_path: Path) -> Path:
         "production_service_start": False,
         "board_access": False,
     }
+    image_records["manager"].update(image_id=image, platform="linux/arm64")
     runtime = root / "runtime-payload.tar.gz"
     payload_manifest = tmp_path / "payload-manifest.json"
     write_json(payload_manifest, manifest)
     with tarfile.open(runtime, "w:gz") as bundle:
         bundle.add(payload_manifest, arcname="payload-manifest.json")
+        for item in (tmp_path / "stage").iterdir():
+            bundle.add(item, arcname=f"runtime-source/opt/HomeAssistant/{item.name}")
         payload_tool = tmp_path / "n3w_t1_fresh_product_bootstrap.py"
         payload_tool.write_text("print('ok')\n", encoding="utf-8")
         bundle.add(
@@ -635,3 +645,18 @@ def test_rejects_control_report_manifest_digest_mismatch(
             source_head=HEAD,
             source_tree=TREE,
         )
+
+@pytest.mark.parametrize(("options", "reason"), [
+    ({"include_policy": False}, "factory_policy_missing"),
+    ({"swap_archives": True}, "factory_program_drift"),
+])
+def test_formal_inputs_reject_unusable_factory(tmp_path, monkeypatch, options, reason):
+    monkeypatch.setattr(builder, "_git", exact_git)
+    destination = tmp_path / "release-inputs"
+    with pytest.raises(builder.ReleaseInputsBuildError, match=reason):
+        builder.build_inputs(
+            repository_fixture(tmp_path), profile_fixture(tmp_path), f3_fixture(tmp_path, **options),
+            control_fixture(tmp_path, reboot=False), control_fixture(tmp_path, reboot=True), destination,
+            source_head=HEAD, source_tree=TREE, production_authority=True,
+        )
+    assert not destination.exists()

@@ -293,6 +293,19 @@ def build_release(
         raise
 
 
+def verify_factory_payload(payload: Path, source_head: str) -> None:
+    # The executor itself uses verify_release_directory at deployment time.
+    from n3w_t1_production_v2_executor import (
+        ProductionExecutorError,
+        _check_factory_payload,
+    )
+
+    try:
+        _check_factory_payload(payload, source_head)
+    except ProductionExecutorError as error:
+        raise ReleaseBuildError(str(error)) from error
+
+
 def verify_release_directory(destination: Path) -> dict[str, Any]:
     if destination.is_symlink() or not destination.is_dir():
         raise ReleaseBuildError("release_directory_invalid")
@@ -342,6 +355,7 @@ def verify_release_directory(destination: Path) -> dict[str, Any]:
             or _sha256(path) != record["sha256"]
         ):
             raise ReleaseBuildError(f"release_artifact_binding_invalid:{name}")
+    verify_factory_payload(artifacts_dir / "f3_payload", release["source_head"])
     return {
         "status": "PASS",
         "release_id": release["release_id"],
