@@ -793,60 +793,366 @@ def audit_fresh_dynsec_document(
     }
 
 
-def synchronize_ota_roles(
-    transport: DynsecTransport, *, system_id: str,
-) -> None:
-    """Idempotently ensure exact OTA ACLs on manager/homeassistant roles with readback and rollback."""
+OTA_ROLE_DIFF_SCHEMA = "gh.n3w.t1-ota-role-diff/1"
+OTA_ROLE_ROLLBACK_SCHEMA = "gh.n3w.t1-ota-role-rollback/1"
+OTA_ROLE_DRIFT_SCHEMA = "gh.n3w.t1-ota-role-drift/1"
+OTA_ROLE_SERVICES = ("manager", "homeassistant")
+
+
+class OtaRoleRollbackDriftError(FreshBrokerBootstrapError):
+    """Raised when live DynSec roles drifted concurrently and cannot be blindly reverted."""
+
+    def __init__(self, code: str, *, report: dict[str, Any]) -> None:
+        super().__init__(code)
+        self.code = code
+        self.report = report
+
+
+def _acl_tuple_to_dict(acl: tuple[str, str, bool, int]) -> dict[str, Any]:
+    acl_type, topic, allow, priority = acl
+    return {
+        "acltype": acl_type,
+        "topic": topic,
+        "allow": allow,
+        "priority": priority,
+    }
+
+
+def _parse_acl_entries(value: object) -> set[tuple[str, str, bool, int]]:
+    if not isinstance(value, list):
+        raise FreshBrokerBootstrapError("ota_role_diff_invalid")
+    parsed: set[tuple[str, str, bool, int]] = set()
+    for item in value:
+        if not isinstance(item, dict) or set(item) != {"acltype", "topic", "allow", "priority"}:
+            raise FreshBrokerBootstrapError("ota_role_diff_invalid")
+        acl_type = item["acltype"]
+        topic = item["topic"]
+        allow = item["allow"]
+        priority = item["priority"]
+        if (
+            not isinstance(acl_type, str)
+            or not isinstance(topic, str)
+            or not isinstance(allow, bool)
+            or not isinstance(priority, int)
+            or isinstance(priority, bool)
+        ):
+            raise FreshBrokerBootstrapError("ota_role_diff_invalid")
+        entry = (acl_type, topic, allow, priority)
+        if entry in parsed:
+            raise FreshBrokerBootstrapError("ota_role_diff_invalid")
+        parsed.add(entry)
+    return parsed
+
+
+def _read_ota_role_acls(
+    transport: DynsecTransport,
+    provisioner: DynsecProvisioner,
+    plan: ServiceIdentityPlan,
+) -> set[tuple[str, str, bool, int]]:
+    response = transport.execute(({"command": "getRole", "rolename": plan.role_name},))[0]
+    role = provisioner._detail(response, nested_key="role")
+    if role.get("rolename") != plan.role_name:
+        raise FreshBrokerBootstrapError("ota_role_binding_invalid")
+    return set(provisioner._acl_bindings(role.get("acls")))
+
+
+def _validate_ota_role_diff(
+    role_diff: dict[str, Any],
+    *,
+    system_id: str,
+) -> dict[
+    str,
+    tuple[
+        ServiceIdentityPlan,
+        set[tuple[str, str, bool, int]],
+        set[tuple[str, str, bool, int]],
+        set[tuple[str, str, bool, int]],
+    ],
+]:
+    from greenhouse_manager.runtime.service_identity_plan import ota_service_acls
+
+    if (
+        not isinstance(role_diff, dict)
+        or role_diff.get("schema") != OTA_ROLE_DIFF_SCHEMA
+        or role_diff.get("system_id") != system_id
+        or role_diff.get("secret_values_included") is not False
+    ):
+        raise FreshBrokerBootstrapError("ota_role_diff_invalid")
+    roles = role_diff.get("roles")
+    if not isinstance(roles, dict) or set(roles) != set(OTA_ROLE_SERVICES):
+        raise FreshBrokerBootstrapError("ota_role_diff_invalid")
+    validated: dict[
+        str,
+        tuple[
+            ServiceIdentityPlan,
+            set[tuple[str, str, bool, int]],
+            set[tuple[str, str, bool, int]],
+            set[tuple[str, str, bool, int]],
+        ],
+    ] = {}
+    for service in OTA_ROLE_SERVICES:
+        plan = build_service_identity_plan(system_id=system_id, service=service, generation=1)
+        entry = roles[service]
+        if not isinstance(entry, dict) or entry.get("rolename") != plan.role_name:
+            raise FreshBrokerBootstrapError("ota_role_diff_invalid")
+        original = _parse_acl_entries(entry.get("original_acls"))
+        existing_ota = _parse_acl_entries(entry.get("existing_ota_acls"))
+        added = _parse_acl_entries(entry.get("added_acls"))
+        expected_after = _parse_acl_entries(entry.get("expected_after_acls"))
+        allowed_ota = {
+            (a.acl_type, a.topic, a.allow, a.priority)
+            for a in ota_service_acls(system_id, service)
+        }
+        if (
+            not added <= allowed_ota
+            or not original.isdisjoint(added)
+            or existing_ota != (original & allowed_ota)
+            or expected_after != (original | added)
+        ):
+            raise FreshBrokerBootstrapError("ota_role_diff_invalid")
+        validated[service] = (plan, original, added, expected_after)
+    return validated
+
+
+def plan_ota_role_sync(
+    transport: DynsecTransport,
+    *,
+    system_id: str,
+) -> dict[str, Any]:
+    """Read back both service roles before mutation and compute the exact non-secret OTA diff."""
     from greenhouse_manager.runtime.service_identity_plan import ota_service_acls
 
     provisioner = DynsecProvisioner(transport)
-
-    def read(plan: ServiceIdentityPlan):
-        response = transport.execute(({"command": "getRole", "rolename": plan.role_name},))[0]
-        role = provisioner._detail(response, nested_key="role")
-        if role.get("rolename") != plan.role_name:
-            raise FreshBrokerBootstrapError("ota_role_binding_invalid")
-        return set(provisioner._acl_bindings(role.get("acls")))
-
-    changes = []
-    snapshots = {}
-    for service in ("manager", "homeassistant"):
+    roles: dict[str, dict[str, Any]] = {}
+    for service in OTA_ROLE_SERVICES:
         plan = build_service_identity_plan(system_id=system_id, service=service, generation=1)
         if not provisioner.inspect_plan(plan).client_matches:
             raise FreshBrokerBootstrapError("ota_role_client_invalid")
-        original = read(plan)
-        needed = {(a.acl_type, a.topic, a.allow, a.priority)
-                  for a in ota_service_acls(system_id, service)}
-        if any((k, t) == (kind, topic) and (k, t, allow, priority) not in needed
-               for k, t, allow, priority in original for kind, topic, _, _ in needed):
+        original = _read_ota_role_acls(transport, provisioner, plan)
+        needed = {
+            (a.acl_type, a.topic, a.allow, a.priority)
+            for a in ota_service_acls(system_id, service)
+        }
+        if any(
+            (k, t) == (kind, topic) and (k, t, allow, priority) not in needed
+            for k, t, allow, priority in original
+            for kind, topic, _, _ in needed
+        ):
             raise FreshBrokerBootstrapError("ota_role_conflict")
-        snapshots[service] = (plan, original, needed)
-        for kind, topic, allow, priority in sorted(needed - original):
-            changes.append((plan, {"rolename": plan.role_name, "acltype": kind,
-                                   "topic": topic, "allow": allow, "priority": priority}))
+        added = needed - original
+        existing_ota = original & needed
+        expected_after = original | needed
+        roles[service] = {
+            "rolename": plan.role_name,
+            "original_acls": [_acl_tuple_to_dict(a) for a in sorted(original)],
+            "existing_ota_acls": [_acl_tuple_to_dict(a) for a in sorted(existing_ota)],
+            "added_acls": [_acl_tuple_to_dict(a) for a in sorted(added)],
+            "expected_after_acls": [_acl_tuple_to_dict(a) for a in sorted(expected_after)],
+        }
+    return {
+        "schema": OTA_ROLE_DIFF_SCHEMA,
+        "system_id": system_id,
+        "secret_values_included": False,
+        "roles": roles,
+    }
 
-    attempted = []
+
+def synchronize_ota_roles(
+    transport: DynsecTransport,
+    *,
+    system_id: str,
+    expected_diff: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Idempotently ensure exact OTA ACLs on manager/homeassistant roles with readback and rollback."""
+    provisioner = DynsecProvisioner(transport)
+    diff = plan_ota_role_sync(transport, system_id=system_id)
+    validated = _validate_ota_role_diff(diff, system_id=system_id)
+
+    if expected_diff is not None:
+        expected_validated = _validate_ota_role_diff(expected_diff, system_id=system_id)
+        drifted_roles: dict[str, dict[str, Any]] = {}
+        for service in OTA_ROLE_SERVICES:
+            plan, live_original, _live_added, _live_after = validated[service]
+            _, exp_original, exp_added, _exp_after = expected_validated[service]
+            if live_original != exp_original:
+                drifted_roles[service] = {
+                    "rolename": plan.role_name,
+                    "missing_original": [_acl_tuple_to_dict(a) for a in sorted(exp_original - live_original)],
+                    "unexpected_extra": [_acl_tuple_to_dict(a) for a in sorted(live_original - exp_original)],
+                    "unrecovered_added": [_acl_tuple_to_dict(a) for a in sorted(live_original & exp_added)],
+                }
+        if drifted_roles:
+            raise OtaRoleRollbackDriftError(
+                "ota_role_external_drift",
+                report={
+                    "schema": OTA_ROLE_DRIFT_SCHEMA,
+                    "system_id": system_id,
+                    "secret_values_included": False,
+                    "roles": drifted_roles,
+                },
+            )
+
+    changes: list[tuple[str, ServiceIdentityPlan, dict[str, Any]]] = []
+    for service in OTA_ROLE_SERVICES:
+        plan, _original, added, _expected_after = validated[service]
+        for kind, topic, allow, priority in sorted(added):
+            changes.append(
+                (
+                    service,
+                    plan,
+                    {
+                        "rolename": plan.role_name,
+                        "acltype": kind,
+                        "topic": topic,
+                        "allow": allow,
+                        "priority": priority,
+                    },
+                )
+            )
+
+    attempted: list[tuple[str, ServiceIdentityPlan, dict[str, Any]]] = []
     try:
-        for plan, item in changes:
-            attempted.append((plan, item))
+        for service, plan, item in changes:
+            attempted.append((service, plan, item))
             transport.execute(({"command": "addRoleACL", **item},))
-        for plan, original, needed in snapshots.values():
-            if read(plan) != original | needed:
+        for plan, _original, _added, expected_after in validated.values():
+            if _read_ota_role_acls(transport, provisioner, plan) != expected_after:
                 raise FreshBrokerBootstrapError("ota_role_readback_failed")
     except BaseException:
-        for plan, item in reversed(attempted):
-            if (item["acltype"], item["topic"], True, 100) in read(plan):
-                transport.execute(({"command": "removeRoleACL", **item},))
-        for plan, original, _ in snapshots.values():
-            if read(plan) != original:
+        attempted_by_service: dict[str, set[tuple[str, str, bool, int]]] = {
+            service: set() for service in OTA_ROLE_SERVICES
+        }
+        for service, _plan, item in attempted:
+            attempted_by_service[service].add(
+                (item["acltype"], item["topic"], item["allow"], item["priority"])
+            )
+        drifted_roles = {}
+        live_by_service: dict[str, set[tuple[str, str, bool, int]]] = {}
+        for service in OTA_ROLE_SERVICES:
+            plan, original, _added, _expected_after = validated[service]
+            current = _read_ota_role_acls(transport, provisioner, plan)
+            live_by_service[service] = current
+            allowed_envelope = original | attempted_by_service[service]
+            missing_original = original - current
+            unexpected_extra = current - allowed_envelope
+            if missing_original or unexpected_extra:
+                drifted_roles[service] = {
+                    "rolename": plan.role_name,
+                    "missing_original": [_acl_tuple_to_dict(a) for a in sorted(missing_original)],
+                    "unexpected_extra": [_acl_tuple_to_dict(a) for a in sorted(unexpected_extra)],
+                    "unrecovered_added": [
+                        _acl_tuple_to_dict(a)
+                        for a in sorted(current & attempted_by_service[service])
+                    ],
+                }
+        if drifted_roles:
+            raise OtaRoleRollbackDriftError(
+                "ota_role_external_drift",
+                report={
+                    "schema": OTA_ROLE_DRIFT_SCHEMA,
+                    "system_id": system_id,
+                    "secret_values_included": False,
+                    "roles": drifted_roles,
+                },
+            ) from None
+        for service, plan, item in reversed(attempted):
+            entry = (item["acltype"], item["topic"], item["allow"], item["priority"])
+            if entry in live_by_service[service]:
+                transport.execute(
+                    (
+                        {
+                            "command": "removeRoleACL",
+                            "rolename": plan.role_name,
+                            "acltype": item["acltype"],
+                            "topic": item["topic"],
+                        },
+                    )
+                )
+                live_by_service[service].discard(entry)
+        for plan, original, _added, _expected_after in validated.values():
+            if _read_ota_role_acls(transport, provisioner, plan) != original:
                 raise FreshBrokerBootstrapError("ota_role_rollback_unverified") from None
         raise
+    return diff
 
 
-def sync_factory_roles(
-    system_id: str, *, broker_host: str | None = None, broker_port: int = 8883,
-) -> None:
-    """One-shot delivery helper. Only the installer supplies the local admin socket inputs."""
+def rollback_ota_roles(
+    transport: DynsecTransport,
+    *,
+    system_id: str,
+    role_diff: dict[str, Any],
+    allow_partial_applied: bool = False,
+) -> dict[str, Any]:
+    """Safely revert only provably added OTA ACLs after verifying no concurrent external drift."""
+    provisioner = DynsecProvisioner(transport)
+    validated = _validate_ota_role_diff(role_diff, system_id=system_id)
+
+    drifted_roles: dict[str, dict[str, Any]] = {}
+    to_remove: dict[str, list[tuple[str, str, bool, int]]] = {}
+    for service in OTA_ROLE_SERVICES:
+        plan, original, added, expected_after = validated[service]
+        client_matches = provisioner.inspect_plan(plan).client_matches
+        current = _read_ota_role_acls(transport, provisioner, plan)
+        missing_original = sorted(original - current)
+        unexpected_extra = sorted(current - expected_after)
+        missing_added = sorted(added - current) if not allow_partial_applied else []
+        unrecovered_added = sorted(current & added)
+        if not client_matches or missing_original or unexpected_extra or missing_added:
+            drifted_roles[service] = {
+                "rolename": plan.role_name,
+                "client_matches": client_matches,
+                "missing_original": [_acl_tuple_to_dict(a) for a in missing_original],
+                "unexpected_extra": [_acl_tuple_to_dict(a) for a in unexpected_extra],
+                "missing_added": [_acl_tuple_to_dict(a) for a in missing_added],
+                "unrecovered_added": [_acl_tuple_to_dict(a) for a in unrecovered_added],
+            }
+        to_remove[service] = unrecovered_added
+
+    if drifted_roles:
+        raise OtaRoleRollbackDriftError(
+            "ota_role_external_drift",
+            report={
+                "schema": OTA_ROLE_DRIFT_SCHEMA,
+                "system_id": system_id,
+                "secret_values_included": False,
+                "roles": drifted_roles,
+            },
+        )
+
+    for service in OTA_ROLE_SERVICES:
+        plan, _original, _added, _expected_after = validated[service]
+        for acl_type, topic, _allow, _priority in to_remove[service]:
+            transport.execute(
+                (
+                    {
+                        "command": "removeRoleACL",
+                        "rolename": plan.role_name,
+                        "acltype": acl_type,
+                        "topic": topic,
+                    },
+                )
+            )
+
+    for service in OTA_ROLE_SERVICES:
+        plan, original, _added, _expected_after = validated[service]
+        if _read_ota_role_acls(transport, provisioner, plan) != original:
+            raise FreshBrokerBootstrapError("ota_role_rollback_unverified")
+
+    return {
+        "schema": OTA_ROLE_ROLLBACK_SCHEMA,
+        "system_id": system_id,
+        "restored": True,
+        "removed_counts": {service: len(to_remove[service]) for service in OTA_ROLE_SERVICES},
+        "secret_values_included": False,
+    }
+
+
+def _run_with_factory_dynsec(
+    operation: Callable[[DynsecTransport], dict[str, Any]],
+    *,
+    broker_host: str | None = None,
+    broker_port: int = 8883,
+) -> dict[str, Any]:
     import os
     import threading
 
@@ -868,7 +1174,61 @@ def sync_factory_roles(
     try:
         if not ready.wait(10):
             raise FreshBrokerBootstrapError("ota_role_connection_failed")
-        synchronize_ota_roles(transport, system_id=system_id)
+        return operation(transport)
     finally:
         client.disconnect()
         client.loop_stop()
+
+
+def plan_factory_roles(
+    system_id: str,
+    *,
+    broker_host: str | None = None,
+    broker_port: int = 8883,
+) -> dict[str, Any]:
+    """Read-only one-shot helper that returns the non-secret OTA role diff before mutation."""
+    return _run_with_factory_dynsec(
+        lambda transport: plan_ota_role_sync(transport, system_id=system_id),
+        broker_host=broker_host,
+        broker_port=broker_port,
+    )
+
+
+def sync_factory_roles(
+    system_id: str,
+    *,
+    broker_host: str | None = None,
+    broker_port: int = 8883,
+    expected_diff: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """One-shot delivery helper. Only the installer supplies the local admin socket inputs."""
+    return _run_with_factory_dynsec(
+        lambda transport: synchronize_ota_roles(
+            transport,
+            system_id=system_id,
+            expected_diff=expected_diff,
+        ),
+        broker_host=broker_host,
+        broker_port=broker_port,
+    )
+
+
+def rollback_factory_roles(
+    system_id: str,
+    role_diff: dict[str, Any],
+    *,
+    allow_partial_applied: bool = False,
+    broker_host: str | None = None,
+    broker_port: int = 8883,
+) -> dict[str, Any]:
+    """One-shot rollback helper that reverts only provably added OTA ACLs with drift checks."""
+    return _run_with_factory_dynsec(
+        lambda transport: rollback_ota_roles(
+            transport,
+            system_id=system_id,
+            role_diff=role_diff,
+            allow_partial_applied=allow_partial_applied,
+        ),
+        broker_host=broker_host,
+        broker_port=broker_port,
+    )

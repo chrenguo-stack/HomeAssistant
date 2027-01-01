@@ -555,6 +555,7 @@ def test_activation_preflight_is_read_only(package, tmp_path, monkeypatch, fault
     deploy.install(staged, digest, root=root, systemctl=manager)
     path = root / IPC_SOCKET.relative_to("/")
     path.parent.mkdir(parents=True)
+    path.parent.chmod(0o755)
     path.touch()
     original_lstat = Path.lstat
 
@@ -713,6 +714,7 @@ def test_materialize_candidate_is_bound_and_retryable(tmp_path, monkeypatch, fau
     root = tmp_path / "host"
     outbound = root / IPC_SOCKET.parent.relative_to("/")
     outbound.mkdir(parents=True)
+    outbound.chmod(0o755)
     store = HaUsbStateStore(root / deploy.STATE_ROOT_V2.relative_to("/"))
     public_manifest, pin = outbound / APPROVED_MANIFEST, store.root / RELEASE_PIN
     runtime = SimpleNamespace(
@@ -1288,3 +1290,547 @@ def test_public_install_rejects_directory_drift(package, tmp_path):
     with pytest.raises(UpdaterError, match="directory_invalid"):
         deploy.install(staged, digest, root=root, systemctl=Systemd(root))
     assert not list(target.iterdir())
+
+
+def _sample_role_diff(system_id: str = "fixture", *, added: bool = True) -> dict:
+    mgr_orig = [
+        {"acltype": "publishClientSend", "topic": f"gh/v1/{system_id}/state/#", "allow": True, "priority": 100},
+    ]
+    ha_orig = [
+        {"acltype": "publishClientSend", "topic": "homeassistant/status", "allow": True, "priority": 100},
+    ]
+    mgr_added = [
+        {
+            "acltype": "publishClientSend",
+            "topic": "homeassistant/update/n3w_t1_homeassistant/config",
+            "allow": True,
+            "priority": 100,
+        },
+    ] if added else []
+    ha_added = [
+        {
+            "acltype": "publishClientSend",
+            "topic": f"gh/v1/{system_id}/control/t1/homeassistant/ota",
+            "allow": True,
+            "priority": 100,
+        },
+    ] if added else []
+    return {
+        "schema": deploy.OTA_ROLE_DIFF_SCHEMA,
+        "system_id": system_id,
+        "secret_values_included": False,
+        "roles": {
+            "manager": {
+                "rolename": f"gh-service-{system_id}-manager",
+                "original_acls": mgr_orig,
+                "existing_ota_acls": [],
+                "added_acls": mgr_added,
+                "expected_after_acls": mgr_orig + mgr_added,
+            },
+            "homeassistant": {
+                "rolename": f"gh-service-{system_id}-homeassistant",
+                "original_acls": ha_orig,
+                "existing_ota_acls": [],
+                "added_acls": ha_added,
+                "expected_after_acls": ha_orig + ha_added,
+            },
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "preflight_before_sync",
+        "sync_failure",
+        "post_sync_ipc_failure",
+        "post_sync_monitoring_failure",
+        "rollback_failure",
+        "external_drift",
+        "reentry_syncing",
+        "reentry_applied",
+        "reentry_rolling_back",
+        "reentry_drift",
+        "corrupt_diff_file",
+    ],
+)
+def test_factory_role_sync_ordering_and_stepwise_fault_injection(factory, monkeypatch, fault):
+    """Step-by-step KF-190 fault injection for preflight ordering, sync, IPC, monitoring, rollback, drift, and re-entry."""
+    import n3w_t1_core_updater_bootstrap as boot
+
+    folder, policy, root, image = factory
+    active = root / deploy.COMPOSE.relative_to("/")
+    active.parent.mkdir(parents=True)
+    base_compose = (REPO / deploy.BASE_COMPOSE).read_bytes()
+    active.write_bytes(base_compose)
+    config_path = root / deploy.ACTIVE_HA_CONFIG.removeprefix("/")
+    config_path.parent.mkdir(parents=True)
+    config_path.write_bytes((REPO / deploy.BASE_HA_CONFIG).read_bytes())
+    config_path.chmod(0o644)
+    ref = "local/n3w-homeassistant:2026.10.0-01234567"
+    env_path = root / deploy.COMPOSE_ENV.relative_to("/")
+    env_path.write_text(
+        f"GH_HOMEASSISTANT_IMAGE={ref}\nGH_MANAGER_IMAGE=local/greenhouse-manager:fixture\n"
+        "GH_SYSTEM_ID=fixture\nGH_BROKER_IMAGE=local/n3w-mosquitto:fixture\n"
+    )
+    original_env = env_path.read_bytes()
+
+    base_rendered = {
+        "services": {
+            "manager": {"environment": {"GH_SYSTEM_ID": "fixture"}, "volumes": [], "image": "local/greenhouse-manager:fixture"},
+            "broker": {"image": "local/n3w-mosquitto:fixture"},
+            "homeassistant": {
+                "image": ref,
+                "volumes": [{
+                    "type": "bind", "source": deploy.ACTIVE_HA_CONFIG,
+                    "target": deploy.HA_CONFIG_TARGET, "read_only": True,
+                }],
+            },
+        }
+    }
+    candidate_rendered = copy.deepcopy(base_rendered)
+    candidate_rendered["services"]["manager"]["environment"].update(deploy._candidate_settings("2026.10.0"))
+    candidate_rendered["services"]["manager"]["volumes"] = [{
+        "type": "bind", "source": str(IPC_SOCKET.parent), "target": str(IPC_SOCKET.parent),
+        "read_only": True, "bind": {"create_host_path": False},
+    }]
+    ha_c = candidate_rendered["services"]["homeassistant"]
+    ha_c["environment"] = {"GH_SYSTEM_ID": "fixture"}
+    ha_c["volumes"][0]["source"] = f"/{deploy.DESTINATIONS[deploy.MONITORING_CONFIG]}"
+    ha_c["volumes"].append({
+        "type": "bind", "source": str(deploy.MONITORING_DESTINATION), "target": deploy.MONITORING_TARGET,
+        "read_only": True, "bind": {"create_host_path": False},
+    })
+
+    def render(path, *, predecessor_version=None):
+        if "GH_N3W_T1_OTA_ENABLED" in path.read_text():
+            return copy.deepcopy(candidate_rendered)
+        return copy.deepcopy(base_rendered)
+
+    units = Systemd(root)
+    sock = root / IPC_SOCKET.relative_to("/")
+    sock.parent.mkdir(parents=True)
+    sock.parent.chmod(0o755)
+    sock.touch()
+    real_lstat = Path.lstat
+    monkeypatch.setattr(
+        Path, "lstat",
+        lambda p: SimpleNamespace(
+            st_mode=stat.S_IFSOCK | 0o660, st_uid=os.geteuid(), st_gid=deploy.MANAGER_PEER_UID,
+        ) if p == sock else real_lstat(p),
+    )
+
+    events = []
+    probe_count = [0]
+
+    def systemctl(*args, **kwargs):
+        if args[0] == "enable":
+            units.enabled.add(args[1])
+        elif args[0] == "start":
+            return ""
+        elif args[0] == "show":
+            if deploy.IPC_SERVICE_UNIT in args:
+                return "Type=notify\nActiveState=active\nSubState=running\nResult=success\nMainPID=4242\n"
+            return "listening"
+        else:
+            return units(*args, **kwargs)
+
+    def probe(argv, **kwargs):
+        probe_count[0] += 1
+        events.append(f"probe:{probe_count[0]}")
+        if fault == "post_sync_ipc_failure" and probe_count[0] == 2:
+            raise UpdaterError("factory_ipc_not_ready")
+
+    monkeypatch.setattr(boot.HostRuntime, "_run", staticmethod(probe))
+    binding = {"images": {n: {"reference": spec["image"]} for n, spec in base_rendered["services"].items()}}
+    proof = SimpleNamespace(
+        verdict="FAIL" if fault in {"post_sync_monitoring_failure", "rollback_failure", "external_drift"} else "PASS",
+        sha256="a" * 64,
+    )
+    runtime = SimpleNamespace(
+        _runtime=lambda name: {"image_ref": ref, "image_id": image},
+        image_binding_modes_v2=lambda: {"homeassistant": "dynamic"},
+        capture_start_binding=lambda doc: copy.deepcopy(binding),
+        candidate_manager_monitoring_self_test_available=lambda: fault != "preflight_before_sync",
+        stop_services=lambda: events.append("stop"),
+        start_services=lambda **opts: events.append("start"),
+        _replace_product_file=lambda path, data, **opts: (events.append(f"replace:{path.name}"), path.write_bytes(data))[1],
+        acceptance_observer=lambda: SimpleNamespace(run_monitoring_self_test=lambda: proof),
+    )
+
+    diff = _sample_role_diff("fixture", added=True)
+    state = root / deploy.STATE_ROOT_V2.relative_to("/")
+    diff_file = state / deploy.FACTORY_ROLE_DIFF_RECORD
+
+    if fault in {"reentry_syncing", "reentry_applied", "reentry_rolling_back", "reentry_drift", "corrupt_diff_file"}:
+        state.mkdir(parents=True, mode=0o700)
+        os.chmod(state, 0o700)
+        if fault == "corrupt_diff_file":
+            diff_file.write_text("{corrupt")
+            diff_file.chmod(0o600)
+        else:
+            phase = {
+                "reentry_syncing": "syncing",
+                "reentry_applied": "applied",
+                "reentry_rolling_back": "rolling_back",
+                "reentry_drift": "applied",
+            }[fault]
+            deploy._write_factory_role_diff(state, system_id="fixture", phase=phase, role_diff=diff)
+
+    def plan_cb(img, sid):
+        events.append("plan")
+        return copy.deepcopy(diff)
+
+    def sync_cb(img, sid):
+        events.append("sync")
+        assert diff_file.is_file() and stat.S_IMODE(diff_file.stat().st_mode) == 0o600
+        if fault == "sync_failure":
+            raise UpdaterError("factory_role_sync_failed")
+        return copy.deepcopy(diff)
+
+    rollback_calls = []
+
+    def rollback_cb(img, sid, role_diff, *, allow_partial_applied=False):
+        events.append(f"rollback:{allow_partial_applied}")
+        rollback_calls.append((sid, allow_partial_applied, role_diff))
+        if fault == "rollback_failure":
+            raise RuntimeError("broker_unreachable")
+        if fault in {"external_drift", "reentry_drift"}:
+            err = RuntimeError("ota_role_external_drift")
+            err.code = "ota_role_external_drift"
+            err.report = {"schema": "gh.n3w.t1-ota-role-drift/1", "roles": {"manager": {"unexpected_extra": ["x"]}}}
+            raise err
+        return {"restored": True, "system_id": sid, "removed_counts": {"manager": 1, "homeassistant": 1}}
+
+    def run_install():
+        return deploy.install_factory(
+            folder, policy, root=root, machine="arm64", runtime=runtime,
+            systemctl=systemctl, render=render,
+            plan_roles=plan_cb, sync_roles=sync_cb, rollback_roles=rollback_cb,
+        )
+
+    if fault == "preflight_before_sync":
+        with pytest.raises(UpdaterError, match="manager_monitoring_self_test_required"):
+            run_install()
+        assert "plan" not in events and "sync" not in events and not rollback_calls
+        assert not diff_file.exists()
+        return
+
+    if fault == "corrupt_diff_file":
+        with pytest.raises(UpdaterError, match="factory_role_diff_invalid"):
+            run_install()
+        assert "plan" not in events and "sync" not in events
+        return
+
+    if fault == "sync_failure":
+        with pytest.raises(UpdaterError, match="factory_role_sync_failed"):
+            run_install()
+        assert len(rollback_calls) == 1 and rollback_calls[0][1] is True
+        assert not diff_file.exists()
+        return
+
+    if fault in {"post_sync_ipc_failure", "post_sync_monitoring_failure"}:
+        expected = "factory_ipc_not_ready" if fault == "post_sync_ipc_failure" else "monitoring_self_test_failed"
+        with pytest.raises(UpdaterError, match=expected):
+            run_install()
+        # Operational entrypoints withdrawn & restored BEFORE role rollback!
+        assert active.read_bytes() == base_compose
+        assert env_path.read_bytes() == original_env
+        assert len(rollback_calls) == 1 and rollback_calls[0][1] is False
+        assert events.index("rollback:False") > events.index("start")
+        assert events[-1] == "rollback:False"
+        assert not diff_file.exists()
+        return
+
+    if fault == "rollback_failure":
+        with pytest.raises(UpdaterError, match="factory_role_rollback_failed") as exc:
+            run_install()
+        assert "monitoring_self_test_failed" in str(exc.value.__cause__)
+        assert diff_file.is_file()
+        assert json.loads(diff_file.read_text())["phase"] == "rolling_back"
+        return
+
+    if fault in {"external_drift", "reentry_drift"}:
+        with pytest.raises(UpdaterError, match="factory_role_external_drift") as exc:
+            run_install()
+        assert getattr(exc.value, "drift_report", None) is not None
+        assert diff_file.is_file()
+        if fault == "reentry_drift":
+            assert "plan" not in events and "sync" not in events
+        return
+
+    # Re-entry recovery paths: reconcile interrupted diff BEFORE running new plan/sync, then activate cleanly!
+    result = run_install()
+    assert result["status"] == "CANDIDATE_RUNTIME_ACTIVATED"
+    expected_partial = fault != "reentry_applied"
+    assert len(rollback_calls) == 1 and rollback_calls[0][1] is expected_partial
+    assert events.index(f"rollback:{expected_partial}") < events.index("plan")
+    assert not diff_file.exists()
+
+
+def test_factory_role_docker_helpers_and_error_codes(monkeypatch):
+    diff = _sample_role_diff("fixture", added=True)
+    seen = []
+
+    def fake_run(cmd, **kwargs):
+        seen.append((cmd, kwargs))
+        script = cmd[cmd.index("-c") + 1]
+        if "plan_factory_roles" in script:
+            return SimpleNamespace(returncode=0, stdout=json.dumps(diff), stderr="")
+        if "sync_factory_roles" in script:
+            assert json.loads(kwargs["input"]) == diff
+            return SimpleNamespace(returncode=0, stdout=json.dumps(diff), stderr="")
+        if "rollback_factory_roles" in script:
+            if cmd[-1] == "1":
+                payload = {"error": "ota_role_external_drift", "report": {"roles": {"manager": {}}}}
+                return SimpleNamespace(returncode=3, stdout="", stderr=json.dumps(payload))
+            return SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps({"restored": True, "system_id": "fixture", "removed_counts": {"manager": 1, "homeassistant": 1}}),
+                stderr="",
+            )
+        raise AssertionError(cmd)
+
+    monkeypatch.setattr(deploy.subprocess, "run", fake_run)
+    assert deploy._plan_factory_roles("sha256:" + "a" * 64, "fixture") == diff
+    assert deploy._sync_factory_roles("sha256:" + "a" * 64, "fixture", expected_diff=diff) == diff
+    assert deploy._rollback_factory_roles("sha256:" + "a" * 64, "fixture", diff, allow_partial_applied=False)["restored"] is True
+    with pytest.raises(UpdaterError, match="factory_role_external_drift") as exc:
+        deploy._rollback_factory_roles("sha256:" + "a" * 64, "fixture", diff, allow_partial_applied=True)
+    assert exc.value.drift_report == {"roles": {"manager": {}}}
+    for code in (
+        "factory_role_diff_invalid",
+        "factory_role_external_drift",
+        "factory_role_rollback_failed",
+        "factory_role_rollback_unverified",
+    ):
+        assert deploy._factory_error_code(UpdaterError(code), "fallback") == code
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "applied_pass",
+        "applied_monitoring_fail",
+        "applied_external_drift",
+        "applied_partial_missing",
+        "syncing",
+        "rolling_back",
+        "clean_enabled_adds_then_monitoring_fails",
+    ],
+)
+def test_factory_enabled_reentry_pending_role_diff_closure(factory, monkeypatch, scenario):
+    """Enabled-host re-entry must verify existing applied diffs read-only without overwriting them."""
+    import n3w_t1_core_updater_bootstrap as boot
+
+    folder, policy, root, image = factory
+    active = root / deploy.COMPOSE.relative_to("/")
+    active.parent.mkdir(parents=True)
+    active.write_bytes((REPO / deploy.BASE_COMPOSE).read_bytes())
+    config_path = root / deploy.ACTIVE_HA_CONFIG.removeprefix("/")
+    config_path.parent.mkdir(parents=True)
+    config_path.write_bytes((REPO / deploy.BASE_HA_CONFIG).read_bytes())
+    config_path.chmod(0o644)
+    ref = "local/n3w-homeassistant:2026.10.0-01234567"
+    env_path = root / deploy.COMPOSE_ENV.relative_to("/")
+    env_path.write_text(
+        f"GH_HOMEASSISTANT_IMAGE={ref}\nGH_MANAGER_IMAGE=local/greenhouse-manager:fixture\n"
+        "GH_SYSTEM_ID=fixture\nGH_BROKER_IMAGE=local/n3w-mosquitto:fixture\n"
+    )
+
+    base_rendered = {
+        "services": {
+            "manager": {"environment": {"GH_SYSTEM_ID": "fixture"}, "volumes": [], "image": "local/greenhouse-manager:fixture"},
+            "broker": {"image": "local/n3w-mosquitto:fixture"},
+            "homeassistant": {
+                "image": ref,
+                "volumes": [{
+                    "type": "bind", "source": deploy.ACTIVE_HA_CONFIG,
+                    "target": deploy.HA_CONFIG_TARGET, "read_only": True,
+                }],
+            },
+        }
+    }
+    candidate_rendered = copy.deepcopy(base_rendered)
+    candidate_rendered["services"]["manager"]["environment"].update(deploy._candidate_settings("2026.10.0"))
+    candidate_rendered["services"]["manager"]["volumes"] = [{
+        "type": "bind", "source": str(IPC_SOCKET.parent), "target": str(IPC_SOCKET.parent),
+        "read_only": True, "bind": {"create_host_path": False},
+    }]
+    ha_c = candidate_rendered["services"]["homeassistant"]
+    ha_c["environment"] = {"GH_SYSTEM_ID": "fixture"}
+    ha_c["volumes"][0]["source"] = f"/{deploy.DESTINATIONS[deploy.MONITORING_CONFIG]}"
+    ha_c["volumes"].append({
+        "type": "bind", "source": str(deploy.MONITORING_DESTINATION), "target": deploy.MONITORING_TARGET,
+        "read_only": True, "bind": {"create_host_path": False},
+    })
+
+    def render(path, *, predecessor_version=None):
+        if "GH_N3W_T1_OTA_ENABLED" in path.read_text():
+            return copy.deepcopy(candidate_rendered)
+        return copy.deepcopy(base_rendered)
+
+    units = Systemd(root)
+    sock = root / IPC_SOCKET.relative_to("/")
+    sock.parent.mkdir(parents=True)
+    sock.parent.chmod(0o755)
+    sock.touch()
+    real_lstat = Path.lstat
+    monkeypatch.setattr(
+        Path, "lstat",
+        lambda p: SimpleNamespace(
+            st_mode=stat.S_IFSOCK | 0o660, st_uid=os.geteuid(), st_gid=deploy.MANAGER_PEER_UID,
+        ) if p == sock else real_lstat(p),
+    )
+
+    def systemctl(*args, **kwargs):
+        if args[0] == "enable":
+            units.enabled.add(args[1])
+        elif args[0] == "start":
+            return ""
+        elif args[0] == "show":
+            if deploy.IPC_SERVICE_UNIT in args:
+                return "Type=notify\nActiveState=active\nSubState=running\nResult=success\nMainPID=4242\n"
+            return "listening"
+        else:
+            return units(*args, **kwargs)
+
+    monkeypatch.setattr(boot.HostRuntime, "_run", staticmethod(lambda *a, **kw: None))
+    binding = {"images": {n: {"reference": spec["image"]} for n, spec in base_rendered["services"].items()}}
+    proof = SimpleNamespace(verdict="PASS", sha256="a" * 64)
+    events = []
+    in_reentry = [False]
+
+    def run_monitoring():
+        events.append("monitoring")
+        if in_reentry[0] and scenario == "applied_pass":
+            assert diff_file.read_bytes() == original_diff_bytes
+        return proof
+
+    runtime = SimpleNamespace(
+        _runtime=lambda name: {"image_ref": ref, "image_id": image},
+        image_binding_modes_v2=lambda: {"homeassistant": "dynamic"},
+        capture_start_binding=lambda doc: copy.deepcopy(binding),
+        candidate_manager_monitoring_self_test_available=lambda: True,
+        stop_services=lambda: None,
+        start_services=lambda **opts: None,
+        _replace_product_file=lambda path, data, **opts: path.write_bytes(data),
+        acceptance_observer=lambda: SimpleNamespace(run_monitoring_self_test=run_monitoring),
+    )
+
+    # First activate cleanly so host is registered and enabled=True.
+    initial_diff = _sample_role_diff("fixture", added=True)
+    assert deploy.install_factory(
+        folder, policy, root=root, machine="arm64", runtime=runtime,
+        systemctl=systemctl, render=render,
+        plan_roles=lambda img, sid: copy.deepcopy(initial_diff),
+        sync_roles=lambda img, sid: copy.deepcopy(initial_diff),
+        rollback_roles=lambda *a, **kw: pytest.fail("unexpected rollback during initial activation"),
+    )["status"] == "CANDIDATE_RUNTIME_ACTIVATED"
+
+    state = root / deploy.STATE_ROOT_V2.relative_to("/")
+    diff_file = state / deploy.FACTORY_ROLE_DIFF_RECORD
+    assert not diff_file.exists()
+
+    # Build expected live post-sync plan (original_acls == expected_after_acls, added_acls == []).
+    live_matching_plan = copy.deepcopy(initial_diff)
+    for svc in deploy.FACTORY_ROLE_SERVICES:
+        entry = live_matching_plan["roles"][svc]
+        entry["original_acls"] = copy.deepcopy(entry["expected_after_acls"])
+        entry["existing_ota_acls"] = copy.deepcopy(entry["added_acls"])
+        entry["added_acls"] = []
+
+    live_drifted_plan = copy.deepcopy(live_matching_plan)
+    extra_acl = {
+        "acltype": "publishClientSend",
+        "topic": "gh/v1/fixture/custom/external",
+        "allow": True,
+        "priority": 100,
+    }
+    live_drifted_plan["roles"]["manager"]["original_acls"].append(extra_acl)
+    live_drifted_plan["roles"]["manager"]["expected_after_acls"].append(extra_acl)
+
+    original_diff_bytes = b""
+    if scenario != "clean_enabled_adds_then_monitoring_fails":
+        phase = scenario if scenario in {"syncing", "rolling_back"} else "applied"
+        deploy._write_factory_role_diff(state, system_id="fixture", phase=phase, role_diff=initial_diff)
+        original_diff_bytes = diff_file.read_bytes()
+
+    events.clear()
+    in_reentry[0] = True
+    rollback_calls = []
+    proof.verdict = (
+        "FAIL"
+        if scenario in {"applied_monitoring_fail", "clean_enabled_adds_then_monitoring_fails"}
+        else "PASS"
+    )
+
+    def reentry_plan(img, sid):
+        events.append("plan")
+        if scenario == "applied_external_drift":
+            return copy.deepcopy(live_drifted_plan)
+        if scenario in {"applied_partial_missing", "clean_enabled_adds_then_monitoring_fails"}:
+            return copy.deepcopy(initial_diff)
+        return copy.deepcopy(live_matching_plan)
+
+    def reentry_sync(img, sid):
+        events.append("sync")
+        return copy.deepcopy(initial_diff)
+
+    def reentry_rollback(img, sid, role_diff, *, allow_partial_applied=False):
+        events.append(f"rollback:{allow_partial_applied}")
+        rollback_calls.append((sid, allow_partial_applied, role_diff))
+        return {"restored": True, "system_id": sid, "removed_counts": {"manager": 1, "homeassistant": 1}}
+
+    def run_reentry():
+        return deploy.install_factory(
+            folder, policy, root=root, machine="arm64", runtime=runtime,
+            systemctl=systemctl, render=render,
+            plan_roles=reentry_plan, sync_roles=reentry_sync, rollback_roles=reentry_rollback,
+        )
+
+    if scenario == "applied_pass":
+        result = run_reentry()
+        assert result["status"] == "REGISTERED_RUNTIME_VERIFIED"
+        assert events == ["plan", "monitoring"]
+        assert not rollback_calls
+        assert not diff_file.exists()
+        return
+
+    if scenario == "applied_monitoring_fail":
+        with pytest.raises(UpdaterError, match="factory_monitoring_failed"):
+            run_reentry()
+        assert events == ["plan", "monitoring"]
+        assert not rollback_calls
+        assert diff_file.read_bytes() == original_diff_bytes
+        return
+
+    if scenario in {"applied_external_drift", "applied_partial_missing"}:
+        with pytest.raises(UpdaterError, match="factory_role_external_drift") as exc:
+            run_reentry()
+        report = getattr(exc.value, "drift_report", None)
+        assert isinstance(report, dict) and "manager" in report["roles"]
+        if scenario == "applied_external_drift":
+            assert report["roles"]["manager"]["unexpected_extra"] == [extra_acl]
+        else:
+            assert report["roles"]["manager"]["missing_added"] == initial_diff["roles"]["manager"]["added_acls"]
+            assert report["roles"]["manager"]["still_missing_ota"] == initial_diff["roles"]["manager"]["added_acls"]
+        assert events == ["plan"]
+        assert not rollback_calls
+        assert diff_file.read_bytes() == original_diff_bytes
+        return
+
+    if scenario in {"syncing", "rolling_back"}:
+        with pytest.raises(UpdaterError, match="factory_role_diff_invalid"):
+            run_reentry()
+        assert events == []
+        assert not rollback_calls
+        assert diff_file.read_bytes() == original_diff_bytes
+        return
+
+    assert scenario == "clean_enabled_adds_then_monitoring_fails"
+    with pytest.raises(UpdaterError, match="factory_monitoring_failed"):
+        run_reentry()
+    assert events == ["plan", "sync", "monitoring", "rollback:False"]
+    assert rollback_calls == [("fixture", False, initial_diff)]
+    assert not diff_file.exists()
