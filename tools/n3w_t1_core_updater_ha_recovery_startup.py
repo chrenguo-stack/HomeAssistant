@@ -22,6 +22,7 @@ from typing import Any, BinaryIO
 
 from n3w_t1_core_updater_common import (
     IMAGE_ID,
+    PROJECT,
     SERVICES_UNIT,
     UpdaterError,
     canonical,
@@ -30,7 +31,15 @@ from n3w_t1_core_updater_common import (
 from n3w_t1_core_updater_ha_acceptance import (
     NATURAL_MONITORING_METHOD, LocalHaAcceptanceObserver, monitoring_self_test_qualified,
 )
-from n3w_t1_core_updater_ha_backup import DEFAULT_HA_DATA_ROOT, HA_DATABASE_NAME, ProtectedHaDataBackup
+from n3w_t1_core_updater_ha_backup import (
+    DEFAULT_HA_DATA_ROOT,
+    DEFAULT_MONITORING_HA_CONFIG,
+    DEFAULT_MOUNTINFO_PATH,
+    DEFAULT_PRODUCT_HA_CONFIG,
+    DEFAULT_SYSTEM_ROOT_KEY,
+    HA_DATABASE_NAME,
+    ProtectedHaDataBackup,
+)
 from n3w_t1_core_updater_ha_data_evidence import MANAGER_PAIRING_DB, HaProtectedDataEvidence
 from n3w_t1_core_updater_ha_ipc import (
     APPROVED_MANIFEST, APPROVED_MANIFEST_SCHEMA, IPC_SOCKET, RELEASE_PIN, HaUsbIpcExecutor,
@@ -285,6 +294,10 @@ class HaRecoveryPredecessorHealthPending(UpdaterError):
 
 class LocalHaPredecessorRuntime(LocalHost):
     ha_data_root = DEFAULT_HA_DATA_ROOT
+    ha_system_root_key = DEFAULT_SYSTEM_ROOT_KEY
+    ha_product_config = DEFAULT_PRODUCT_HA_CONFIG
+    ha_extra_configs = (DEFAULT_MONITORING_HA_CONFIG,)
+    ha_mountinfo_path = DEFAULT_MOUNTINFO_PATH
 
     def _run(self, argv, *, timeout=60, check=True):
         # Bound docker exec and identity probes only during a factory attempt.
@@ -1413,6 +1426,44 @@ class LocalHaPredecessorRuntime(LocalHost):
             raise UpdaterError("ha_usb_rollback_mount_discovery_failed")
         return Path(target)
 
+    def _homeassistant_container_mounts(self) -> list[dict[str, Any]]:
+        result = self._run(
+            (
+                "docker",
+                "ps",
+                "-aq",
+                "--no-trunc",
+                "--filter",
+                f"label=com.docker.compose.project={PROJECT}",
+                "--filter",
+                "label=com.docker.compose.service=homeassistant",
+            ),
+            check=False,
+        )
+        if result.returncode:
+            raise UpdaterV2Error("ha_data_backup_mount_verification_unsupported")
+        try:
+            raw_ids = result.stdout.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise UpdaterV2Error("ha_data_backup_mount_verification_unsupported") from error
+        container_ids = [line.strip() for line in raw_ids.splitlines() if line.strip()]
+        if (
+            len(container_ids) != 1
+            or container_ids[0].startswith("-")
+            or any(ch.isspace() for ch in container_ids[0])
+        ):
+            raise UpdaterV2Error("ha_data_backup_mount_verification_unsupported")
+        raw = self._run(
+            ("docker", "inspect", "--format", "{{json .Mounts}}", container_ids[0])
+        ).stdout
+        try:
+            mounts = json.loads(raw)
+        except (UnicodeError, ValueError) as error:
+            raise UpdaterV2Error("ha_data_backup_mount_verification_unsupported") from error
+        if not isinstance(mounts, list) or not all(isinstance(m, dict) for m in mounts):
+            raise UpdaterV2Error("ha_data_backup_mount_verification_unsupported")
+        return mounts
+
     def mounted_recovery_provider(
         self, store: HaUsbStateStore, document: dict[str, Any], *, require_original: bool = False,
     ) -> HaMountedBackupProvider:
@@ -1421,7 +1472,16 @@ class LocalHaPredecessorRuntime(LocalHost):
             mountpoint = self._original_mountpoint(document["usb_filesystem_uuid"])
         return HaMountedBackupProvider(
             store=store, mountpoint=mountpoint, internal_storage=store.root,
-            backup=ProtectedHaDataBackup(work_root=store.root, ha_data_root=self.ha_data_root),
+            backup=ProtectedHaDataBackup(
+                work_root=store.root,
+                ha_data_root=self.ha_data_root,
+                system_root_key=self.ha_system_root_key,
+                product_config=self.ha_product_config,
+                extra_configs=self.ha_extra_configs,
+                mountinfo_path=self.ha_mountinfo_path,
+                container_mounts_provider=self._homeassistant_container_mounts,
+                require_container_mounts=True,
+            ),
             verify_quiesced=self.rollback_writers_quiesced,
         )
 

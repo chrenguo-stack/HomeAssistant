@@ -4,17 +4,18 @@ import hashlib
 import hmac
 import json
 import os
+import posixpath
 import re
 import shutil
 import sqlite3
 import stat
 import subprocess
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO, Protocol
+from typing import Any, BinaryIO, Protocol
 
 from n3w_t1_core_updater_v2_common import SHA256, UpdaterV2Error, canonical
 
@@ -113,6 +114,7 @@ BACKUP_KEY_DERIVATION = "hmac-sha256-system-root-key-v1"
 BACKUP_PBKDF2_ITERATIONS = 200_000
 DEFAULT_HA_DATA_ROOT = Path("/var/lib/n3wfc4-homeassistant")
 HA_DATABASE_NAME = "home-assistant_v2.db"
+SQLITE_HEADER_PREFIX = b"SQLite format 3\0"
 DEFAULT_SYSTEM_ROOT_KEY = Path(
     "/var/lib/greenhouse-manager/identity/system-root.key"
 )
@@ -123,12 +125,113 @@ DEFAULT_PRODUCT_HA_CONFIG = Path(
 DEFAULT_MONITORING_HA_CONFIG = Path(
     "/opt/n3w-t1-core-updater/ha-ota-monitoring.configuration.yaml"
 )
-EXTERNAL_DB_RE = re.compile(rb"(?m)(?:^|[{,\s])['\"]?db_url['\"]?[ \t]*:")
-EXTERNAL_INCLUDE_RE = re.compile(
-    rb"(?:^|[\s:{\[])!include(?:_dir_(?:list|named|merge_list|merge_named))?\b"
+DEFAULT_MOUNTINFO_PATH = Path("/proc/self/mountinfo")
+HA_CONFIG_MAX_BYTES = 16_384
+# Official production HA configurations derived directly from
+# infra/n3w-t1/production/homeassistant-configuration.yaml and
+# tools/n3w_t1_core_updater_ha_recovery_deploy.py.
+OFFICIAL_BASE_HA_CONFIG_LINES: tuple[str, ...] = (
+    "default_config:",
+    "n3w_mqtt_bootstrap:",
+    "  metadata_file: /run/n3w/ha-mqtt-bootstrap.json",
 )
-YAML_COMMENT_LINE_RE = re.compile(rb"(?m)^[ \t]*#[^\n]*")
+OFFICIAL_MONITORING_HA_CONFIG_LINES: tuple[str, ...] = (
+    *OFFICIAL_BASE_HA_CONFIG_LINES,
+    "n3w_ota_monitoring:",
+    "  system_id: !env_var GH_SYSTEM_ID",
+)
+OFFICIAL_BASE_HA_CONFIG_TEXT = (
+    "default_config:\n\n"
+    "n3w_mqtt_bootstrap:\n"
+    "  metadata_file: /run/n3w/ha-mqtt-bootstrap.json\n"
+)
+OFFICIAL_MONITORING_HA_CONFIG_TEXT = (
+    OFFICIAL_BASE_HA_CONFIG_TEXT
+    + "\nn3w_ota_monitoring:\n"
+    + "  system_id: !env_var GH_SYSTEM_ID\n"
+)
+ALLOWED_EMPTY_HA_YAML_NAMES = frozenset(
+    {"automations.yaml", "scripts.yaml", "scenes.yaml"}
+)
+ALLOWED_CONTAINER_CONFIG_SUBMOUNTS = frozenset(
+    {
+        "/config/configuration.yaml",
+        "/config/custom_components/n3w_mqtt_bootstrap",
+        "/config/custom_components/n3w_ota_monitoring",
+    }
+)
+ESTABLISHED_HA_STORAGE_MARKERS = frozenset(
+    {
+        "core.config_entries",
+        "core.entity_registry",
+        "core.device_registry",
+        "onboarding",
+        "auth",
+    }
+)
+_MOUNTINFO_OCTAL_RE = re.compile(r"\\([0-7]{3})")
 ARCHIVE_BLOCK_BYTES = 1024 * 1024
+
+
+def _unescape_mountinfo_field(value: str) -> str:
+    return _MOUNTINFO_OCTAL_RE.sub(lambda match: chr(int(match.group(1), 8)), value)
+
+
+def verify_official_ha_config_bytes(payload: bytes) -> str:
+    """Positively verify HA configuration bytes against official templates only.
+
+    Fail closed on any unrecognized key, tag, include, flow mapping, complex key,
+    escape sequence, or non-official structure without building a YAML parser.
+    """
+    if len(payload) > HA_CONFIG_MAX_BYTES:
+        raise UpdaterV2Error("ha_data_backup_external_state_unsupported")
+    try:
+        text = payload.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise UpdaterV2Error("ha_data_backup_external_state_unsupported") from error
+    if "\ufeff" in text:
+        raise UpdaterV2Error("ha_data_backup_external_state_unsupported")
+    normalized_text = text.replace("\r\n", "\n")
+    if "\r" in normalized_text:
+        raise UpdaterV2Error("ha_data_backup_external_state_unsupported")
+    for char in normalized_text:
+        code = ord(char)
+        if char == "\n":
+            continue
+        if code < 0x20 or code == 0x7F or char in ("\u0085", "\u2028", "\u2029"):
+            raise UpdaterV2Error("ha_data_backup_external_state_unsupported")
+
+    # Pure full-line '#' comments cannot alter semantics because none of the
+    # allowed template lines can open a multiline scalar, quote, or flow node.
+    lines: list[str] = []
+    for raw_line in normalized_text.split("\n"):
+        trimmed = raw_line.rstrip(" ")
+        if not trimmed or trimmed.lstrip(" ").startswith("#"):
+            continue
+        lines.append(trimmed)
+
+    observed = tuple(lines)
+    if observed == OFFICIAL_BASE_HA_CONFIG_LINES:
+        return "base"
+    if observed == OFFICIAL_MONITORING_HA_CONFIG_LINES:
+        return "monitoring"
+    raise UpdaterV2Error("ha_data_backup_external_state_unsupported")
+
+
+def _verify_empty_ha_yaml_stub(payload: bytes) -> None:
+    if len(payload) > HA_CONFIG_MAX_BYTES:
+        raise UpdaterV2Error("ha_data_backup_external_state_unsupported")
+    try:
+        text = payload.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise UpdaterV2Error("ha_data_backup_external_state_unsupported") from error
+    lines = [
+        line.strip()
+        for line in text.replace("\r\n", "\n").split("\n")
+        if line.strip() and not line.lstrip(" ").startswith("#")
+    ]
+    if lines not in ([], ["[]"], ["{}"]):
+        raise UpdaterV2Error("ha_data_backup_external_state_unsupported")
 
 
 class ProtectedHaDataBackup:
@@ -139,14 +242,23 @@ class ProtectedHaDataBackup:
         system_root_key: Path = DEFAULT_SYSTEM_ROOT_KEY,
         product_config: Path = DEFAULT_PRODUCT_HA_CONFIG,
         extra_configs: tuple[Path, ...] = (DEFAULT_MONITORING_HA_CONFIG,),
+        mountinfo_path: Path = DEFAULT_MOUNTINFO_PATH,
+        container_mounts_provider: Callable[[], list[dict[str, Any]]] | None = None,
+        require_container_mounts: bool = False,
+        allow_fresh_empty_database: bool = False,
     ) -> None:
         self.work_root = work_root
         self.ha_data_root = ha_data_root
         self.system_root_key = system_root_key
         self.product_config = product_config
         self.extra_configs = extra_configs
+        self.mountinfo_path = mountinfo_path
+        self.container_mounts_provider = container_mounts_provider
+        self.require_container_mounts = require_container_mounts
+        self.allow_fresh_empty_database = allow_fresh_empty_database
         self.openssl_binary = "/usr/bin/openssl"
         self.tar_binary = "/usr/bin/tar"
+        self._preflight_proofs: dict[str, dict[str, Any]] = {}
 
     def _root_key(self) -> bytes:
         directory = self.system_root_key.parent
@@ -188,23 +300,201 @@ class ProtectedHaDataBackup:
         mac_key = self._derive(root, transaction_id_sha256, b"mac")
         return passphrase.hex().encode("ascii"), mac_key
 
-    def _validate_source_tree(self) -> None:
+    def _verify_mountinfo(self, resolved_root: Path) -> tuple[str, str, str, str]:
+        """Prove no mount (same-device bind or cross-device submount) covers or sits under root."""
+        try:
+            raw_lines = self.mountinfo_path.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeError) as error:
+            raise UpdaterV2Error(
+                "ha_data_backup_mount_verification_unsupported"
+            ) from error
+        covering: tuple[int, tuple[str, str, str, str]] | None = None
+        for row in raw_lines:
+            if not row.strip():
+                continue
+            fields = row.split()
+            if len(fields) < 10 or "-" not in fields[6:]:
+                raise UpdaterV2Error("ha_data_backup_mount_verification_unsupported")
+            mount_id = fields[0]
+            maj_min = fields[2]
+            fsroot = _unescape_mountinfo_field(fields[3])
+            mount_point_raw = _unescape_mountinfo_field(fields[4])
+            if not mount_point_raw.startswith("/"):
+                raise UpdaterV2Error("ha_data_backup_mount_verification_unsupported")
+            mount_point = Path(mount_point_raw)
+            if mount_point.is_relative_to(resolved_root):
+                raise UpdaterV2Error("ha_data_backup_external_state_unsupported")
+            if resolved_root.is_relative_to(mount_point):
+                depth = len(mount_point.parts)
+                if covering is None or depth >= covering[0]:
+                    covering = (depth, (mount_id, maj_min, fsroot, str(mount_point)))
+        if covering is None:
+            raise UpdaterV2Error("ha_data_backup_mount_verification_unsupported")
+        return covering[1]
+
+    @staticmethod
+    def _read_regular_config_file(path: Path) -> tuple[os.stat_result, bytes]:
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError as error:
+            raise UpdaterV2Error(
+                "ha_data_backup_external_state_unsupported"
+            ) from error
+        try:
+            with os.fdopen(fd, "rb") as stream:
+                metadata = os.fstat(stream.fileno())
+                if not stat.S_ISREG(metadata.st_mode):
+                    raise UpdaterV2Error("ha_data_backup_external_state_unsupported")
+                payload = stream.read(HA_CONFIG_MAX_BYTES + 1)
+                if len(payload) > HA_CONFIG_MAX_BYTES:
+                    raise UpdaterV2Error("ha_data_backup_external_state_unsupported")
+                return metadata, payload
+        except UpdaterV2Error:
+            raise
+        except OSError as error:
+            raise UpdaterV2Error(
+                "ha_data_backup_external_state_probe_failed"
+            ) from error
+
+    def _is_verified_fresh_install(self, data_root: Path) -> bool:
+        if not self.allow_fresh_empty_database:
+            return False
+        storage_dir = data_root / ".storage"
+        if storage_dir.is_symlink():
+            return False
+        if storage_dir.is_dir():
+            for marker in ESTABLISHED_HA_STORAGE_MARKERS:
+                candidate = storage_dir / marker
+                if candidate.exists() or candidate.is_symlink():
+                    return False
+        return True
+
+    def _verify_container_mounts(
+        self,
+        resolved_root: Path,
+        allowed_config_sources: set[Path],
+    ) -> list[tuple[str, str, bool]] | None:
+        if self.container_mounts_provider is None:
+            if self.require_container_mounts:
+                raise UpdaterV2Error("ha_data_backup_mount_verification_unsupported")
+            return None
+        try:
+            mounts = self.container_mounts_provider()
+        except Exception as error:
+            raise UpdaterV2Error(
+                "ha_data_backup_mount_verification_unsupported"
+            ) from error
+        if not isinstance(mounts, list) or not all(isinstance(item, dict) for item in mounts):
+            raise UpdaterV2Error("ha_data_backup_mount_verification_unsupported")
+        config_root_matches = 0
+        active_config_mounted = False
+        seen_destinations: set[str] = set()
+        normalized: list[tuple[str, str, bool]] = []
+        config_root = Path("/config")
+        for mount in mounts:
+            dest_raw = mount.get("Destination")
+            source_raw = mount.get("Source")
+            mount_type = mount.get("Type")
+            rw = mount.get("RW")
+            if (
+                not isinstance(dest_raw, str)
+                or not dest_raw.startswith("/")
+                or "\x00" in dest_raw
+            ):
+                raise UpdaterV2Error("ha_data_backup_mount_verification_unsupported")
+            normalized_dest = posixpath.normpath(dest_raw)
+            dest = Path(normalized_dest)
+            if not dest.is_relative_to(config_root):
+                if config_root.is_relative_to(dest):
+                    raise UpdaterV2Error("ha_data_backup_external_state_unsupported")
+                continue
+            if dest_raw != normalized_dest or dest_raw in seen_destinations:
+                raise UpdaterV2Error("ha_data_backup_external_state_unsupported")
+            seen_destinations.add(dest_raw)
+            if (
+                mount_type != "bind"
+                or not isinstance(source_raw, str)
+                or "\x00" in source_raw
+                or not Path(source_raw).is_absolute()
+                or type(rw) is not bool
+            ):
+                raise UpdaterV2Error("ha_data_backup_external_state_unsupported")
+            source_path = Path(source_raw)
+            if source_path.is_symlink():
+                raise UpdaterV2Error("ha_data_backup_external_state_unsupported")
+            try:
+                resolved_source = source_path.resolve(strict=True)
+            except OSError as error:
+                raise UpdaterV2Error(
+                    "ha_data_backup_external_state_unsupported"
+                ) from error
+            if dest == config_root:
+                if rw is not True or resolved_source != resolved_root:
+                    raise UpdaterV2Error("ha_data_backup_external_state_unsupported")
+                config_root_matches += 1
+            else:
+                if dest_raw not in ALLOWED_CONTAINER_CONFIG_SUBMOUNTS or rw is not False:
+                    raise UpdaterV2Error("ha_data_backup_external_state_unsupported")
+                if dest_raw == "/config/configuration.yaml":
+                    if resolved_source not in allowed_config_sources:
+                        raise UpdaterV2Error("ha_data_backup_external_state_unsupported")
+                    active_config_mounted = True
+                elif not resolved_source.is_dir():
+                    raise UpdaterV2Error("ha_data_backup_external_state_unsupported")
+            normalized.append((dest_raw, str(resolved_source), rw))
+        if config_root_matches != 1:
+            raise UpdaterV2Error("ha_data_backup_external_state_unsupported")
+        if (
+            not active_config_mounted
+            and (resolved_root / "configuration.yaml") not in allowed_config_sources
+        ):
+            raise UpdaterV2Error("ha_data_backup_config_unverified_unsupported")
+        normalized.sort()
+        return normalized
+
+    def _validate_source_tree(self) -> dict[str, Any]:
         root = self.ha_data_root
         if root.is_symlink() or not root.is_dir():
             raise UpdaterV2Error("ha_data_backup_source_invalid")
         try:
             resolved_root = root.resolve(strict=True)
-            root_device = root.stat().st_dev
+            root_stat = root.lstat()
+            root_device = root_stat.st_dev
+            parent_device = resolved_root.parent.stat().st_dev
         except OSError as error:
             raise UpdaterV2Error("ha_data_backup_source_invalid") from error
+        if root_device != parent_device:
+            raise UpdaterV2Error("ha_data_backup_external_state_unsupported")
 
-        yaml_paths: list[Path] = []
-        if self.product_config.exists():
-            yaml_paths.append(self.product_config)
-        for extra in self.extra_configs:
-            if extra.exists():
-                yaml_paths.append(extra)
-        for directory, names, files in os.walk(root, followlinks=False):
+        covering_mount = self._verify_mountinfo(resolved_root)
+
+        verified_configs: list[tuple[str, int, int, int, int, str, str]] = []
+        allowed_config_sources: set[Path] = set()
+        for external_cfg in (self.product_config, *self.extra_configs):
+            if external_cfg.exists() or external_cfg.is_symlink():
+                metadata, payload = self._read_regular_config_file(external_cfg)
+                profile = verify_official_ha_config_bytes(payload)
+                resolved_cfg = external_cfg.resolve(strict=True)
+                allowed_config_sources.add(resolved_cfg)
+                verified_configs.append(
+                    (
+                        str(resolved_cfg),
+                        metadata.st_dev,
+                        metadata.st_ino,
+                        metadata.st_size,
+                        metadata.st_mtime_ns,
+                        hashlib.sha256(payload).hexdigest(),
+                        profile,
+                    )
+                )
+
+        def _raise_walk_error(error: OSError) -> None:
+            raise UpdaterV2Error("ha_data_backup_scan_failed") from error
+
+        in_tree_yaml_paths: list[Path] = []
+        for directory, names, files in os.walk(
+            root, followlinks=False, onerror=_raise_walk_error
+        ):
             base = Path(directory)
             for name in names + files:
                 path = base / name
@@ -241,20 +531,134 @@ class ProtectedHaDataBackup:
                     stat.S_ISREG(metadata.st_mode)
                     and path.suffix.lower() in {".yaml", ".yml"}
                 ):
-                    yaml_paths.append(path)
+                    in_tree_yaml_paths.append(path)
 
-        for path in yaml_paths:
-            try:
-                payload = path.read_bytes()
-            except OSError as error:
-                raise UpdaterV2Error(
-                    "ha_data_backup_external_state_probe_failed"
-                ) from error
-            uncommented = YAML_COMMENT_LINE_RE.sub(b"", payload)
-            if EXTERNAL_DB_RE.search(uncommented) or EXTERNAL_INCLUDE_RE.search(uncommented):
-                raise UpdaterV2Error(
-                    "ha_data_backup_external_state_unsupported"
+        stub_configs: list[tuple[str, int, int, int, int]] = []
+        for path in sorted(in_tree_yaml_paths):
+            rel = path.relative_to(root)
+            metadata, payload = self._read_regular_config_file(path)
+            if rel == Path("configuration.yaml"):
+                if payload == b"":
+                    if not allowed_config_sources:
+                        raise UpdaterV2Error(
+                            "ha_data_backup_config_unverified_unsupported"
+                        )
+                    stub_configs.append(
+                        (
+                            str(rel),
+                            metadata.st_dev,
+                            metadata.st_ino,
+                            metadata.st_size,
+                            metadata.st_mtime_ns,
+                        )
+                    )
+                else:
+                    profile = verify_official_ha_config_bytes(payload)
+                    resolved_cfg = path.resolve(strict=True)
+                    allowed_config_sources.add(resolved_cfg)
+                    verified_configs.append(
+                        (
+                            str(resolved_cfg),
+                            metadata.st_dev,
+                            metadata.st_ino,
+                            metadata.st_size,
+                            metadata.st_mtime_ns,
+                            hashlib.sha256(payload).hexdigest(),
+                            profile,
+                        )
+                    )
+            elif len(rel.parts) == 1 and rel.name in ALLOWED_EMPTY_HA_YAML_NAMES:
+                _verify_empty_ha_yaml_stub(payload)
+                stub_configs.append(
+                    (
+                        str(rel),
+                        metadata.st_dev,
+                        metadata.st_ino,
+                        metadata.st_size,
+                        metadata.st_mtime_ns,
+                    )
                 )
+            else:
+                raise UpdaterV2Error("ha_data_backup_external_state_unsupported")
+
+        if not verified_configs:
+            raise UpdaterV2Error("ha_data_backup_config_unverified_unsupported")
+
+        container_mounts = self._verify_container_mounts(
+            resolved_root, allowed_config_sources
+        )
+        database_proof = self._inspect_ha_database(root)
+
+        verified_configs.sort()
+        stub_configs.sort()
+        return {
+            "root": (str(resolved_root), root_stat.st_dev, root_stat.st_ino),
+            "covering_mount": covering_mount,
+            "configs": verified_configs,
+            "stubs": stub_configs,
+            "container_mounts": container_mounts,
+            "database": database_proof,
+        }
+
+    def _inspect_ha_database(self, data_root: Path) -> dict[str, Any] | None:
+        database = data_root / HA_DATABASE_NAME
+        sidecars = [
+            Path(str(database) + suffix) for suffix in ("-wal", "-journal", "-shm")
+        ]
+        present_sidecars = [
+            path for path in sidecars if path.exists() or path.is_symlink()
+        ]
+        if not database.exists() and not database.is_symlink() and not present_sidecars:
+            if self._is_verified_fresh_install(data_root):
+                return None
+            raise UpdaterV2Error("ha_data_backup_database_missing_unsupported")
+        if database.is_symlink() or not database.is_file():
+            raise UpdaterV2Error("ha_data_backup_sqlite_invalid")
+        try:
+            db_stat = database.lstat()
+            if not stat.S_ISREG(db_stat.st_mode) or db_stat.st_nlink != 1:
+                raise UpdaterV2Error("ha_data_backup_sqlite_invalid")
+            with database.open("rb") as stream:
+                header = stream.read(100)
+        except UpdaterV2Error:
+            raise
+        except OSError as error:
+            raise UpdaterV2Error("ha_data_backup_sqlite_check_failed") from error
+        if len(header) < len(SQLITE_HEADER_PREFIX) or not header.startswith(
+            SQLITE_HEADER_PREFIX
+        ):
+            raise UpdaterV2Error("ha_data_backup_sqlite_invalid")
+        sidecar_info: list[tuple[str, int, int, int, int]] = []
+        for path in present_sidecars:
+            if path.is_symlink() or not path.is_file():
+                raise UpdaterV2Error("ha_data_backup_sqlite_invalid")
+            try:
+                sc_stat = path.lstat()
+            except OSError as error:
+                raise UpdaterV2Error("ha_data_backup_sqlite_check_failed") from error
+            if not stat.S_ISREG(sc_stat.st_mode) or sc_stat.st_nlink != 1:
+                raise UpdaterV2Error("ha_data_backup_sqlite_invalid")
+            sidecar_info.append(
+                (
+                    path.name,
+                    sc_stat.st_dev,
+                    sc_stat.st_ino,
+                    sc_stat.st_size,
+                    sc_stat.st_mtime_ns,
+                )
+            )
+        sidecar_info.sort()
+        return {
+            "name": HA_DATABASE_NAME,
+            "stat": (
+                db_stat.st_dev,
+                db_stat.st_ino,
+                db_stat.st_size,
+                db_stat.st_mtime_ns,
+            ),
+            "header_sha256": hashlib.sha256(header).hexdigest(),
+            "sidecars": sidecar_info,
+        }
 
     def _openssl_argv(self, *, pass_fd: int, decrypt: bool) -> list[str]:
         argv = [
@@ -275,6 +679,9 @@ class ProtectedHaDataBackup:
         return argv
 
     def _verify_sqlite(self, data_root: Path) -> None:
+        info = self._inspect_ha_database(data_root)
+        if info is None:
+            return
         self._verify_database(data_root / HA_DATABASE_NAME)
 
     def _verify_database(self, database: Path) -> None:
@@ -305,7 +712,7 @@ class ProtectedHaDataBackup:
     def _quick_check(uri: str) -> None:
         connection = sqlite3.connect(uri, uri=True, timeout=10.0)
         try:
-            if connection.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+            if connection.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
                 raise UpdaterV2Error("ha_data_backup_sqlite_integrity_failed")
         finally:
             connection.close()
@@ -319,6 +726,7 @@ class ProtectedHaDataBackup:
         decrypt: bool,
         hash_listing: bool = False,
         authenticated_blocks: list[bytes] | None = None,
+        required_members: dict[str, int] | None = None,
     ) -> str:
         if authenticated_blocks is not None and (not decrypt or hash_listing):
             raise ValueError("authenticated blocks require a decrypt pipeline without output capture")
@@ -356,12 +764,29 @@ class ProtectedHaDataBackup:
                 with producer.stdin as sink:
                     self._feed_authenticated(stream, sink, authenticated_blocks)
             digest = hashlib.sha256()
+            observed_members: dict[str, int] = {}
+            remainder = b""
             if consumer.stdout is not None:
                 with consumer.stdout as listing:
                     while block := listing.read(1024 * 1024):
                         digest.update(block)
+                        if required_members:
+                            chunk = remainder + block
+                            lines = chunk.split(b"\n")
+                            remainder = lines.pop()
+                            self._collect_tar_listing_members(
+                                lines, required_members, observed_members
+                            )
+                    if required_members and remainder:
+                        self._collect_tar_listing_members(
+                            [remainder], required_members, observed_members
+                        )
             if consumer.wait() != 0 or producer.wait() != 0:
                 raise UpdaterV2Error("ha_data_backup_archive_pipeline_failed")
+            if required_members:
+                for member, expected_size in required_members.items():
+                    if observed_members.get(member) != expected_size:
+                        raise UpdaterV2Error("ha_data_backup_database_member_missing")
             return digest.hexdigest()
         except OSError as error:
             raise UpdaterV2Error("ha_data_backup_archive_io_failed") from error
@@ -371,6 +796,25 @@ class ProtectedHaDataBackup:
                 if process.poll() is None:
                     process.kill()
                 process.wait()
+
+    @staticmethod
+    def _collect_tar_listing_members(
+        lines: list[bytes],
+        required_members: dict[str, int],
+        observed_members: dict[str, int],
+    ) -> None:
+        for line in lines:
+            if not line.startswith(b"-"):
+                continue
+            parts = line.split(None, 5)
+            if len(parts) != 6:
+                continue
+            size_raw = parts[2]
+            if not size_raw.isdigit():
+                continue
+            member_name = parts[5].decode("utf-8", errors="replace")
+            if member_name in required_members:
+                observed_members[member_name] = int(size_raw)
 
     @staticmethod
     def _feed_authenticated(stream: BinaryIO, sink: BinaryIO, blocks: list[bytes]) -> None:
@@ -411,14 +855,31 @@ class ProtectedHaDataBackup:
             raise UpdaterV2Error("ha_data_backup_identity_drift")
         return digest.hexdigest(), tag.hexdigest()
 
-    def _manifest(self, stream: BinaryIO, passphrase: bytes) -> str:
+    def _manifest(
+        self,
+        stream: BinaryIO,
+        passphrase: bytes,
+        *,
+        required_members: dict[str, int] | None = None,
+    ) -> str:
         stream.seek(0)
         return self._tar_pipeline(
             stream, passphrase,
             ["--list", "--verbose", "--full-time", "--utc", "--quoting-style=escape",
              "--numeric-owner", "--gzip", "--file=-"],
-            decrypt=True, hash_listing=True,
+            decrypt=True, hash_listing=True, required_members=required_members,
         )
+
+    @staticmethod
+    def _required_archive_members(proof: dict[str, Any] | None) -> dict[str, int] | None:
+        if proof is None or proof.get("database") is None:
+            return None
+        db_info = proof["database"]
+        members = {f"./{db_info['name']}": int(db_info["stat"][2])}
+        for name, _dev, _ino, size, _mtime in db_info["sidecars"]:
+            if name.endswith(("-wal", "-journal")):
+                members[f"./{name}"] = int(size)
+        return members
 
     @staticmethod
     def _metadata(
@@ -455,7 +916,7 @@ class ProtectedHaDataBackup:
 
     def measure_archive_size(self, transaction_id: str, *, verify_sqlite: bool = True) -> int:
         """Count the exact quiesced backup stream without writing it to removable media."""
-        self._validate_source_tree()
+        before_proof = self._validate_source_tree()
         if verify_sqlite:
             self._verify_sqlite(self.ha_data_root)
         passphrase, _ = self._keys(transaction_id)
@@ -494,6 +955,11 @@ class ProtectedHaDataBackup:
                     total += len(block)
             if consumer.wait() != 0 or producer.wait() != 0 or total <= 0:
                 raise UpdaterV2Error("ha_data_backup_measurement_failed")
+            if before_proof is not None:
+                after_proof = self._validate_source_tree()
+                if after_proof != before_proof:
+                    raise UpdaterV2Error("ha_data_backup_source_drift")
+                self._preflight_proofs[transaction_id] = before_proof
             return total
         except OSError as error:
             raise UpdaterV2Error("ha_data_backup_measurement_failed") from error
@@ -509,43 +975,66 @@ class ProtectedHaDataBackup:
 
     def create(self, directory: int, transaction_id: str) -> HaDataBackupRecord:
         """Seal the snapshot. The install controller reopens it before admission."""
-        self._validate_source_tree()
+        before_proof = self._validate_source_tree()
+        if (
+            before_proof is not None
+            and transaction_id in self._preflight_proofs
+            and self._preflight_proofs[transaction_id] != before_proof
+        ):
+            raise UpdaterV2Error("ha_data_backup_source_drift")
         self._verify_sqlite(self.ha_data_root)
         passphrase, mac_key = self._keys(transaction_id)
-        with self._file(directory, BACKUP_ARCHIVE_NAME, create=True) as archive:
-            self._tar_pipeline(
-                archive, passphrase,
-                ["--create", "--gzip", "--file=-", "--numeric-owner", "--one-file-system",
-                 "--directory", str(self.ha_data_root), "."],
-                decrypt=False,
-            )
-            os.fsync(archive.fileno())
-            manifest = self._manifest(archive, passphrase)
-            archive.seek(0)
-            self._tar_pipeline(
-                archive, passphrase,
-                ["--compare", "--numeric-owner", "--gzip", "--file=-",
-                 "--directory", str(self.ha_data_root)],
-                decrypt=True,
-            )
-            archive_size = os.fstat(archive.fileno()).st_size
-            digest, tag = self._ciphertext_identity(
-                archive, mac_key, transaction_id, manifest, expected_size=archive_size,
-            )
-            record = HaDataBackupRecord(
-                archive_sha256=digest, archive_size_bytes=archive_size,
-                manifest_sha256=manifest, verified=True, fsynced=True,
-                consistent_preupgrade_point=True, complete_production_config=True,
-                storage_integrity_verified=True, ownership_metadata_present=True,
-                confidentiality_protected=True, authenticity_protected=True,
-                unsupported_external_state=False,
-            )
-        with self._file(directory, BACKUP_METADATA_NAME, create=True) as metadata:
-            metadata.write(canonical(self._metadata(transaction_id, record, tag)) + b"\n")
-            metadata.flush()
-            os.fsync(metadata.fileno())
-        os.fsync(directory)
-        return record
+        required_members = self._required_archive_members(before_proof)
+        archive_created = False
+        try:
+            with self._file(directory, BACKUP_ARCHIVE_NAME, create=True) as archive:
+                archive_created = True
+                self._tar_pipeline(
+                    archive, passphrase,
+                    ["--create", "--gzip", "--file=-", "--numeric-owner", "--one-file-system",
+                     "--directory", str(self.ha_data_root), "."],
+                    decrypt=False,
+                )
+                os.fsync(archive.fileno())
+                manifest = self._manifest(
+                    archive, passphrase, required_members=required_members
+                )
+                archive.seek(0)
+                self._tar_pipeline(
+                    archive, passphrase,
+                    ["--compare", "--numeric-owner", "--gzip", "--file=-",
+                     "--directory", str(self.ha_data_root)],
+                    decrypt=True,
+                )
+                if before_proof is not None:
+                    after_proof = self._validate_source_tree()
+                    if after_proof != before_proof:
+                        raise UpdaterV2Error("ha_data_backup_source_drift")
+                archive_size = os.fstat(archive.fileno()).st_size
+                digest, tag = self._ciphertext_identity(
+                    archive, mac_key, transaction_id, manifest, expected_size=archive_size,
+                )
+                record = HaDataBackupRecord(
+                    archive_sha256=digest, archive_size_bytes=archive_size,
+                    manifest_sha256=manifest, verified=True, fsynced=True,
+                    consistent_preupgrade_point=True, complete_production_config=True,
+                    storage_integrity_verified=True, ownership_metadata_present=True,
+                    confidentiality_protected=True, authenticity_protected=True,
+                    unsupported_external_state=False,
+                )
+            with self._file(directory, BACKUP_METADATA_NAME, create=True) as metadata:
+                metadata.write(canonical(self._metadata(transaction_id, record, tag)) + b"\n")
+                metadata.flush()
+                os.fsync(metadata.fileno())
+            os.fsync(directory)
+            return record
+        except BaseException:
+            if archive_created:
+                try:
+                    os.unlink(BACKUP_ARCHIVE_NAME, dir_fd=directory)
+                except OSError:
+                    pass
+            raise
 
     def verify(self, directory: int, transaction_id: str, record: HaDataBackupRecord) -> HaDataBackupRecord:
         with self._authenticated_archive(directory, transaction_id, record):
