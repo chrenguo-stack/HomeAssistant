@@ -1495,15 +1495,12 @@ def install_factory(package, authority, *, root=Path("/"), systemctl=_systemctl,
             _remove_factory_role_diff(state)
 
         pending_diff_record = _read_factory_role_diff(state, system_id=system_id)
-        if pending_diff_record is not None:
-            if not enabled:
-                _invoke_role_rollback(
-                    pending_diff_record["role_diff"],
-                    allow_partial_applied=pending_diff_record["phase"] != "applied",
-                )
-                pending_diff_record = None
-            elif pending_diff_record["phase"] != "applied":
-                raise UpdaterError("factory_role_diff_invalid")
+        if pending_diff_record is not None and (not enabled or pending_diff_record["phase"] != "applied"):
+            _invoke_role_rollback(
+                pending_diff_record["role_diff"],
+                allow_partial_applied=pending_diff_record["phase"] != "applied",
+            )
+            pending_diff_record = None
 
         _enroll_factory(root, payload, files, manifest, slot, trust)
         recovery = work / "recovery"

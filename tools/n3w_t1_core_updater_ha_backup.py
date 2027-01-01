@@ -343,7 +343,7 @@ class ProtectedHaDataBackup:
         try:
             with os.fdopen(fd, "rb") as stream:
                 metadata = os.fstat(stream.fileno())
-                if not stat.S_ISREG(metadata.st_mode):
+                if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
                     raise UpdaterV2Error("ha_data_backup_external_state_unsupported")
                 payload = stream.read(HA_CONFIG_MAX_BYTES + 1)
                 if len(payload) > HA_CONFIG_MAX_BYTES:
@@ -503,6 +503,8 @@ class ProtectedHaDataBackup:
                 except OSError as error:
                     raise UpdaterV2Error("ha_data_backup_scan_failed") from error
                 if stat.S_ISLNK(metadata.st_mode):
+                    if path.suffix.lower() in {".yaml", ".yml"} or path.is_relative_to(root / "blueprints"):
+                        raise UpdaterV2Error("ha_data_backup_external_state_unsupported")
                     try:
                         target = path.resolve(strict=True)
                         target.relative_to(resolved_root)
@@ -516,7 +518,10 @@ class ProtectedHaDataBackup:
                         raise UpdaterV2Error(
                             "ha_data_backup_external_state_unsupported"
                         ) from error
-                elif not (
+                    continue
+                if stat.S_ISREG(metadata.st_mode) and metadata.st_nlink != 1:
+                    raise UpdaterV2Error("ha_data_backup_external_state_unsupported")
+                if not (
                     stat.S_ISDIR(metadata.st_mode)
                     or stat.S_ISREG(metadata.st_mode)
                 ):
@@ -567,8 +572,11 @@ class ProtectedHaDataBackup:
                             profile,
                         )
                     )
-            elif len(rel.parts) == 1 and rel.name in ALLOWED_EMPTY_HA_YAML_NAMES:
-                _verify_empty_ha_yaml_stub(payload)
+            else:
+                if len(rel.parts) == 1 and rel.name in ALLOWED_EMPTY_HA_YAML_NAMES:
+                    _verify_empty_ha_yaml_stub(payload)
+                elif not (len(rel.parts) >= 2 and rel.parts[0] == "blueprints"):
+                    raise UpdaterV2Error("ha_data_backup_external_state_unsupported")
                 stub_configs.append(
                     (
                         str(rel),
@@ -578,8 +586,6 @@ class ProtectedHaDataBackup:
                         metadata.st_mtime_ns,
                     )
                 )
-            else:
-                raise UpdaterV2Error("ha_data_backup_external_state_unsupported")
 
         if not verified_configs:
             raise UpdaterV2Error("ha_data_backup_config_unverified_unsupported")

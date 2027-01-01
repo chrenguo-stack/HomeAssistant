@@ -1066,3 +1066,44 @@ def test_kf197_product_mounted_recovery_provider_refuses_missing_db(
     finally:
         os.close(fd)
     assert list(usb_root.iterdir()) == []
+
+
+def test_kf197_default_blueprints_are_not_configuration_entry_points(tmp_path):
+    provider, *_ = _kf197_backup_fixture(tmp_path)
+    root = provider.ha_data_root
+    for name in (
+        "automation/homeassistant/motion_light.yaml",
+        "automation/homeassistant/notify_leaving_zone.yaml",
+        "script/homeassistant/confirmable_notification.yaml",
+        "script/homeassistant/extra.yaml",
+        "automation/custom/sample.yaml",
+        "imported.yml",
+    ):
+        path = root / "blueprints" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("blueprint: {}\n")
+    assert provider.measure_archive_size(KF197_TX) > 0
+    for name in ("extra.yaml", "packages/extra.yml", "blueprints-old/extra.yaml"):
+        unexpected = root / name
+        unexpected.parent.mkdir(exist_ok=True)
+        unexpected.write_text("blueprint: {}\n")
+        with pytest.raises(UpdaterV2Error, match="ha_data_backup_external_state_unsupported"):
+            provider.measure_archive_size(KF197_TX)
+        unexpected.unlink()
+
+
+@pytest.mark.parametrize("kind", ["symlink", "hardlink", "oversize"])
+def test_kf197_default_blueprint_must_be_regular_and_bounded(tmp_path, kind):
+    provider, *_ = _kf197_backup_fixture(tmp_path)
+    path = provider.ha_data_root / "blueprints/automation/homeassistant/motion_light.yaml"
+    path.parent.mkdir(parents=True)
+    target = provider.ha_data_root / "source"
+    target.write_text("blueprint: {}\n")
+    if kind == "symlink":
+        path.symlink_to(target)
+    elif kind == "hardlink":
+        path.hardlink_to(target)
+    else:
+        path.write_bytes(b"x" * 16_385)
+    with pytest.raises(UpdaterV2Error, match="ha_data_backup_external_state_unsupported"):
+        provider.measure_archive_size(KF197_TX)
