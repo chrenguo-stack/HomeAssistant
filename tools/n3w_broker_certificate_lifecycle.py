@@ -16,10 +16,12 @@ import stat
 import subprocess
 import tempfile
 import time
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Callable, Sequence
 
 SCHEMA = "gh.n3w-broker-certificate-lifecycle/1"
 EXPECTED_ACTIVATION_UNIT = "n3wfc4-broker-activation.service"
@@ -32,14 +34,37 @@ CA_CRITICAL_DAYS = 365
 CA_SIGNING_SAFETY_MARGIN_DAYS = 90
 DEFAULT_PROBE_HOST = "127.0.0.1"
 DEFAULT_PROBE_PORT = 8883
-_COMMAND_TIMEOUT_SECONDS = 20
+_COMMAND_TIMEOUT_SECONDS = 20.0
+_RESTART_TIMEOUT_SECONDS = 120.0
+_PROBE_ATTEMPT_TIMEOUT_SECONDS = 10.0
+_VERIFY_RESERVE_CAP_SECONDS = 10.0
+_MIN_RESTART_WINDOW_CAP_SECONDS = 5.0
 _DNS_LABEL = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 _TRANSIENT_ERRNOS = frozenset({
     errno.ECONNREFUSED,
     errno.ETIMEDOUT,
-    errno.EHOSTUNREACH,
-    errno.ENETUNREACH,
 })
+_TRANSITIONAL_ACTIVE_STATES = frozenset({"activating", "deactivating", "reloading"})
+_SETTLED_ACTIVE_STATES = frozenset({"active", "inactive", "failed"})
+_TRANSITIONAL_SUB_STATES = frozenset({
+    "start",
+    "start-pre",
+    "start-post",
+    "stop",
+    "stop-sigterm",
+    "stop-sigkill",
+    "stop-post",
+    "reload",
+    "auto-restart",
+})
+_ACTIVE_DEADLINE: ContextVar[float | None] = ContextVar(
+    "n3w_cert_lifecycle_active_deadline",
+    default=None,
+)
+_ACTIVE_VERIFY_RESERVE: ContextVar[float] = ContextVar(
+    "n3w_cert_lifecycle_active_verify_reserve",
+    default=0.0,
+)
 
 
 class LifecycleError(RuntimeError):
@@ -87,7 +112,72 @@ class LifecycleConfig:
     probe_interval_seconds: float = 0.5
 
 
-def _run(argv: Sequence[str], *, timeout: int = _COMMAND_TIMEOUT_SECONDS) -> str:
+@contextmanager
+def _budget_phase(
+    deadline: float | None,
+    *,
+    verify_reserve: float = 0.0,
+) -> Iterator[None]:
+    deadline_token = _ACTIVE_DEADLINE.set(deadline)
+    reserve_token = _ACTIVE_VERIFY_RESERVE.set(max(0.0, float(verify_reserve)))
+    try:
+        yield
+    finally:
+        _ACTIVE_VERIFY_RESERVE.reset(reserve_token)
+        _ACTIVE_DEADLINE.reset(deadline_token)
+
+
+def _verify_reserve_seconds(config: LifecycleConfig, phase_budget: float) -> float:
+    if phase_budget <= 0:
+        return 0.0
+    return min(
+        _VERIFY_RESERVE_CAP_SECONDS,
+        max(0.0, float(config.probe_wait_seconds)),
+        phase_budget * 0.25,
+    )
+
+
+def _min_restart_seconds(phase_budget: float) -> float:
+    if phase_budget <= 0:
+        return 0.0
+    return min(_MIN_RESTART_WINDOW_CAP_SECONDS, phase_budget * 0.1)
+
+
+def _bounded_timeout(
+    cap: float,
+    *,
+    deadline: float | None = None,
+    reserve: float = 0.0,
+    error_code: str = "budget_exhausted",
+) -> float:
+    effective = _ACTIVE_DEADLINE.get() if deadline is None else deadline
+    if effective is None:
+        return float(cap)
+    remaining = effective - time.monotonic() - max(0.0, float(reserve))
+    if remaining <= 0:
+        raise LifecycleError(error_code)
+    return min(float(cap), remaining)
+
+
+def _checkpoint() -> None:
+    deadline = _ACTIVE_DEADLINE.get()
+    if deadline is not None and time.monotonic() >= deadline:
+        raise LifecycleError("budget_exhausted")
+
+
+def _sleep(seconds: float) -> bool:
+    if seconds <= 0:
+        return False
+    sleep_fn = getattr(time, "sleep", None)
+    if sleep_fn is None:
+        return False
+    sleep_fn(seconds)
+    return True
+
+
+def _run(argv: Sequence[str], *, timeout: float = _COMMAND_TIMEOUT_SECONDS) -> str:
+    if timeout <= 0:
+        raise LifecycleError("budget_exhausted")
     try:
         result = subprocess.run(
             list(argv),
@@ -103,6 +193,17 @@ def _run(argv: Sequence[str], *, timeout: int = _COMMAND_TIMEOUT_SECONDS) -> str
     if result.returncode != 0:
         raise LifecycleError("subprocess_failed")
     return result.stdout
+
+
+def _run_bounded(
+    argv: Sequence[str],
+    *,
+    cap: float = _COMMAND_TIMEOUT_SECONDS,
+    deadline: float | None = None,
+) -> str:
+    output = _run(argv, timeout=_bounded_timeout(cap, deadline=deadline))
+    _checkpoint()
+    return output
 
 
 def _absolute_without_symlink(value: str | Path, *, must_exist: bool) -> Path:
@@ -190,7 +291,7 @@ def _field(output: str, prefix: str) -> str:
 
 
 def _certificate_info(path: Path) -> CertificateInfo:
-    summary = _run(
+    summary = _run_bounded(
         (
             "openssl",
             "x509",
@@ -206,7 +307,7 @@ def _certificate_info(path: Path) -> CertificateInfo:
             "-issuer",
         )
     )
-    san = _run(
+    san = _run_bounded(
         (
             "openssl",
             "x509",
@@ -217,7 +318,7 @@ def _certificate_info(path: Path) -> CertificateInfo:
             "subjectAltName",
         )
     )
-    basic = _run(
+    basic = _run_bounded(
         (
             "openssl",
             "x509",
@@ -229,7 +330,7 @@ def _certificate_info(path: Path) -> CertificateInfo:
         )
     )
     try:
-        eku = _run(
+        eku = _run_bounded(
             (
                 "openssl",
                 "x509",
@@ -240,7 +341,9 @@ def _certificate_info(path: Path) -> CertificateInfo:
                 "extendedKeyUsage",
             )
         )
-    except LifecycleError:
+    except LifecycleError as error:
+        if error.code in {"budget_exhausted", "subprocess_unavailable"}:
+            raise
         eku = ""
     fingerprint = _field(summary, "sha256 Fingerprint=").replace(":", "").lower()
     if not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
@@ -283,11 +386,11 @@ def _verify_certificate(
     if no_check_time:
         argv.append("-no_check_time")
     argv.append(str(certificate))
-    _run(argv)
+    _run_bounded(argv)
 
 
 def _certificate_public_key(path: Path) -> bytes:
-    return _run(
+    return _run_bounded(
         (
             "openssl",
             "x509",
@@ -300,7 +403,7 @@ def _certificate_public_key(path: Path) -> bytes:
 
 
 def _private_public_key(path: Path) -> bytes:
-    return _run(
+    return _run_bounded(
         (
             "openssl",
             "pkey",
@@ -497,25 +600,95 @@ def _unit_is_active(unit: str) -> bool:
     if unit != EXPECTED_ACTIVATION_UNIT:
         raise LifecycleError("activation_unit_invalid")
     try:
-        result = subprocess.run(
-            ("systemctl", "is-active", "--quiet", unit),
-            check=False,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            stdin=subprocess.DEVNULL,
-            timeout=_COMMAND_TIMEOUT_SECONDS,
+        _run_bounded(("systemctl", "is-active", "--quiet", unit))
+    except LifecycleError as error:
+        if error.code == "subprocess_failed":
+            return False
+        raise
+    return True
+
+
+def _inspect_restart_job_state(
+    unit: str,
+    *,
+    timeout: float = _COMMAND_TIMEOUT_SECONDS,
+) -> str:
+    """Return 'settled', 'in_flight', or 'unknown' for a unit restart job."""
+    if unit != EXPECTED_ACTIVATION_UNIT:
+        raise LifecycleError("activation_unit_invalid")
+    if timeout <= 0:
+        return "unknown"
+    try:
+        output = _run_bounded(
+            ("systemctl", "show", "--all", "--no-pager", "--property=ActiveState,SubState,Result,Job", unit),
+            cap=min(timeout, _COMMAND_TIMEOUT_SECONDS),
         )
-    except (OSError, subprocess.TimeoutExpired) as error:
-        raise LifecycleError("systemctl_unavailable") from error
-    return result.returncode == 0
+    except LifecycleError:
+        return "unknown"
+    properties: dict[str, str] = {}
+    for line in output.splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            properties[key.strip()] = value.strip()
+    active_state = properties.get("ActiveState", "")
+    sub_state = properties.get("SubState", "")
+    job = properties.get("Job", "")
+    if (
+        (job and job != "0")
+        or active_state in _TRANSITIONAL_ACTIVE_STATES
+        or sub_state in _TRANSITIONAL_SUB_STATES
+    ):
+        return "in_flight"
+    if active_state in _SETTLED_ACTIVE_STATES and sub_state and "Job" in properties:
+        return "settled"
+    return "unknown"
+
+
+def _wait_for_restart_job_settled(
+    unit: str,
+    *,
+    deadline: float,
+    min_remaining_for_rollback: float,
+    interval: float = 0.5,
+) -> str:
+    settle_deadline = deadline - max(0.0, float(min_remaining_for_rollback))
+    while True:
+        remaining_total = settle_deadline - time.monotonic()
+        if remaining_total <= 0:
+            return "in_flight"
+        state = _inspect_restart_job_state(
+            unit,
+            timeout=min(_COMMAND_TIMEOUT_SECONDS, remaining_total),
+        )
+        if state != "in_flight":
+            return state
+        remaining_wait = settle_deadline - time.monotonic()
+        if remaining_wait <= 0:
+            return "in_flight"
+        if not _sleep(min(interval, remaining_wait)):
+            return "in_flight"
 
 
 def _restart_activation(unit: str) -> None:
     if unit != EXPECTED_ACTIVATION_UNIT:
         raise LifecycleError("activation_unit_invalid")
-    _run(("systemctl", "restart", unit), timeout=120)
+    verify_reserve = _ACTIVE_VERIFY_RESERVE.get()
+    restart_timeout = _bounded_timeout(
+        _RESTART_TIMEOUT_SECONDS,
+        reserve=verify_reserve,
+        error_code="restart_budget_exhausted",
+    )
+    _run(("systemctl", "restart", unit), timeout=restart_timeout)
+    _checkpoint()
     if not _unit_is_active(unit):
         raise LifecycleError("activation_unit_not_active")
+
+
+def _probe_remaining(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("tls_probe_timeout")
+    return remaining
 
 
 def _probe_unverified(
@@ -523,13 +696,24 @@ def _probe_unverified(
     port: int,
     server_name: str,
     *,
-    timeout: float = 10.0,
+    timeout: float = _PROBE_ATTEMPT_TIMEOUT_SECONDS,
 ) -> str:
-    context = ssl._create_unverified_context()
+    if timeout <= 0:
+        raise LifecycleError("tls_probe_failed") from TimeoutError("tls_probe_timeout")
+    probe_deadline = time.monotonic() + timeout
+    active = _ACTIVE_DEADLINE.get()
+    if active is not None:
+        probe_deadline = min(probe_deadline, active)
     try:
-        with socket.create_connection((host, port), timeout=timeout) as raw:
+        context = ssl._create_unverified_context()
+        with socket.create_connection((host, port), timeout=_probe_remaining(probe_deadline)) as raw:
+            handshake_timeout = probe_deadline - time.monotonic()
+            if handshake_timeout <= 0:
+                raise TimeoutError("tls_handshake_timeout")
+            raw.settimeout(handshake_timeout)
             with context.wrap_socket(raw, server_hostname=server_name) as wrapped:
                 der = wrapped.getpeercert(binary_form=True)
+        _probe_remaining(probe_deadline)
     except (OSError, ssl.SSLError) as error:
         raise LifecycleError("tls_probe_failed") from error
     if not der:
@@ -543,16 +727,29 @@ def _probe_verified(
     server_name: str,
     ca_certificate: Path,
     *,
-    timeout: float = 10.0,
+    timeout: float = _PROBE_ATTEMPT_TIMEOUT_SECONDS,
 ) -> str:
+    if timeout <= 0:
+        raise LifecycleError("tls_verified_probe_failed") from TimeoutError(
+            "tls_probe_timeout"
+        )
+    probe_deadline = time.monotonic() + timeout
+    active = _ACTIVE_DEADLINE.get()
+    if active is not None:
+        probe_deadline = min(probe_deadline, active)
     try:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         context.check_hostname = True
         context.verify_mode = ssl.CERT_REQUIRED
         context.load_verify_locations(cafile=str(ca_certificate))
-        with socket.create_connection((host, port), timeout=timeout) as raw:
+        with socket.create_connection((host, port), timeout=_probe_remaining(probe_deadline)) as raw:
+            handshake_timeout = probe_deadline - time.monotonic()
+            if handshake_timeout <= 0:
+                raise TimeoutError("tls_handshake_timeout")
+            raw.settimeout(handshake_timeout)
             with context.wrap_socket(raw, server_hostname=server_name) as wrapped:
                 der = wrapped.getpeercert(binary_form=True)
+        _probe_remaining(probe_deadline)
     except (OSError, ssl.SSLError) as error:
         raise LifecycleError("tls_verified_probe_failed") from error
     if not der:
@@ -564,7 +761,7 @@ def _is_transient_probe_error(error: BaseException) -> bool:
     cause = error.__cause__ if isinstance(error, LifecycleError) else error
     if isinstance(cause, ssl.SSLError) or cause is None:
         return False
-    if isinstance(cause, (ConnectionRefusedError, TimeoutError, ConnectionResetError)):
+    if isinstance(cause, (ConnectionRefusedError, TimeoutError, socket.timeout)):
         return True
     return isinstance(cause, OSError) and cause.errno in _TRANSIENT_ERRNOS
 
@@ -574,19 +771,25 @@ def _wait_for_probe(
     *,
     deadline: float,
     interval: float = 0.5,
-    attempt_timeout: float = 10.0,
+    attempt_timeout: float = _PROBE_ATTEMPT_TIMEOUT_SECONDS,
 ) -> str:
     while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
+        now = time.monotonic()
+        if now >= deadline:
             raise LifecycleError("tls_readiness_timeout")
         try:
-            return probe(min(attempt_timeout, max(0.2, remaining)))
+            attempt_end = min(deadline, now + attempt_timeout)
+            with _budget_phase(attempt_end):
+                observed = probe(_probe_remaining(attempt_end))
+            if time.monotonic() >= attempt_end:
+                raise LifecycleError("tls_readiness_timeout")
+            return observed
         except (LifecycleError, OSError) as error:
             remaining = deadline - time.monotonic()
             if not _is_transient_probe_error(error) or remaining <= 0:
                 raise
-            time.sleep(min(interval, remaining))
+            if not _sleep(min(interval, remaining)):
+                raise
 
 
 def _require_prechange_endpoint(
@@ -601,7 +804,9 @@ def _require_prechange_endpoint(
         config.probe_host,
         config.probe_port,
         config.server_name,
+        timeout=_bounded_timeout(_PROBE_ATTEMPT_TIMEOUT_SECONDS),
     )
+    _checkpoint()
     if observed != server.fingerprint:
         raise LifecycleError("running_certificate_fingerprint_mismatch")
     if server.not_after > now:
@@ -610,7 +815,9 @@ def _require_prechange_endpoint(
             config.probe_port,
             config.server_name,
             config.ca_cert,
+            timeout=_bounded_timeout(_PROBE_ATTEMPT_TIMEOUT_SECONDS),
         )
+        _checkpoint()
         if verified != server.fingerprint:
             raise LifecycleError("running_verified_certificate_mismatch")
 
@@ -666,7 +873,7 @@ def _generate_candidate(
             )
         ),
     )
-    _run(
+    _run_bounded(
         (
             "openssl",
             "req",
@@ -680,7 +887,7 @@ def _generate_candidate(
         )
     )
     serial = secrets.randbits(159) | 1
-    _run(
+    _run_bounded(
         (
             "openssl",
             "x509",
@@ -837,119 +1044,160 @@ def auto_renew(
     config: LifecycleConfig,
     *,
     now: datetime | None = None,
+    started_at: float | None = None,
 ) -> tuple[dict[str, object], int]:
+    start = time.monotonic() if started_at is None else started_at
+    total_budget = max(0.0, float(config.total_budget_seconds))
+    rollback_reserve = max(
+        0.0,
+        min(total_budget, float(config.rollback_reserve_seconds)),
+    )
+    forward_budget = max(0.0, total_budget - rollback_reserve)
+    total_deadline = start + total_budget
+    forward_deadline = start + forward_budget
+    forward_verify_reserve = _verify_reserve_seconds(config, forward_budget)
+    min_forward_restart = _min_restart_seconds(forward_budget)
+    rollback_verify_reserve = _verify_reserve_seconds(config, rollback_reserve)
+    min_rollback_restart = _min_restart_seconds(rollback_reserve)
+
     current = (now or datetime.now(UTC)).astimezone(UTC)
-    server, ca, system_ca = _inspect(config, now=current)
-    status_doc = _base_status(
-        config,
-        now=current,
-        server=server,
-        ca=ca,
-        system_ca=system_ca,
-    )
-    server_state = str(status_doc["server_state"])
-    if not _renewal_required(server_state):
-        if any(
-            status_doc.get(key) in {"WARNING", "CRITICAL", "EXPIRED"}
-            for key in ("server_state", "ca_state", "system_ca_state")
-        ):
-            status_doc["result"] = "monitoring_warning"
-        return status_doc, 0
+    with _budget_phase(forward_deadline):
+        _checkpoint()
+        server, ca, system_ca = _inspect(config, now=current)
+        _checkpoint()
+        status_doc = _base_status(
+            config,
+            now=current,
+            server=server,
+            ca=ca,
+            system_ca=system_ca,
+        )
+        server_state = str(status_doc["server_state"])
+        if not _renewal_required(server_state):
+            if any(
+                status_doc.get(key) in {"WARNING", "CRITICAL", "EXPIRED"}
+                for key in ("server_state", "ca_state", "system_ca_state")
+            ):
+                status_doc["result"] = "monitoring_warning"
+            return status_doc, 0
 
-    status_doc["action"] = "renew_server_certificate"
-    minimum_ca_seconds = (
-        config.server_validity_days + config.ca_signing_safety_margin_days
-    ) * 86400
-    if _remaining_seconds(ca, current) < minimum_ca_seconds:
-        status_doc["ca_state"] = "CA_ROLLOVER_REQUIRED"
-        status_doc["result"] = "ca_rollover_required"
-        return status_doc, 2
+        status_doc["action"] = "renew_server_certificate"
+        minimum_ca_seconds = (
+            config.server_validity_days + config.ca_signing_safety_margin_days
+        ) * 86400
+        if _remaining_seconds(ca, current) < minimum_ca_seconds:
+            status_doc["ca_state"] = "CA_ROLLOVER_REQUIRED"
+            status_doc["result"] = "ca_rollover_required"
+            return status_doc, 2
 
-    if config.server_key is None or config.ca_key is None:
-        status_doc["result"] = "renewal_private_key_missing"
-        return status_doc, 2
+        if config.server_key is None or config.ca_key is None:
+            status_doc["result"] = "renewal_private_key_missing"
+            return status_doc, 2
 
-    server_key = _validated_file(
-        config.server_key,
-        config.allowed_roots,
-        private=True,
-    )
-    ca_key = _validated_file(
-        config.ca_key,
-        config.allowed_roots,
-        private=True,
-    )
-    if not _keys_match(config.server_cert, server_key):
-        raise LifecycleError("server_private_key_mismatch")
-    if not _keys_match(config.ca_cert, ca_key):
-        raise LifecycleError("ca_private_key_mismatch")
-    _require_prechange_endpoint(config, server, now=current)
+        server_key = _validated_file(
+            config.server_key,
+            config.allowed_roots,
+            private=True,
+        )
+        ca_key = _validated_file(
+            config.ca_key,
+            config.allowed_roots,
+            private=True,
+        )
+        if not _keys_match(config.server_cert, server_key):
+            raise LifecycleError("server_private_key_mismatch")
+        if not _keys_match(config.ca_cert, ca_key):
+            raise LifecycleError("ca_private_key_mismatch")
+        _require_prechange_endpoint(config, server, now=current)
 
     status_doc["renewal_attempted"] = True
-    overall_deadline = time.monotonic() + config.total_budget_seconds
     original_bytes = config.server_cert.read_bytes()
     original_stat = config.server_cert.stat()
     workspace = _prepare_workspace(config.server_cert)
     replaced = False
+    forward_restart_attempted = False
+    forward_restart_completed = False
     try:
-        candidate = _generate_candidate(config, workspace)
-        candidate_info = _validate_candidate(
-            config,
-            candidate,
-            now=current,
-        )
-        rollback_copy = workspace / "server.previous.pem"
-        descriptor = os.open(
-            rollback_copy,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-            0o600,
-        )
-        with os.fdopen(descriptor, "wb") as stream:
-            stream.write(original_bytes)
-            stream.flush()
-            os.fsync(stream.fileno())
-        _prepare_candidate_for_replace(
-            candidate,
-            original_stat,
-        )
-        os.replace(candidate, config.server_cert)
-        replaced = True
-        _fsync_directory(config.server_cert.parent)
-        _restart_activation(config.activation_unit)
-        renew_deadline = min(
-            time.monotonic() + config.probe_wait_seconds,
-            overall_deadline - config.rollback_reserve_seconds,
-        )
-        observed = _wait_for_probe(
-            lambda timeout: _probe_verified(
-                config.probe_host,
-                config.probe_port,
-                config.server_name,
-                config.ca_cert,
-                timeout=timeout,
-            ),
-            deadline=renew_deadline,
-            interval=config.probe_interval_seconds,
-        )
-        if observed != candidate_info.fingerprint:
-            raise LifecycleError("postrenew_certificate_fingerprint_mismatch")
-        active_info = _certificate_info(config.server_cert)
-        if (
-            active_info.fingerprint != candidate_info.fingerprint
-            or active_info.not_after != candidate_info.not_after
-        ):
-            raise LifecycleError("postrenew_active_certificate_mismatch")
-        status_doc.update(
-            {
-                "server_not_after": _iso(active_info.not_after),
-                "server_remaining_seconds": _remaining_seconds(active_info, current),
-                "server_state": _server_state(active_info, current, config),
-                "server_sha256_fingerprint": active_info.fingerprint,
-                "result": "renewed",
-            }
-        )
-        _cleanup_workspace(workspace)
-        return status_doc, 0
+        with _budget_phase(forward_deadline):
+            candidate = _generate_candidate(config, workspace)
+            candidate_info = _validate_candidate(
+                config,
+                candidate,
+                now=current,
+            )
+            rollback_copy = workspace / "server.previous.pem"
+            descriptor = os.open(
+                rollback_copy,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                0o600,
+            )
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(original_bytes)
+                stream.flush()
+                os.fsync(stream.fileno())
+            _prepare_candidate_for_replace(
+                candidate,
+                original_stat,
+            )
+            now_mono = time.monotonic()
+            remaining_forward = forward_deadline - now_mono
+            remaining_total = total_deadline - now_mono
+            if (
+                remaining_total <= rollback_reserve
+                or remaining_forward < forward_verify_reserve + min_forward_restart
+            ):
+                raise LifecycleError("forward_budget_insufficient_before_swap")
+            _checkpoint()
+            os.replace(candidate, config.server_cert)
+            replaced = True
+            _fsync_directory(config.server_cert.parent)
+            if (forward_deadline - time.monotonic()) <= forward_verify_reserve:
+                raise LifecycleError("forward_restart_budget_exhausted")
+            forward_restart_attempted = True
+            with _budget_phase(
+                forward_deadline,
+                verify_reserve=forward_verify_reserve,
+            ):
+                _restart_activation(config.activation_unit)
+            forward_restart_completed = True
+            renew_deadline = min(
+                time.monotonic() + config.probe_wait_seconds,
+                forward_deadline,
+            )
+            observed = _wait_for_probe(
+                lambda timeout: _probe_verified(
+                    config.probe_host,
+                    config.probe_port,
+                    config.server_name,
+                    config.ca_cert,
+                    timeout=timeout,
+                ),
+                deadline=renew_deadline,
+                interval=config.probe_interval_seconds,
+            )
+            if observed != candidate_info.fingerprint:
+                raise LifecycleError("postrenew_certificate_fingerprint_mismatch")
+            _checkpoint()
+            active_info = _certificate_info(config.server_cert)
+            _checkpoint()
+            if (
+                active_info.fingerprint != candidate_info.fingerprint
+                or active_info.not_after != candidate_info.not_after
+            ):
+                raise LifecycleError("postrenew_active_certificate_mismatch")
+            status_doc.update(
+                {
+                    "server_not_after": _iso(active_info.not_after),
+                    "server_remaining_seconds": _remaining_seconds(
+                        active_info, current
+                    ),
+                    "server_state": _server_state(active_info, current, config),
+                    "server_sha256_fingerprint": active_info.fingerprint,
+                    "result": "renewed",
+                }
+            )
+            _cleanup_workspace(workspace)
+            return status_doc, 0
     except Exception as error:
         failure_code = (
             error.code
@@ -957,54 +1205,124 @@ def auto_renew(
             else "renewal_internal_failure"
         )
         if not replaced:
-            _cleanup_workspace(workspace)
+            if time.monotonic() >= forward_deadline and (workspace / "server.previous.pem").exists():
+                status_doc.update(backup_preserved=True, alarm=failure_code)
+            else:
+                _cleanup_workspace(workspace)
             status_doc["result"] = failure_code
             return status_doc, 2
+        forward_expired = time.monotonic() >= forward_deadline
         status_doc["rollback_attempted"] = True
+        status_doc["renewal_failure_reason"] = failure_code
+        checking_job = False
         try:
-            _restore_bytes(
-                config.server_cert,
-                original_bytes,
-                original_stat,
-            )
-            _restart_activation(config.activation_unit)
-            rollback_deadline = min(
-                time.monotonic() + config.probe_wait_seconds,
-                overall_deadline,
-            )
-            observed = _wait_for_probe(
-                lambda timeout: _probe_unverified(
-                    config.probe_host,
-                    config.probe_port,
-                    config.server_name,
-                    timeout=timeout,
-                ),
-                deadline=rollback_deadline,
-                interval=config.probe_interval_seconds,
-            )
-            if observed != server.fingerprint:
-                raise LifecycleError("rollback_certificate_fingerprint_mismatch")
-            if server.not_after > current:
-                verified = _wait_for_probe(
-                    lambda timeout: _probe_verified(
+            with _budget_phase(total_deadline):
+                if forward_restart_attempted and not forward_restart_completed:
+                    checking_job = True
+                    job_state = _wait_for_restart_job_settled(
+                        config.activation_unit,
+                        deadline=total_deadline,
+                        min_remaining_for_rollback=(
+                            rollback_verify_reserve + min_rollback_restart
+                        ),
+                        interval=config.probe_interval_seconds,
+                    )
+                    checking_job = False
+                    if job_state != "settled":
+                        raise LifecycleError(
+                            "restart_job_still_active"
+                            if job_state == "in_flight"
+                            else "restart_job_state_unknown"
+                        )
+                if (total_deadline - time.monotonic()) <= rollback_verify_reserve:
+                    raise LifecycleError("rollback_budget_exhausted")
+                _restore_bytes(
+                    config.server_cert,
+                    original_bytes,
+                    original_stat,
+                )
+                if (total_deadline - time.monotonic()) <= rollback_verify_reserve:
+                    raise LifecycleError("rollback_budget_exhausted")
+                try:
+                    with _budget_phase(
+                        total_deadline,
+                        verify_reserve=rollback_verify_reserve,
+                    ):
+                        _restart_activation(config.activation_unit)
+                except Exception as rollback_restart_error:
+                    remaining_after = total_deadline - time.monotonic()
+                    if remaining_after > 0:
+                        rollback_job_state = _inspect_restart_job_state(
+                            config.activation_unit,
+                            timeout=min(_COMMAND_TIMEOUT_SECONDS, remaining_after),
+                        )
+                        if rollback_job_state == "unknown":
+                            raise LifecycleError("restart_job_state_unknown") from rollback_restart_error
+                        if rollback_job_state == "in_flight":
+                            raise LifecycleError(
+                                "rollback_restart_job_still_active"
+                            ) from rollback_restart_error
+                    raise
+                rollback_deadline = min(
+                    time.monotonic() + config.probe_wait_seconds,
+                    total_deadline,
+                )
+                observed = _wait_for_probe(
+                    lambda timeout: _probe_unverified(
                         config.probe_host,
                         config.probe_port,
                         config.server_name,
-                        config.ca_cert,
                         timeout=timeout,
                     ),
                     deadline=rollback_deadline,
                     interval=config.probe_interval_seconds,
                 )
-                if verified != server.fingerprint:
-                    raise LifecycleError("rollback_verified_certificate_mismatch")
-                status_doc["result"] = "renewal_failed_rolled_back"
-            else:
+                _checkpoint()
+                if observed != server.fingerprint:
+                    raise LifecycleError("rollback_certificate_fingerprint_mismatch")
+                rollback_now = (
+                    current
+                    if now is not None
+                    else max(current, datetime.now(UTC))
+                )
+                if server.not_after > rollback_now:
+                    verified = _wait_for_probe(
+                        lambda timeout: _probe_verified(
+                            config.probe_host,
+                            config.probe_port,
+                            config.server_name,
+                            config.ca_cert,
+                            timeout=timeout,
+                        ),
+                        deadline=rollback_deadline,
+                        interval=config.probe_interval_seconds,
+                    )
+                    if verified != server.fingerprint:
+                        raise LifecycleError("rollback_verified_certificate_mismatch")
+                    _checkpoint()
+                    status_doc["result"] = "renewal_failed_rolled_back"
+                    status_doc["rollback_verified"] = True
+                    status_doc["backup_preserved"] = False
+                    if forward_expired:
+                        status_doc["alarm"] = "forward_deadline_exceeded"
+                    _cleanup_workspace(workspace)
+                    return status_doc, 2
+                status_doc["server_state"] = "EXPIRED"
                 status_doc["result"] = "renewal_failed_rolled_back_expired"
-            _cleanup_workspace(workspace)
-            return status_doc, 2
-        except Exception:
+                status_doc["rollback_verified"] = False
+                status_doc["backup_preserved"] = True
+                status_doc["alarm"] = "rollback_certificate_expired"
+                return status_doc, 2
+        except Exception as rollback_error:
+            alarm_code = (
+                rollback_error.code
+                if isinstance(rollback_error, LifecycleError)
+                else "restart_job_state_unknown" if checking_job else "rollback_internal_failure"
+            )
             status_doc["result"] = "rollback_unproven"
+            status_doc["rollback_verified"] = False
+            status_doc["backup_preserved"] = True
+            status_doc["alarm"] = alarm_code
             return status_doc, 3
 
 
@@ -1069,6 +1387,7 @@ def _config_from_args(args: argparse.Namespace) -> LifecycleConfig:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    started_at = time.monotonic()
     args = _parser().parse_args(argv)
     now = datetime.now(UTC)
     status_path = Path(os.path.abspath(os.path.expanduser(args.status_file)))
@@ -1088,7 +1407,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.mode == "audit":
                 document, code = audit(config, now=now)
             else:
-                document, code = auto_renew(config, now=now)
+                document, code = auto_renew(config, started_at=started_at)
             _atomic_write_status(config.status_file, document)
             print(json.dumps(document, sort_keys=True, separators=(",", ":")))
             return code
