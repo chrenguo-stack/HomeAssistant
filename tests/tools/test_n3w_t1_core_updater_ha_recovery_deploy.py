@@ -1616,6 +1616,8 @@ def test_factory_role_docker_helpers_and_error_codes(monkeypatch):
         "applied_partial_missing",
         "syncing",
         "rolling_back",
+        "syncing_drift",
+        "rolling_back_drift",
         "clean_enabled_adds_then_monitoring_fails",
     ],
 )
@@ -1750,9 +1752,10 @@ def test_factory_enabled_reentry_pending_role_diff_closure(factory, monkeypatch,
     live_drifted_plan["roles"]["manager"]["original_acls"].append(extra_acl)
     live_drifted_plan["roles"]["manager"]["expected_after_acls"].append(extra_acl)
 
+    interrupted = scenario.removesuffix("_drift") in {"syncing", "rolling_back"}
     original_diff_bytes = b""
     if scenario != "clean_enabled_adds_then_monitoring_fails":
-        phase = scenario if scenario in {"syncing", "rolling_back"} else "applied"
+        phase = scenario.removesuffix("_drift") if interrupted else "applied"
         deploy._write_factory_role_diff(state, system_id="fixture", phase=phase, role_diff=initial_diff)
         original_diff_bytes = diff_file.read_bytes()
 
@@ -1767,6 +1770,9 @@ def test_factory_enabled_reentry_pending_role_diff_closure(factory, monkeypatch,
 
     def reentry_plan(img, sid):
         events.append("plan")
+        if interrupted:
+            assert not diff_file.exists()
+            return copy.deepcopy(initial_diff)
         if scenario == "applied_external_drift":
             return copy.deepcopy(live_drifted_plan)
         if scenario in {"applied_partial_missing", "clean_enabled_adds_then_monitoring_fails"}:
@@ -1780,6 +1786,8 @@ def test_factory_enabled_reentry_pending_role_diff_closure(factory, monkeypatch,
     def reentry_rollback(img, sid, role_diff, *, allow_partial_applied=False):
         events.append(f"rollback:{allow_partial_applied}")
         rollback_calls.append((sid, allow_partial_applied, role_diff))
+        if interrupted and scenario.endswith("_drift"):
+            raise UpdaterError("factory_role_external_drift")
         return {"restored": True, "system_id": sid, "removed_counts": {"manager": 1, "homeassistant": 1}}
 
     def run_reentry():
@@ -1820,12 +1828,19 @@ def test_factory_enabled_reentry_pending_role_diff_closure(factory, monkeypatch,
         assert diff_file.read_bytes() == original_diff_bytes
         return
 
-    if scenario in {"syncing", "rolling_back"}:
-        with pytest.raises(UpdaterError, match="factory_role_diff_invalid"):
-            run_reentry()
-        assert events == []
-        assert not rollback_calls
-        assert diff_file.read_bytes() == original_diff_bytes
+    if interrupted:
+        if scenario.endswith("_drift"):
+            with pytest.raises(UpdaterError, match="factory_role_external_drift"):
+                run_reentry()
+            assert events == ["rollback:True"]
+            pending = json.loads(diff_file.read_bytes())
+            assert pending["phase"] == "rolling_back"
+            assert pending["role_diff"] == initial_diff
+        else:
+            assert run_reentry()["status"] == "REGISTERED_RUNTIME_VERIFIED"
+            assert events == ["rollback:True", "plan", "sync", "monitoring"]
+            assert not diff_file.exists()
+        assert rollback_calls == [("fixture", True, initial_diff)]
         return
 
     assert scenario == "clean_enabled_adds_then_monitoring_fails"
