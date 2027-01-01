@@ -16,25 +16,21 @@ esac
 
 /usr/bin/systemctl --quiet is-active docker.service || exit 0
 
-marker="/run/n3wfc4-guard-stopped-services"
+recovery=/opt/n3w-t1-core-updater/ha-recovery.pyz
+broker=0
+services=0
+/usr/bin/systemctl --quiet is-active n3wfc4-broker-activation.service && broker=1
+/usr/bin/systemctl --quiet is-active n3wfc4-services-activation.service && services=1
 
-if /usr/bin/timeout 20s /usr/bin/systemctl reload-or-restart n3wfc4-broker-ingress-guard.service; then
-    if /usr/bin/timeout 20s /usr/bin/systemctl reload-or-restart n3wfc4-registration-ingress-guard.service; then
-        if /usr/bin/timeout 30s /usr/bin/systemctl start n3wfc4-broker-activation.service; then
-            if [ -f "$marker" ]; then
-                if /usr/bin/systemctl --quiet is-active n3wfc4-services-activation.service; then
-                    /usr/bin/rm -f "$marker" || true
-                else
-                    /usr/bin/timeout 30s /usr/bin/systemctl start --no-block n3wfc4-services-activation.service || true
-                fi
-            fi
-            exit 0
-        fi
-    fi
+if /usr/bin/timeout 20s /usr/bin/systemctl reload-or-restart n3wfc4-broker-ingress-guard.service &&
+    /usr/bin/timeout 20s /usr/bin/systemctl reload-or-restart n3wfc4-registration-ingress-guard.service; then
+    [ -e /run/n3wfc4-guard-stopped-services ] || exit 0
+    exec /usr/bin/python3 -I "$recovery" --guard-recover
 fi
 
-if /usr/bin/systemctl --quiet is-active n3wfc4-services-activation.service; then
-    : > "$marker" || true
+# Never depend on the recovery archive being available for emergency shutdown.
+if ! /usr/bin/python3 -I "$recovery" --guard-stop "$broker" "$services"; then
+    echo "GUARD_STOP_UNCONFIRMED: requesting emergency shutdown" >&2
+    /usr/bin/timeout 30s /usr/bin/systemctl stop n3wfc4-broker-activation.service
 fi
-/usr/bin/timeout 30s /usr/bin/systemctl stop n3wfc4-broker-activation.service || true
 exit 1
