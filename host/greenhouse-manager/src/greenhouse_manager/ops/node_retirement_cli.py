@@ -19,9 +19,16 @@ from ..runtime.dynsec_plan import (
     build_node_provisioning_plan,
 )
 from ..runtime.n3l_store import N3lSqliteStore
-from ..runtime.registration import RegistrationRegistry, RetirementJob
+from ..runtime.registration import (
+    RegistrationRegistry,
+    RetirementJob,
+    RetirementState,
+)
 
 DEFAULT_DB_PATH = "/var/lib/greenhouse-manager/registration.sqlite3"
+FEEDBACK_RETIRED = "设备已停用"
+FEEDBACK_RETIRED_UI_PENDING = "设备已停用，界面清理待确认"
+FEEDBACK_INCOMPLETE = "停用尚未完成"
 
 
 class CredentialRevoker(Protocol):
@@ -138,6 +145,12 @@ def _parser() -> argparse.ArgumentParser:
         default=os.getenv("GREENHOUSE_N3L_STATE_DB_PATH") or None,
         help="optional N3-L state SQLite path for linked LoRa node/gateway cleanup",
     )
+    parser.add_argument(
+        "--ha-ui-cleanup-verified",
+        action="store_true",
+        default=False,
+        help="explicit read-only confirmation that HA UI entities were verified removed",
+    )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     retire = subparsers.add_parser(
@@ -153,7 +166,7 @@ def _parser() -> argparse.ArgumentParser:
         help="queue only; node_id remains non-reusable until revocation succeeds",
     )
 
-    subparsers.add_parser("list", help="list retirement outbox records")
+    list_cmd = subparsers.add_parser("list", help="list retirement outbox records")
 
     status = subparsers.add_parser("status", help="show one retirement record")
     status.add_argument("retirement_id", type=int)
@@ -201,10 +214,56 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         required=True,
     )
+    for subparser in (retire, list_cmd, status, revoke, isolated):
+        subparser.add_argument(
+            "--ha-ui-cleanup-verified",
+            action="store_true",
+            default=argparse.SUPPRESS,
+            help="explicit read-only confirmation that HA UI entities were verified removed",
+        )
     return parser
 
 
-def _job_document(job: RetirementJob) -> dict[str, object]:
+def classify_retirement_feedback(
+    job: RetirementJob,
+    *,
+    ha_ui_cleanup_verified: bool | None = None,
+) -> dict[str, object]:
+    """Classify retirement confirmation separately from HA UI entity cleanup.
+
+    Broker empty-payload ACKs, zero retained messages, or reconnects never
+    auto-promote to ``FEEDBACK_RETIRED`` without explicit read-only HA UI
+    verification (``ha_ui_cleanup_verified=True``).
+    """
+    retirement_confirmed = (
+        job.credentials_revoked
+        and job.runtime_cleanup_complete
+        and job.state is RetirementState.COMPLETED
+    )
+    if not retirement_confirmed:
+        return {
+            "display_message": FEEDBACK_INCOMPLETE,
+            "retirement_confirmed": False,
+            "ui_cleanup_status": "not_applicable",
+        }
+    if ha_ui_cleanup_verified is True:
+        return {
+            "display_message": FEEDBACK_RETIRED,
+            "retirement_confirmed": True,
+            "ui_cleanup_status": "verified",
+        }
+    return {
+        "display_message": FEEDBACK_RETIRED_UI_PENDING,
+        "retirement_confirmed": True,
+        "ui_cleanup_status": "pending_confirmation",
+    }
+
+
+def _job_document(
+    job: RetirementJob,
+    *,
+    ha_ui_cleanup_verified: bool | None = None,
+) -> dict[str, object]:
     document = asdict(job)
     for key in ("created_at", "updated_at", "completed_at"):
         value = document[key]
@@ -213,6 +272,12 @@ def _job_document(job: RetirementJob) -> dict[str, object]:
             if value is not None
             else None
         )
+    document.update(
+        classify_retirement_feedback(
+            job,
+            ha_ui_cleanup_verified=ha_ui_cleanup_verified,
+        )
+    )
     return document
 
 
@@ -321,10 +386,16 @@ def main(
     stdout: TextIO | None = None,
     stderr: TextIO | None = None,
     credential_revoker: CredentialRevoker | None = None,
+    ha_ui_cleanup_verified: bool | None = None,
 ) -> int:
     output = stdout or sys.stdout
     error_output = stderr or sys.stderr
     args = _parser().parse_args(argv)
+    ui_verified: bool | None = (
+        ha_ui_cleanup_verified
+        if ha_ui_cleanup_verified is not None
+        else (True if args.ha_ui_cleanup_verified else None)
+    )
     database = Path(args.db)
     if not database.exists():
         print(f"Registration database does not exist: {database}", file=error_output)
@@ -368,16 +439,22 @@ def main(
                         revoker,
                         n3l_state_db=args.n3l_state_db,
                     )
-                _write(output, _job_document(job))
+                _write(output, _job_document(job, ha_ui_cleanup_verified=ui_verified))
             elif args.command == "list":
                 _write(
                     output,
-                    [_job_document(job) for job in registry.list_retirement_jobs()],
+                    [
+                        _job_document(job, ha_ui_cleanup_verified=ui_verified)
+                        for job in registry.list_retirement_jobs()
+                    ],
                 )
             elif args.command == "status":
                 _write(
                     output,
-                    _job_document(registry.get_retirement_job(args.retirement_id)),
+                    _job_document(
+                        registry.get_retirement_job(args.retirement_id),
+                        ha_ui_cleanup_verified=ui_verified,
+                    ),
                 )
             elif args.command == "revoke-credentials":
                 job = registry.get_retirement_job(args.retirement_id)
@@ -389,14 +466,14 @@ def main(
                     revoker,
                     n3l_state_db=args.n3l_state_db,
                 )
-                _write(output, _job_document(job))
+                _write(output, _job_document(job, ha_ui_cleanup_verified=ui_verified))
             elif args.command == "confirm-isolated":
                 evidence = f"external_revocation_and_private_ingress:{args.evidence}"
                 job = registry.mark_credentials_revoked(
                     args.retirement_id,
                     evidence=evidence,
                 )
-                _write(output, _job_document(job))
+                _write(output, _job_document(job, ha_ui_cleanup_verified=ui_verified))
     except (KeyError, RuntimeError, ValueError) as error:
         print(f"Node retirement command failed: {error}", file=error_output)
         return 3
