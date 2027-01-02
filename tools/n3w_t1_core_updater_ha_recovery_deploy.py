@@ -1368,7 +1368,7 @@ def _sync_factory_roles(image: str, system_id: str, *, expected_diff: dict | Non
         command = _factory_role_docker_command(
             image,
             ("import json, sys; from greenhouse_manager.bootstrap.fresh_broker import "
-             "OtaRoleRollbackDriftError, sync_factory_roles; "
+             "OtaRoleRollbackDriftError, sync_factory_roles\n"
              "try:\n"
              "    print(json.dumps(sync_factory_roles(sys.argv[1], expected_diff=json.load(sys.stdin)), sort_keys=True))\n"
              "except OtaRoleRollbackDriftError as err:\n"

@@ -1605,6 +1605,7 @@ def test_factory_role_docker_helpers_and_error_codes(monkeypatch):
     def fake_run(cmd, **kwargs):
         seen.append((cmd, kwargs))
         script = cmd[cmd.index("-c") + 1]
+        compile(script, "<factory-role-inline>", "exec")
         if "plan_factory_roles" in script:
             return SimpleNamespace(returncode=0, stdout=json.dumps(diff), stderr="")
         if "sync_factory_roles" in script:
