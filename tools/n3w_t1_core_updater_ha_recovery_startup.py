@@ -1930,6 +1930,10 @@ def _discard_stale_boot_guard_marker(
     marker: Path | None = None, *, boot_id: str | None = None,
 ) -> bool:
     target = _GUARD_STOPPED_SERVICES_MARKER if marker is None else marker
+    try:
+        os.lstat(target)
+    except FileNotFoundError:
+        return False
     current = _current_boot_id() if boot_id is None else boot_id
     with _guard_lock(target):
         try:
@@ -2153,6 +2157,10 @@ def _resume_guard_stopped_services(
 ) -> str:
     """Resume guard-stopped services only after guards, auth, and Manager/HA health pass."""
     target_marker = _GUARD_STOPPED_SERVICES_MARKER if marker is None else marker
+    try:
+        os.lstat(target_marker)
+    except FileNotFoundError:
+        return "NO_MARKER"
     current_boot = _current_boot_id() if boot_id is None else boot_id
     with _guard_lock(target_marker):
         try:

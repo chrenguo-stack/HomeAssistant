@@ -1020,3 +1020,21 @@ def test_guard_stop_failure_blocks_recovery(tmp_path: Path) -> None:
             marker, systemctl=lambda a, **kw: SimpleNamespace(returncode=0 if a[1] == "stop" else 3)
         ) == "STOP_CONFIRMED"
         assert not marker.exists()
+
+
+def test_discard_stale_boot_guard_marker_skips_lock_when_absent_in_readonly_dir(
+    tmp_path: Path,
+) -> None:
+    import n3w_t1_core_updater_ha_recovery_startup as startup
+
+    readonly_run_dir = tmp_path / "readonly-run"
+    readonly_run_dir.mkdir(mode=0o700)
+    marker = readonly_run_dir / "n3wfc4-guard-stopped-services"
+    lock_file = marker.with_name(marker.name + ".lock")
+    readonly_run_dir.chmod(0o555)
+    try:
+        assert startup._discard_stale_boot_guard_marker(marker, boot_id="new-boot-id") is False
+        assert startup._resume_guard_stopped_services(marker, boot_id="new-boot-id") == "NO_MARKER"
+        assert not lock_file.exists()
+    finally:
+        readonly_run_dir.chmod(0o700)
